@@ -84,7 +84,13 @@ fn nvme_log(log: &[u8]) -> Option<Health> {
     })
 }
 
-pub(super) fn ata(device: &File, usb: bool, drive: &mut Drive, mut progress: impl FnMut(&Drive)) {
+pub(super) fn ata(
+    device: &File,
+    usb: bool,
+    drive: &mut Drive,
+    mut basic: impl FnMut(&Drive),
+    mut progress: impl FnMut(&Drive),
+) {
     let request = |command| {
         if usb {
             sat(device, command)
@@ -120,6 +126,7 @@ pub(super) fn ata(device: &File, usb: bool, drive: &mut Drive, mut progress: imp
             }
         }
     }
+    basic(drive);
     progress(drive);
     if usb && identify.is_none() {
         return;
@@ -132,7 +139,8 @@ pub(super) fn ata(device: &File, usb: bool, drive: &mut Drive, mut progress: imp
             progress(drive);
         }
     }
-    let ok = request(AtaRead::SmartStatus).and_then(|reply| reply.status);
+    let status = || request(AtaRead::SmartStatus).and_then(|reply| reply.status);
+    let ok = status().or_else(status);
     if let Some(ok) = ok {
         drive.health.get_or_insert_with(Health::default).ok = Some(ok);
     }

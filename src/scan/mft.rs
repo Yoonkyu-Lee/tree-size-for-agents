@@ -8,6 +8,7 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::mem::size_of;
 use std::os::windows::io::AsRawHandle;
 use std::ptr::{null, null_mut};
+use std::time::{Duration, Instant};
 use windows_sys::Win32::System::Ioctl::{FSCTL_GET_NTFS_VOLUME_DATA, NTFS_VOLUME_DATA_BUFFER};
 use windows_sys::Win32::System::IO::DeviceIoControl;
 
@@ -16,8 +17,27 @@ const NONE: usize = usize::MAX;
 
 pub(crate) fn scan(
     volume: &str,
-    mut progress: impl FnMut(u64, Option<f32>),
+    progress: impl FnMut(u64, Option<f32>),
 ) -> io::Result<Observations> {
+    scan_profiled(volume, progress).map(|(observations, _)| observations)
+}
+
+#[derive(Debug)]
+pub(crate) struct Timing {
+    pub bulk_read: Duration,
+    pub auxiliary_read: Duration,
+    pub decode: Duration,
+    pub assemble: Duration,
+    pub other: Duration,
+    pub bulk_bytes: u64,
+    pub auxiliary_bytes: u64,
+}
+
+pub(crate) fn scan_profiled(
+    volume: &str,
+    mut progress: impl FnMut(u64, Option<f32>),
+) -> io::Result<(Observations, Timing)> {
+    let start = Instant::now();
     let mut disk = Mft::open(volume)?;
     let count = usize::try_from(disk.valid / disk.record_size as u64)
         .map_err(|_| invalid("MFT record count overflow"))?;
@@ -29,9 +49,16 @@ pub(crate) fn scan(
     let block_size = (4 << 20).max(disk.cluster);
     let mut block = Aligned::new(block_size, disk.alignment);
     let mut record_offset = 0;
+    let mut bulk_read = Duration::ZERO;
+    let mut decode = Duration::ZERO;
+    let mut decode_reads = Duration::ZERO;
     while records.len() < count {
         let length = (disk.valid - record_offset).min(block_size as u64) as usize;
+        let read_before = disk.read_elapsed;
         disk.read_mft(record_offset, &mut block.bytes()[..length])?;
+        bulk_read += disk.read_elapsed - read_before;
+        let read_before = disk.read_elapsed;
+        let decode_start = Instant::now();
         for bytes in block.bytes()[..length].chunks_exact_mut(disk.record_size) {
             let index = records.len() as u64;
             let fingerprint = bytes.first_chunk::<32>().copied();
@@ -63,6 +90,8 @@ pub(crate) fn scan(
             };
             records.push(record);
         }
+        decode += decode_start.elapsed();
+        decode_reads += disk.read_elapsed - read_before;
         record_offset += length as u64;
         progress(
             records.len() as u64,
@@ -71,7 +100,26 @@ pub(crate) fn scan(
     }
     #[cfg(test)]
     eprintln!("MFT decode errors (count, first record): {decode_errors:?}");
-    assemble(volume, records, gaps, disk.cluster as u64)
+    let assembly_start = Instant::now();
+    let observations = assemble(volume, records, gaps, disk.cluster as u64)?;
+    let assemble = assembly_start.elapsed();
+    let auxiliary_read = disk.read_elapsed - bulk_read;
+    let decode = decode.saturating_sub(decode_reads);
+    let other = start
+        .elapsed()
+        .saturating_sub(bulk_read + auxiliary_read + decode + assemble);
+    Ok((
+        observations,
+        Timing {
+            bulk_read,
+            auxiliary_read,
+            decode,
+            assemble,
+            other,
+            bulk_bytes: record_offset,
+            auxiliary_bytes: disk.read_bytes.saturating_sub(record_offset),
+        },
+    ))
 }
 
 struct FileRecord {
@@ -89,6 +137,8 @@ struct Mft {
     record_size: usize,
     valid: u64,
     runs: Vec<Run>,
+    read_elapsed: Duration,
+    read_bytes: u64,
 }
 
 impl Mft {
@@ -137,6 +187,8 @@ impl Mft {
             record_size,
             valid,
             runs: Vec::new(),
+            read_elapsed: Duration::ZERO,
+            read_bytes: 0,
         };
         let mut first = Aligned::new(record_size.max(data.BytesPerSector as usize), alignment);
         let first_lcn = u64::try_from(data.MftStartLcn).map_err(|_| invalid("invalid MFT LCN"))?;
@@ -368,6 +420,16 @@ impl Mft {
     }
 
     fn read_physical(&mut self, offset: u64, bytes: &mut [u8]) -> io::Result<()> {
+        let start = Instant::now();
+        let result = self.read_aligned(offset, bytes);
+        self.read_elapsed += start.elapsed();
+        if result.is_ok() {
+            self.read_bytes += bytes.len() as u64;
+        }
+        result
+    }
+
+    fn read_aligned(&mut self, offset: u64, bytes: &mut [u8]) -> io::Result<()> {
         if bytes.is_empty() {
             return Ok(());
         }

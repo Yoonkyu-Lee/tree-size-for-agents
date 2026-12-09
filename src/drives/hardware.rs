@@ -11,7 +11,11 @@ use windows_sys::Win32::System::IO::DeviceIoControl;
 
 const SHARE: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 
-pub(super) fn describe(drive: &mut Drive, mut progress: impl FnMut(&Drive)) {
+pub(super) fn describe(
+    drive: &mut Drive,
+    mut basic: impl FnMut(&Drive),
+    mut progress: impl FnMut(&Drive),
+) {
     let Ok(volume) = device_handle(&format!(r"\\.\{}", drive.letter), false) else {
         return;
     };
@@ -82,13 +86,18 @@ pub(super) fn describe(drive: &mut Drive, mut progress: impl FnMut(&Drive)) {
     progress(drive);
 
     if bus == BusTypeNvme {
+        basic(drive);
         drive.health = smart::nvme_health(device);
     } else if [BusTypeAta, BusTypeSata, BusTypeUsb].contains(&bus) {
         // These pass-through IOCTLs require a read/write handle. smart::ata
         // accepts only IDENTIFY, SMART READ DATA and SMART RETURN STATUS.
         if let Ok(pass) = device_handle(&path, true) {
-            smart::ata(&pass, bus == BusTypeUsb, drive, progress);
+            smart::ata(&pass, bus == BusTypeUsb, drive, basic, progress);
+        } else {
+            basic(drive);
         }
+    } else {
+        basic(drive);
     }
 }
 

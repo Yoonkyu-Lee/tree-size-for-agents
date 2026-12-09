@@ -63,7 +63,7 @@ pub struct Health {
     pub pending_sectors: Option<u64>,
 }
 
-/// 지금 연결된 볼륨. 100 ms 안에 끝나야 한다.
+/// 지금 연결된 볼륨. 기본 장치 정보는 100ms 목표로 확인하고 SMART 응답은 더 기다린다.
 pub fn list() -> Result<Vec<Drive>, String> {
     list_excluding(&[])
 }

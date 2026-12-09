@@ -50,6 +50,10 @@ fn index(snapshot: &str, delta: u64) -> MemoryIndex {
     let repo = push(Some(root), "WorkProject", dir, 0, 0);
     push(Some(repo), "Cargo.toml", file, 4096, TIME - 10_000);
     push(Some(repo), "src.rs", file, 3 * GIB, TIME - 5000);
+    let dormant = push(Some(root), "Dormant", dir, 0, 0);
+    push(Some(dormant), "Cargo.toml", file, 4096, old);
+    let generated = push(Some(dormant), "target", dir, 0, 0);
+    push(Some(generated), "app.exe", file, 2 * GIB, old);
     let users = push(Some(root), "Users", dir, 0, 0);
     let profile = push(Some(users), "test", dir, 0, 0);
     let videos = push(Some(profile), "Videos", dir, 0, 0);
@@ -137,6 +141,10 @@ fn connected_backup_has_verified_copy_and_disconnected_backup_is_blocked() {
     assert_eq!(item["alternatives"][0]["recommendation"], "move");
     assert_eq!(item["alternatives"][0]["blocked"], false);
     assert_eq!(item["alternatives"][0]["frees_on_source"], 7 * GIB);
+    assert_eq!(connected.total_frees, 2 * GIB);
+    let cleanup = action(&connected, "C:\\Dormant\\target");
+    assert_eq!(cleanup["recommendation"], "cleanup");
+    assert_eq!(cleanup["frees_on_source"], 2 * GIB);
     assert_eq!(item["needs_on_target"], 7 * GIB);
     assert_eq!(item["method"]["steps"][0]["required_free"], 7 * GIB);
     assert!(item["method"]["steps"][0]["do"]
@@ -184,7 +192,7 @@ fn failing_device_or_bad_sectors_blocks_transfer() {
         let item = action(&report, "C:\\WindowsImageBackup");
         assert_eq!(item["blocked"], true);
         assert!(item["blocked_reason"].is_string());
-        assert_eq!(report.total_frees, 0);
+        assert_eq!(report.total_frees, 2 * GIB);
     }
 }
 

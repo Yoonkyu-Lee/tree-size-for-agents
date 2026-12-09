@@ -130,6 +130,14 @@ impl Finding {
                 distribution(projects.values().map(|entry| (entry.0, entry.2)), reference);
             evidence["artifact_age_distribution"] =
                 distribution(projects.values().map(|entry| (entry.1, entry.2)), reference);
+            if let Some(location) = self.locations.iter().find(|location| {
+                projects
+                    .get(&location.workspace)
+                    .and_then(|project| age_days(project.0, reference))
+                    .is_some_and(|days| days > 30)
+            }) {
+                evidence["largest_location_in_project_over_30d"] = location.json(index, reference);
+            }
         }
         let mut action = json!({"id": rule.action.id, "cwd": cwd, "note": rule.action.note});
         if let Some(command) = &rule.action.command {

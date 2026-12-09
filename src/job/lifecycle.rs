@@ -409,6 +409,78 @@ mod tests {
         benchmark_volume(Backend::Dir);
     }
 
+    #[test]
+    #[ignore = "profiles one read-only MFT scan of C:"]
+    fn profile_mft_c() {
+        profile_mft("C:");
+    }
+
+    #[test]
+    #[ignore = "profiles one read-only MFT scan of D:"]
+    fn profile_mft_d() {
+        profile_mft("D:");
+    }
+
+    fn profile_mft(volume: &str) {
+        let key = volume_key(volume).unwrap();
+        let store = Store::open(key, true).unwrap();
+        let _lock = store.lock().unwrap();
+        assert!(store
+            .state::<State>()
+            .unwrap()
+            .is_none_or(|state| !state.running()));
+        let (size, free_before) = win::volume_usage(volume).unwrap();
+        let started = time_since_epoch();
+        let id = format!("{:032x}", started.as_nanos());
+        let clock = Instant::now();
+        let (obs, stats) = mft::scan_profiled(volume, |_, _| {}).unwrap();
+        let built_at = Instant::now();
+        let index = build(obs, volume, Backend::Mft, &id, started.as_secs() as i64).unwrap();
+        let built = built_at.elapsed();
+        let published_at = Instant::now();
+        let snapshot = store.publish(&index, &id).unwrap();
+        let published = published_at.elapsed();
+        let elapsed = clock.elapsed();
+        let read = stats.bulk_read + stats.auxiliary_read;
+        let mft_bytes = stats.bulk_bytes;
+        let auxiliary_bytes = stats.auxiliary_bytes;
+        eprintln!(
+            "{volume} total={elapsed:?} read={read:?} read_share={:.1}% bulk_read={:?} aux_read={:?} bytes={mft_bytes}/{auxiliary_bytes} decode={:?} assemble={:?} other={:?} build={built:?} publish={published:?}",
+            100.0 * read.as_secs_f64() / elapsed.as_secs_f64(),
+            stats.bulk_read, stats.auxiliary_read, stats.decode, stats.assemble, stats.other,
+        );
+        let used_before = size - free_before;
+        let used_after = index.meta().volume_size - index.meta().volume_free;
+        let allocated = index.stat(index.root()).allocated;
+        eprintln!(
+            "{volume} nodes={} allocated={allocated} gaps={} snapshot_bytes={} used_before={used_before} used_after={used_after} unobserved={} peak_ws={}",
+            index.len(), index.meta().gaps.len(), fs::metadata(snapshot).unwrap().len(),
+            i128::from(used_after) - i128::from(allocated), peak_working_set(),
+        );
+        for name in [
+            "$MFT",
+            "$MFTMirr",
+            "$LogFile",
+            "$Volume",
+            "$AttrDef",
+            "$Bitmap",
+            "$Boot",
+            "$BadClus",
+            "$Secure",
+            "$UpCase",
+            "$Extend",
+            "System Volume Information",
+        ] {
+            if let Some(id) = index.child(index.root(), name) {
+                eprintln!("{volume} {name} allocated={}", index.stat(id).allocated);
+            }
+        }
+        assert!(index.meta().gaps.iter().all(|gap| {
+            !(gap.reason == "orphan"
+                && (12..=15).any(|id| gap.path.ends_with(&format!("$MFT#{id}"))))
+        }));
+    }
+
     fn benchmark_volume(backend: Backend) {
         let store = Store::open('C', true).unwrap();
         let _lock = store.lock().unwrap();

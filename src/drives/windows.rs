@@ -10,8 +10,14 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::SystemInformation::GetWindowsDirectoryW;
 
 pub(super) fn list(excluded: &[String]) -> Result<Vec<Drive>, String> {
-    // Leave room for the Windows wait timer's scheduling granularity.
-    let deadline = Instant::now() + Duration::from_millis(84);
+    list_with_deadline(excluded, true)
+}
+
+fn list_with_deadline(excluded: &[String], with_health: bool) -> Result<Vec<Drive>, String> {
+    // Basic properties already in hand remain available when device firmware
+    // takes longer to finish its SMART queries.
+    let timeout = if with_health { 650 } else { 84 };
+    let deadline = Instant::now() + Duration::from_millis(timeout);
     let mut mask = unsafe { GetLogicalDrives() };
     if mask == 0 {
         return Err(io::Error::last_os_error().to_string());
@@ -34,7 +40,7 @@ pub(super) fn list(excluded: &[String]) -> Result<Vec<Drive>, String> {
         .collect::<Result<Vec<_>, _>>()?;
     Ok(probes
         .iter()
-        .filter_map(|probe| probe.wait(deadline))
+        .filter_map(|probe| probe.wait(deadline, with_health))
         .collect())
 }
 
@@ -47,6 +53,7 @@ struct Probe {
 #[derive(Default)]
 struct ProbeState {
     drive: Option<Drive>,
+    basic: Option<Drive>,
     done: bool,
 }
 
@@ -55,17 +62,26 @@ impl Probe {
         self.state.lock().unwrap().drive = Some(drive.clone());
     }
 
-    fn wait(&self, deadline: Instant) -> Option<Drive> {
+    fn basic(&self, drive: &Drive) {
+        self.state.lock().unwrap().basic = Some(drive.clone());
+        self.ready.notify_all();
+    }
+
+    fn wait(&self, deadline: Instant, with_health: bool) -> Option<Drive> {
         let state = self.state.lock().unwrap();
         let (state, _) = self
             .ready
             .wait_timeout_while(
                 state,
                 deadline.saturating_duration_since(Instant::now()),
-                |state| !state.done,
+                |state| !state.done && (with_health || state.basic.is_none()),
             )
             .unwrap();
-        state.drive.clone()
+        if with_health {
+            state.drive.clone()
+        } else {
+            state.basic.as_ref().or(state.drive.as_ref()).cloned()
+        }
     }
 }
 
@@ -86,7 +102,11 @@ fn request(bit: usize, system: bool) -> Result<Arc<Probe>, String> {
         .spawn(move || {
             if let Some(mut drive) = describe(b'A' + bit as u8, system) {
                 worker.publish(&drive);
-                hardware::describe(&mut drive, |drive| worker.publish(drive));
+                hardware::describe(
+                    &mut drive,
+                    |drive| worker.basic(drive),
+                    |drive| worker.publish(drive),
+                );
                 worker.publish(&drive);
             }
             worker.state.lock().unwrap().done = true;
@@ -202,5 +222,19 @@ mod tests {
         assert_eq!(d.bus, "USB");
         assert!(d.detachable && !d.system);
         assert_eq!(drives.len(), 2);
+    }
+
+    #[test]
+    #[ignore = "measures basic C: and D: hardware information without waiting for SMART"]
+    fn c_and_d_basic_hardware() {
+        let exclude: Vec<_> = (b'A'..=b'Z')
+            .filter(|letter| !matches!(letter, b'C' | b'D'))
+            .map(|letter| format!("{}:", char::from(letter)))
+            .collect();
+        let start = std::time::Instant::now();
+        let drives = list_with_deadline(&exclude, false).unwrap();
+        eprintln!("basic drive list time: {:?}", start.elapsed());
+        assert_eq!(drives.len(), 2);
+        assert!(drives.iter().all(|drive| drive.health.is_none()));
     }
 }

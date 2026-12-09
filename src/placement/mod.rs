@@ -541,14 +541,12 @@ impl Context<'_> {
         });
         let source_gap = stat.flags & flags::INCOMPLETE != 0;
         let transfer = matches!(mode, Recommendation::Move | Recommendation::Archive);
-        let blocked_reason = if transfer {
-            if source_gap {
-                Some("Incomplete source observations need verification before transfer.")
-            } else {
-                destination.map_or(Some("There is no eligible destination."), |destination| {
-                    destination.blocked_reason
-                })
-            }
+        let blocked_reason = if source_gap && (transfer || mode == Recommendation::Cleanup) {
+            Some("Incomplete source observations need verification before changing this path.")
+        } else if transfer {
+            destination.map_or(Some("There is no eligible destination."), |destination| {
+                destination.blocked_reason
+            })
         } else {
             None
         };
