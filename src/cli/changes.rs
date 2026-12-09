@@ -285,6 +285,7 @@ mod tests {
             accounting: None,
             usn: None,
             incremental: None,
+            incremental_fallback: None,
             gaps: Vec::new(),
         });
         let mut push = |parent, name: &str, file_id, kind, allocated| {
@@ -397,9 +398,30 @@ mod tests {
         )
         .unwrap();
         report.grown[0].rolled_up = 3;
+        report.shrunk[0].rolled_up = 2;
         let rows = ChangeRows::new(&report);
-        assert_eq!(rows.row(0, 0).1["rolled_up"], 3);
-        assert!(rows.row(1, 0).1.get("rolled_up").is_none());
+        for (position, direction, count, change) in [
+            (0, "increases", 3, &report.grown[0]),
+            (1, "decreases", 2, &report.shrunk[0]),
+        ] {
+            let (_, row) = rows.row(position, 0);
+            assert_eq!(row["rollup"], direction);
+            assert_eq!(row["rolled_up"], count);
+            assert_eq!(row["dir_old_allocated"], change.old_allocated);
+            assert_eq!(row["dir_new_allocated"], change.new_allocated);
+            for key in [
+                "old_allocated",
+                "new_allocated",
+                "old_allocated_h",
+                "new_allocated_h",
+            ] {
+                assert!(row.get(key).is_none(), "{key}");
+            }
+        }
+        let (_, moved) = rows.row(2, 0);
+        assert!(moved.get("rollup").is_none());
+        assert!(moved.get("dir_old_allocated").is_none());
+        assert!(moved["old_allocated"].is_number());
     }
 
     #[test]
@@ -644,10 +666,6 @@ impl Rows for ChangeRows<'_> {
             "path": change.path,
             "kind": if change.is_dir { "dir" } else { "file" },
             "files_delta": change.files_delta,
-            "old_allocated": change.old_allocated,
-            "old_allocated_h": human(change.old_allocated),
-            "new_allocated": change.new_allocated,
-            "new_allocated_h": human(change.new_allocated),
             "existed_before": change.existed_before,
             "exists_now": change.exists_now,
             "incomplete": change.incomplete,
@@ -655,6 +673,21 @@ impl Rows for ChangeRows<'_> {
         size_fields(&mut item, "allocated_delta", Some(change.allocated_delta));
         if change.rolled_up != 0 {
             item["rolled_up"] = json!(change.rolled_up);
+            item["rollup"] = json!(if section == "grown" {
+                "increases"
+            } else {
+                "decreases"
+            });
+            // For a rollup the engine reports the full directory allocation at both times.
+            item["dir_old_allocated"] = json!(change.old_allocated);
+            item["dir_new_allocated"] = json!(change.new_allocated);
+            item["dir_old_allocated_h"] = json!(human(change.old_allocated));
+            item["dir_new_allocated_h"] = json!(human(change.new_allocated));
+        } else {
+            item["old_allocated"] = json!(change.old_allocated);
+            item["new_allocated"] = json!(change.new_allocated);
+            item["old_allocated_h"] = json!(human(change.old_allocated));
+            item["new_allocated_h"] = json!(human(change.new_allocated));
         }
         if let Some(from) = &change.moved_from {
             item["moved_from"] = json!(from);

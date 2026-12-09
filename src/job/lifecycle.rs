@@ -37,7 +37,7 @@ struct State {
     elapsed_ms: u64,
     entries_seen: u64,
     progress: Option<f32>,
-    #[serde(default)]
+    #[serde(default = "legacy_scan_mode")]
     mode: ScanMode,
     #[serde(default)]
     incremental_fallback: Option<String>,
@@ -63,6 +63,10 @@ struct IncrementalProfile {
     parent_slots: usize,
     #[serde(default)]
     parent_lookup_us: u64,
+}
+
+fn legacy_scan_mode() -> ScanMode {
+    ScanMode::Full
 }
 
 impl State {
@@ -158,6 +162,9 @@ fn status_for(volume: String, key: char, volume_guid: &str) -> Result<Status, Jo
         progress: None,
         latest_snapshot_id: None,
         latest_snapshot_at: None,
+        base_full_snapshot_id: None,
+        base_full_observed_at: None,
+        chain_length: None,
         incremental_fallback: None,
     };
     let store = match Store::open(key, false) {
@@ -198,6 +205,19 @@ fn status_for(volume: String, key: char, volume_guid: &str) -> Result<Status, Jo
         }
     }
     if let Some(meta) = latest {
+        result.chain_length = Some(chain_length(&meta));
+        if let Some((id, at)) = base_full(&meta) {
+            result.base_full_snapshot_id = Some(id.to_owned());
+            result.base_full_observed_at = Some(at);
+        }
+        if result
+            .scan_id
+            .as_ref()
+            .is_none_or(|id| id == &meta.snapshot_id)
+            && result.incremental_fallback.is_none()
+        {
+            result.incremental_fallback = meta.incremental_fallback;
+        }
         result.latest_snapshot_id = Some(meta.snapshot_id);
         result.latest_snapshot_at = Some(meta.finished_at);
     }
@@ -415,6 +435,7 @@ fn execute(store: &Store, volume: &str, backend: Backend, state: &mut State) -> 
         &state.id,
         state.started_at,
         raw.as_ref(),
+        state.incremental_fallback.clone(),
     )?;
     if let Some(profile) = &mut state.incremental_profile {
         profile.build_ms = ms(build_start.elapsed());
@@ -449,6 +470,42 @@ fn execute(store: &Store, volume: &str, backend: Backend, state: &mut State) -> 
 
 // C: sampled lookups took about 0.34 s for 2048 records and 0.64 s for 4096.
 const INCREMENTAL_RECORD_LIMIT: usize = 2048;
+const MAX_INCREMENTAL_CHAIN: u32 = 20;
+const MAX_FULL_SCAN_AGE: i64 = 24 * 60 * 60;
+
+fn chain_length(meta: &Meta) -> u32 {
+    meta.incremental
+        .as_ref()
+        .map_or(0, |info| info.chain_length)
+}
+
+fn base_full(meta: &Meta) -> Option<(&str, i64)> {
+    match &meta.incremental {
+        None => Some((&meta.snapshot_id, meta.finished_at)),
+        Some(info) if !info.base_full_snapshot_id.is_empty() && info.base_full_observed_at != 0 => {
+            Some((&info.base_full_snapshot_id, info.base_full_observed_at))
+        }
+        Some(_) => None,
+    }
+}
+
+fn incremental_lineage(meta: &Meta, at: i64) -> Result<IncrementalInfo, &'static str> {
+    let chain = chain_length(meta);
+    if chain >= MAX_INCREMENTAL_CHAIN {
+        return Err("chain_limit");
+    }
+    let (id, observed_at) = base_full(meta).ok_or("base_full_snapshot_unknown")?;
+    if !(0..MAX_FULL_SCAN_AGE).contains(&at.saturating_sub(observed_at)) {
+        return Err("full_scan_age");
+    }
+    Ok(IncrementalInfo {
+        base_snapshot_id: meta.snapshot_id.clone(),
+        base_full_snapshot_id: id.to_owned(),
+        base_full_observed_at: observed_at,
+        changed_records: 0,
+        chain_length: chain + 1,
+    })
+}
 
 fn try_incremental(
     store: &Store,
@@ -479,16 +536,7 @@ fn try_incremental(
     .map_err(|error| format!("incremental_baseline_invalid: {error}"))?
     .ok_or("incremental_baseline_format_unsupported")?;
     let checkpoint = meta.usn.as_ref().ok_or("incremental_checkpoint_missing")?;
-    let chain = meta
-        .incremental
-        .as_ref()
-        .map_or(0, |info| info.chain_length);
-    if chain >= 24 {
-        return Err("incremental_chain_limit".into());
-    }
-    if !(0..86_400).contains(&now().saturating_sub(image.full_started_at)) {
-        return Err("incremental_full_scan_due".into());
-    }
+    let mut lineage = incremental_lineage(meta, now())?;
     // NTFS internal allocations can change without a normal file
     // notification. This includes the journal's own sparse data stream.
     let mut pending: Vec<_> = baseline
@@ -508,11 +556,8 @@ fn try_incremental(
         &metadata_refs,
         INCREMENTAL_RECORD_LIMIT,
     )?;
-    observations.incremental = Some(IncrementalInfo {
-        base_snapshot_id: meta.snapshot_id.clone(),
-        changed_records,
-        chain_length: chain + 1,
-    });
+    lineage.changed_records = changed_records;
+    observations.incremental = Some(lineage);
     let profile = IncrementalProfile {
         base_open_ms,
         unpack_ms: ms(stages.unpack),
@@ -589,7 +634,16 @@ fn build(
     id: &str,
     started_at: i64,
 ) -> io::Result<MemoryIndex> {
-    build_index(obs, volume, volume_guid, backend, id, started_at, None)
+    build_index(
+        obs,
+        volume,
+        volume_guid,
+        backend,
+        id,
+        started_at,
+        None,
+        None,
+    )
 }
 
 fn build_index(
@@ -600,6 +654,7 @@ fn build_index(
     id: &str,
     started_at: i64,
     raw: Option<&crate::index::raw::Image>,
+    incremental_fallback: Option<String>,
 ) -> io::Result<MemoryIndex> {
     let (volume_size, volume_free) = win::volume_usage(volume)?;
     let mut builder = IndexBuilder::new(Meta {
@@ -616,6 +671,7 @@ fn build_index(
         accounting: obs.accounting,
         usn: obs.usn,
         incremental: obs.incremental,
+        incremental_fallback,
         gaps: obs.gaps,
     });
     builder.reserve(obs.entries.len(), raw.map_or(0, |image| image.text.len()));
@@ -697,6 +753,10 @@ fn volume_error(volume: &str, error: io::Error) -> JobError {
 }
 
 #[cfg(test)]
+#[path = "../../tests/fixtures/vhdx_guard.rs"]
+mod vhdx_guard;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::index::{flags, Kind, NodeId};
@@ -717,6 +777,60 @@ mod tests {
                 Err(JobError::VolumeNotFound(_))
             ));
         }
+    }
+
+    #[test]
+    fn full_policy_uses_completed_chain_length_and_original_full_observation_time() {
+        assert_eq!(ScanMode::default(), ScanMode::Incremental);
+        let observed = 1234;
+        let baseline_id = format!("{:032x}", 100);
+        let full = fixture_index(&baseline_id, VOLUME_A, observed)
+            .meta()
+            .clone();
+        let mut latest = full.clone();
+        for chain in 1..=MAX_INCREMENTAL_CHAIN {
+            let snapshot_id = format!("{:032x}", 100 + chain);
+            let at = observed + i64::from(chain);
+            let info = incremental_lineage(&latest, at).unwrap();
+            assert_eq!(info.chain_length, chain);
+            assert_eq!(info.base_snapshot_id, latest.snapshot_id);
+            assert_eq!(info.base_full_snapshot_id, baseline_id);
+            assert_eq!(info.base_full_observed_at, observed);
+            latest.snapshot_id = snapshot_id;
+            latest.finished_at = at;
+            latest.incremental = Some(info);
+        }
+        assert_eq!(
+            incremental_lineage(&latest, observed + 60),
+            Err("chain_limit")
+        );
+        assert!(incremental_lineage(&full, observed + MAX_FULL_SCAN_AGE - 1).is_ok());
+        assert_eq!(
+            incremental_lineage(&full, observed + MAX_FULL_SCAN_AGE),
+            Err("full_scan_age")
+        );
+        let mut recent = full.clone();
+        recent.finished_at = observed + MAX_FULL_SCAN_AGE - 1;
+        recent.incremental = Some(incremental_lineage(&full, recent.finished_at).unwrap());
+        assert_eq!(
+            incremental_lineage(&recent, recent.finished_at + 1),
+            Err("full_scan_age")
+        );
+        assert_eq!(
+            incremental_lineage(&full, observed - 1),
+            Err("full_scan_age")
+        );
+
+        latest.incremental = Some(
+            serde_json::from_str(
+                r#"{"base_snapshot_id":"old","changed_records":7,"chain_length":2}"#,
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            incremental_lineage(&latest, observed + 60),
+            Err("base_full_snapshot_unknown")
+        );
     }
 
     const VOLUME_A: &str = r"\\?\Volume{11111111-1111-1111-1111-111111111111}\";
@@ -743,6 +857,7 @@ mod tests {
             }),
             usn: None,
             incremental: None,
+            incremental_fallback: None,
             gaps: Vec::new(),
         });
         for (parent, name, kind, size) in [
@@ -807,6 +922,7 @@ mod tests {
                     next_usn,
                 }),
                 incremental: None,
+                incremental_fallback: None,
             });
             builder
                 .push(Entry {
@@ -901,6 +1017,114 @@ mod tests {
             store.latest_meta(VOLUME_A).unwrap().unwrap().snapshot_id,
             next_id
         );
+    }
+
+    #[test]
+    #[ignore = "kills a worker with a staged real T: snapshot before the publication rename"]
+    fn vhdx_interruption_before_snapshot_rename() {
+        use std::io::{BufRead, Read, Write};
+        use std::process::{Command, Stdio};
+
+        const TEST: &str = "job::lifecycle::tests::vhdx_interruption_before_snapshot_rename";
+        const CHILD: &str = "TSA_W1_VHDX_STAGE_CHILD";
+        const READY: &str = "TSA_W1_VHDX_STAGE_READY";
+        if !vhdx_guard::verify_test_volume() {
+            eprintln!("attach target/testvol/tsa.vhdx as T: (TSATEST) to run this test");
+            return;
+        }
+        let guid = win::volume_guid("T:").unwrap();
+        let stage = |store: &Store, id: &str| {
+            let mut observations = mft::scan("T:", |_, _| {}).unwrap();
+            assert!(observations.gaps.is_empty());
+            let raw = observations.raw.take().unwrap();
+            let index = build_index(
+                observations,
+                "T:",
+                &guid,
+                Backend::Mft,
+                id,
+                now(),
+                Some(&raw),
+                None,
+            )
+            .unwrap();
+            assert!(
+                index.meta().usn.is_some(),
+                "enable the journal using the T: integration test first"
+            );
+            store.stage_snapshot(&index, id, Some(&raw)).unwrap()
+        };
+        if let Ok(child) = std::env::var(CHILD) {
+            let (folder, id) = child.split_once('|').unwrap();
+            assert!(folder.starts_with("tsa-test-") && valid_id(id));
+            let store = Store::test_folder(folder).unwrap();
+            let _staged = stage(&store, id);
+            println!("{READY}");
+            io::stdout().flush().unwrap();
+            let _ = io::stdin().read_exact(&mut [0]);
+            return;
+        }
+
+        let store = Store::test_store().unwrap();
+        let prior_id = format!("{:032x}", time_since_epoch().as_nanos());
+        let prior = stage(&store, &prior_id);
+        let prior_path = {
+            let _lock = store.lock().unwrap();
+            store.commit_snapshot(&prior, &prior_id).unwrap().0
+        };
+        drop(prior);
+        let (before, _) = store.incremental_base(&guid).unwrap().unwrap();
+        let checkpoint = before.meta().usn.clone().unwrap();
+        drop(before);
+
+        let id = format!("{:032x}", time_since_epoch().as_nanos());
+        let marker = std::path::Path::new(r"T:\").join(format!("tsa-interruption-{id}"));
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&marker)
+            .unwrap()
+            .write_all(b"staging a new snapshot must not replace the old checkpoint")
+            .unwrap();
+        let folder = store.test_path().file_name().unwrap().to_str().unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--ignored", "--nocapture"])
+            .env(CHILD, format!("{folder}|{id}"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let output = child.stdout.take().unwrap();
+        let (send, ready) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            for line in io::BufReader::new(output).lines().map_while(Result::ok) {
+                if line.contains(READY) {
+                    let _ = send.send(());
+                }
+            }
+        });
+        let readiness = ready.recv_timeout(Duration::from_secs(30));
+        let killed = child.kill();
+        let exit = child.wait().unwrap();
+        reader.join().unwrap();
+        fs::remove_file(marker).unwrap();
+        readiness.expect("T: child never reached the pre-publication boundary");
+        killed.unwrap();
+        assert!(!exit.success());
+
+        let temp = store.test_path().join(format!("{id}.snapshot.tmp"));
+        let staged = snapshot::read_meta(&temp).unwrap();
+        assert!(staged.usn.as_ref().unwrap().next_usn > checkpoint.next_usn);
+        let (after, raw) = store.incremental_base(&guid).unwrap().unwrap();
+        assert_eq!(after.meta().snapshot_id, prior_id);
+        assert_eq!(after.meta().usn.as_ref(), Some(&checkpoint));
+        assert!(raw.is_some());
+        assert_eq!(store.snapshots().unwrap(), [prior_path]);
+        let _lock = store.lock().unwrap();
+        store.cleanup_interrupted();
+        assert!(!temp.exists());
+        assert!(!store.test_path().join(format!("{id}.raw.tmp")).exists());
+        eprintln!("PASS real T: process interruption before publication");
     }
 
     #[test]
@@ -1171,36 +1395,6 @@ mod tests {
             None => baseline.embedded_raw().unwrap().unwrap(),
         };
         mft::profile_live_records(volume, &raw, &[256, 1024, 2048, 4096]);
-    }
-
-    #[test]
-    #[ignore = "attributes allocation differences from the last incremental/full C: pair to observed USN file references"]
-    fn audit_last_incremental_full_c_pair() {
-        let guid = win::volume_guid("C:").unwrap();
-        let store = Store::open('C', false).unwrap();
-        let snapshots = store.catalog(&guid).unwrap();
-        let open = |path: &std::path::Path| {
-            let marker = store.marker(path);
-            snapshot::Snapshot::open_verified(path, true, marker.as_ref()).unwrap()
-        };
-        let full = open(&snapshots[0].0);
-        let incremental = open(&snapshots[1].0);
-        assert!(full.meta().incremental.is_none() && incremental.meta().incremental.is_some());
-        let (Some(before), Some(after)) = (
-            incremental.embedded_raw().unwrap(),
-            full.embedded_raw().unwrap(),
-        ) else {
-            eprintln!("the pair does not retain both legacy embedded images");
-            return;
-        };
-        mft::audit_live_allocation_changes(
-            "C:",
-            &before,
-            &after,
-            incremental.meta().usn.as_ref().unwrap(),
-            full.meta().usn.as_ref().unwrap(),
-        )
-        .unwrap();
     }
 
     #[test]

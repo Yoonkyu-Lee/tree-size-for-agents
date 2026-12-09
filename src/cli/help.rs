@@ -6,7 +6,7 @@ Start: tsa drives -> tsa scan -> tsa status -> tsa insights -> tsa placement.
 Then use tsa explain, tsa top, tsa find or tsa types. Compare with tsa diff.
 
 drives: free space and device health.
-scan [--full|--incremental]: start a background scan.
+scan [--full]: refresh changed entries when possible.
 status: check scan and retained snapshots.
 insights [--category CATEGORY]: usage patterns.
 placement: plan cleanup, moves and retention.
@@ -65,10 +65,14 @@ device_info_observed_at and device_info_age_s describe when the device
 information was observed, including for cached observations.
 Use the GUID to identify a volume after reconnecting it.
 ", false),
-        "scan" => ("Usage: tsa scan <volume> [--backend auto|mft|dir] [--full|--incremental] [--wait]
+        "scan" => ("Usage: tsa scan [volume] [--backend auto|mft|dir] [--full] [--wait]
                [--volume VOLUME] [--max-bytes 6000] [--pretty].
 auto selects a supported backend. mft may require an elevated terminal.
-Full scans are the default. --incremental tries a USN refresh and may fall back to a full scan.
+The default refresh reads only changes when possible (about 2 seconds in testing).
+A full scan takes over automatically when needed and produces the same result.
+The next refresh runs a full scan after 20 incremental refreshes or 24 hours
+since the last full scan.
+Use --full to request a full scan immediately.
 data.scan_id identifies the background scan. already_running means it reused
 an existing scan. --wait includes the final data.status. Otherwise poll
 tsa status <volume> and query when a snapshot is available.
@@ -78,12 +82,18 @@ data.phase is idle, scanning, building, done or failed. progress is a fraction
 or null, and entries_seen counts observed entries. latest_snapshot_id identifies
 the usable snapshot. Queries always read the last fully published snapshot.
 Refreshing means a newer snapshot is being prepared.
+Refreshes read only changes when possible (about 2 seconds in testing). When needed,
+the tool switches to a full scan and produces the same result.
 data.snapshots lists retained IDs, observed_at, age_s, backend, stable_file_ids
 and roles (latest, previous, 1d, 7d). Diff needs stable file IDs on both sides.
-data.incremental_fallback explains a full-scan replacement. The fallback
-does not change the published result.
+data.incremental_fallback explains why a full scan replaced an incremental refresh.
+data.base_full_snapshot_id and base_full_observed_at identify the full scan
+that started the published snapshot's lineage. base_full_observed_local gives
+its local time. data.chain_length counts completed incremental refreshes
+since that full scan and is zero for a full snapshot.
 snapshot.incremental shows base_snapshot_id, changed_records and chain_length
-when the published snapshot was built incrementally.
+when the published snapshot was built incrementally. Its base_snapshot_id
+identifies the immediately preceding snapshot.
 snapshot.stale and snapshot.hint tell you how to refresh or check progress.
 ", false),
         "top" => ("Usage: tsa top [path] [-n 20] [--by allocated|reclaimable|files] [--kind dir|file|any].
@@ -139,7 +149,8 @@ placement headline: safe cleanup, cleanup needing review, and conditional moves 
 Categories: rust, node, python, jvm-dotnet-go, dev-tools, windows, browsers,
 apps, user-files. Default view is summary. Read summary.headline for safe and
 review-dependent reclaimable space and unexplained allocation. Highlights locate
-large paths. breakdown has detailed totals and the top two findings per category.
+large paths. breakdown has the top two findings per category. Runtime disk images
+appear in breakdown.retained outside category totals.
 summary.sections lists counts. next gives commands. --only combines with --category.
 data.findings show risk, evidence, locations, action and loss.
 Use explain or top on an unexplained path before proposing an action.
@@ -156,6 +167,8 @@ unique allocation. unexplained_delta includes reserved space and filesystem
 metadata when known. other_unexplained_delta is the remainder. The optional
 scope_allocated_delta is specific to the queried path.
 data.grown and data.shrunk list the biggest signed changes (-n per list).
+rollup marks a sum of rolled_up smaller increases or decreases. The
+dir_old_allocated and dir_new_allocated fields show the entire directory.
 data.moved reports same-volume moves. summary.moves gives count and examples
 within the query's filters. incomplete marks uncertain
 rows. rest counts unshown rows and sums their signed allocation deltas.

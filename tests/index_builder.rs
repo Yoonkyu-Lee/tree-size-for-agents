@@ -37,6 +37,7 @@ fn builder() -> IndexBuilder {
         accounting: None,
         usn: None,
         incremental: None,
+        incremental_fallback: None,
         gaps: Vec::new(),
     })
 }

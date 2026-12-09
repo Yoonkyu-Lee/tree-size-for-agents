@@ -121,6 +121,8 @@ struct DiskMeta {
     usn: Option<UsnCheckpoint>,
     #[serde(default)]
     incremental: Option<IncrementalInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    incremental_fallback: Option<String>,
     #[serde(with = "gap_vec")]
     gaps: Vec<Gap>,
 }

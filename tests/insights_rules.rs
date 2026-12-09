@@ -28,6 +28,7 @@ impl Fixture {
                 accounting: None,
                 usn: None,
                 incremental: None,
+                incremental_fallback: None,
                 gaps: vec![],
             }),
             next_file_id: 1,
@@ -374,6 +375,45 @@ fn finding_reclaims_a_hardlink_only_when_all_locations_are_selected() {
     );
     let one = findings(&index, targets[0]);
     assert_eq!(one[0]["reclaimable"], 0);
+}
+
+#[test]
+fn runtime_disk_images_are_retained_outside_candidate_categories() {
+    let mut fixture = Fixture::new();
+    let users = fixture.dir(0, "Users");
+    let profile = fixture.dir(users, "test");
+    let app_data = fixture.dir(profile, "AppData");
+    let roaming = fixture.dir(app_data, "Roaming");
+    let code = fixture.dir(roaming, "Code");
+    let cache = fixture.dir(code, "Cache");
+    fixture.file(cache, "payload", 150 * MIB, OLD);
+    let local = fixture.dir(app_data, "Local");
+    let wsl = fixture.dir(local, "wsl");
+    let distro = fixture.dir(wsl, "test-distro");
+    fixture.file(distro, "ext4.vhdx", 17 * 1024 * MIB, OLD);
+    let index = fixture.finish();
+    let report = insights::collect(&index, index.root(), Some("dev-tools"), MIB, OBSERVED).unwrap();
+    let summary = report.summary(&index);
+    let breakdown = &summary["breakdown"];
+    assert_eq!(breakdown["categories"][0]["allocated"], 150 * MIB);
+    assert_eq!(
+        breakdown["categories"][0]["top_findings"][0]["title"],
+        "Visual Studio Code caches"
+    );
+    assert_eq!(
+        breakdown["categories"][0]["top_findings"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(breakdown["retained"]["allocated"], 17 * 1024 * MIB);
+    assert_eq!(
+        breakdown["retained"]["top_findings"][0]["recommendation"],
+        "keep_on_ssd"
+    );
+    assert_eq!(breakdown["classified_allocated"], (17 * 1024 + 150) * MIB);
+    assert_eq!(summary["headline"]["reclaimable_needs_review"], 150 * MIB);
 }
 
 #[test]

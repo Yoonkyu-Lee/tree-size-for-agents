@@ -30,6 +30,7 @@ impl Fixture {
             accounting,
             usn: None,
             incremental: None,
+            incremental_fallback: None,
             gaps: Vec::new(),
         });
         builder
@@ -496,6 +497,7 @@ fn different_volume_guid_is_rejected() {
             accounting: None,
             usn: None,
             incremental: None,
+            incremental_fallback: None,
             gaps: Vec::new(),
         });
         builder

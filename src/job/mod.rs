@@ -2,6 +2,8 @@
 //! cli는 이 함수들만 호출한다. 시그니처를 바꾸려면 총괄에게 먼저 알린다.
 
 use crate::index::Index;
+#[cfg(all(windows, test))]
+mod allocation_audit;
 #[cfg(windows)]
 mod lifecycle;
 #[cfg(windows)]
@@ -22,8 +24,8 @@ pub enum Backend {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ScanMode {
-    #[default]
     Full,
+    #[default]
     Incremental,
 }
 
@@ -57,6 +59,11 @@ pub struct Status {
     /// 지금 조회 가능한(마지막으로 게시된) 스냅샷.
     pub latest_snapshot_id: Option<String>,
     pub latest_snapshot_at: Option<i64>,
+    /// 현재 게시본의 계보가 시작된 전체 스캔.
+    pub base_full_snapshot_id: Option<String>,
+    pub base_full_observed_at: Option<i64>,
+    /// 현재 게시본까지 연속 완료한 증분 횟수. 전체 스캔은 0이다.
+    pub chain_length: Option<u32>,
     /// 증분 요청이 전체 스캔으로 전환된 이유.
     pub incremental_fallback: Option<String>,
 }
@@ -72,7 +79,7 @@ pub enum JobError {
 
 /// 분리된 백그라운드 프로세스로 스캔을 시작하고 즉시 반환한다.
 pub fn start(volume: &str, backend: Backend) -> Result<Ticket, JobError> {
-    start_with_mode(volume, backend, ScanMode::Full)
+    start_with_mode(volume, backend, ScanMode::default())
 }
 
 /// 증분 요청을 지정한다. 기준본을 사용할 수 없으면 전체 스캔하고 이유를 status에 남긴다.

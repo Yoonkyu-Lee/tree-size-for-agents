@@ -38,6 +38,7 @@ fn fixture_meta(id: &str, observed: i64, accounting: Option<tsa::index::Accounti
         accounting,
         usn: None,
         incremental: None,
+        incremental_fallback: None,
         gaps: Vec::new(),
     }
 }
@@ -51,6 +52,8 @@ fn queries_keep_snapshot_identity_and_omit_incremental_provenance() {
     });
     meta.incremental = Some(tsa::index::IncrementalInfo {
         base_snapshot_id: "previous".to_owned(),
+        base_full_snapshot_id: "full".to_owned(),
+        base_full_observed_at: OBSERVED - 3600,
         changed_records: 47,
         chain_length: 3,
     });

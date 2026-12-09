@@ -326,10 +326,9 @@ fn a_child_creation_refreshes_parent_index_allocation_without_a_parent_event() {
         &[(16, "new")],
         vec![allocated_attr(DATA, 1, "", 1)],
     );
-    let journal = usn::Changes {
-        records: [reference(25)].into(),
-        parents: [reference(16)].into(),
-    };
+    let mut journal = usn::Changes::default();
+    journal.records.insert(reference(25));
+    journal.parents.insert(reference(16));
     let (mut pending, parent_only) = changed_slots(&journal, &[]);
     assert_eq!(parent_only, BTreeSet::from([16]));
     // The fixture has no live fixed metadata beyond the root.
@@ -368,6 +367,7 @@ fn index(entries: Vec<Entry>, optimized: bool) -> impl Index {
         accounting: None,
         usn: None,
         incremental: None,
+        incremental_fallback: None,
     });
     for entry in entries {
         builder.push(entry).unwrap();

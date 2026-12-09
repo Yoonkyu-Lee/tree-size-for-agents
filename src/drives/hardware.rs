@@ -66,16 +66,11 @@ pub(super) fn describe(
             drive.detachable |= info.DeviceHotplug != 0 || info.MediaRemovable != 0;
         }
     }
-    drive.media = property(device, StorageDeviceSeekPenaltyProperty, 32)
+    let seek_penalty = property(device, StorageDeviceSeekPenaltyProperty, 32)
         .ok()
         .and_then(|data| read::<DEVICE_SEEK_PENALTY_DESCRIPTOR>(&data))
-        .map_or(Media::Unknown, |seek| {
-            if seek.IncursSeekPenalty != 0 {
-                Media::Hdd
-            } else {
-                Media::Ssd
-            }
-        });
+        .map(|seek| seek.IncursSeekPenalty != 0);
+    drive.media = media_from_seek_penalty(bus, seek_penalty);
     drive.trim = property(device, StorageDeviceTrimProperty, 32)
         .ok()
         .and_then(|data| read::<DEVICE_TRIM_DESCRIPTOR>(&data))
@@ -111,6 +106,31 @@ pub(super) fn describe(
         basic(drive);
     }
     descriptor_identity
+}
+
+fn media_from_seek_penalty(bus: STORAGE_BUS_TYPE, penalty: Option<bool>) -> Media {
+    if bus == BusTypeVirtual || bus == BusTypeFileBackedVirtual {
+        return Media::Unknown;
+    }
+    match penalty {
+        Some(true) => Media::Hdd,
+        Some(false) => Media::Ssd,
+        None => Media::Unknown,
+    }
+}
+
+#[test]
+fn virtual_buses_do_not_reveal_the_backing_media_through_seek_penalty() {
+    for bus in [BusTypeVirtual, BusTypeFileBackedVirtual] {
+        for penalty in [None, Some(false), Some(true)] {
+            assert_eq!(media_from_seek_penalty(bus, penalty), Media::Unknown);
+        }
+    }
+    assert_eq!(media_from_seek_penalty(BusTypeSata, Some(true)), Media::Hdd);
+    assert_eq!(
+        media_from_seek_penalty(BusTypeNvme, Some(false)),
+        Media::Ssd
+    );
 }
 
 fn single_disk(volume: &File) -> Option<u32> {

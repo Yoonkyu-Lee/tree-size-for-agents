@@ -52,7 +52,10 @@ impl DeviceInfo {
                 result.firmware.clone_from(&cached.firmware);
                 used = true;
             }
-            if (!identity || drive.rotation_rpm.is_none()) && cached.rotation_rpm.is_some() {
+            if drive.bus != "Virtual"
+                && (!identity || drive.rotation_rpm.is_none())
+                && cached.rotation_rpm.is_some()
+            {
                 result.rotation_rpm = cached.rotation_rpm;
                 used = true;
             }
@@ -242,5 +245,14 @@ mod tests {
             Some("01234567-89ab-cdef-0123-456789abcdef")
         );
         assert!(guid_key(r"\\?\Volume{..\outside}\").is_none());
+
+        let virtual_drive = Drive {
+            bus: "Virtual".into(),
+            media: Media::Unknown,
+            ..live
+        };
+        let view = DeviceInfo::updated(&virtual_drive, false, Some(&cached));
+        assert_eq!(view.media, Media::Unknown);
+        assert_eq!(view.rotation_rpm, None);
     }
 }

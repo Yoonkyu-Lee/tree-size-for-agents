@@ -77,6 +77,7 @@ pub(super) fn query(volume: &File) -> Result<Journal, String> {
 pub(super) struct Changes {
     pub records: HashSet<Reference>,
     pub parents: HashSet<Reference>,
+    all_parents: bool,
 }
 
 pub(super) fn changes(
@@ -84,6 +85,16 @@ pub(super) fn changes(
     base: &UsnCheckpoint,
     high: Journal,
     limit: usize,
+) -> Result<Changes, String> {
+    read_changes(volume, base, high, limit, Changes::default())
+}
+
+fn read_changes(
+    volume: &File,
+    base: &UsnCheckpoint,
+    high: Journal,
+    limit: usize,
+    mut changes: Changes,
 ) -> Result<Changes, String> {
     high.validate(base)?;
     let mut request = READ_USN_JOURNAL_DATA_V1 {
@@ -97,7 +108,6 @@ pub(super) fn changes(
         MaxMajorVersion: 4,
     };
     let mut buffer = vec![0u8; 1024 * 1024];
-    let mut changes = Changes::default();
     while request.StartUsn < high.next {
         let mut returned = 0;
         let ok = unsafe {
@@ -176,12 +186,13 @@ pub(super) fn read_batch(
         }
         let reason =
             u32::from_le_bytes(record[reason_offset..reason_offset + 4].try_into().unwrap());
-        if reason
-            & (USN_REASON_FILE_CREATE
-                | USN_REASON_FILE_DELETE
-                | USN_REASON_RENAME_NEW_NAME
-                | USN_REASON_RENAME_OLD_NAME)
-            != 0
+        if changes.all_parents
+            || reason
+                & (USN_REASON_FILE_CREATE
+                    | USN_REASON_FILE_DELETE
+                    | USN_REASON_RENAME_NEW_NAME
+                    | USN_REASON_RENAME_OLD_NAME)
+                != 0
         {
             if major == 3 && record[32..40] != [0; 8] {
                 return Err("unsupported_journal_parent_id_width".into());
@@ -200,6 +211,42 @@ pub(super) fn read_batch(
         records = rest;
     }
     Ok(next.min(high))
+}
+
+#[cfg(test)]
+pub(crate) fn audit_checkpoint(volume: &File) -> Result<UsnCheckpoint, String> {
+    query(volume).map(Journal::checkpoint)
+}
+
+#[cfg(test)]
+pub(crate) fn audit_references(
+    volume: &File,
+    start: &UsnCheckpoint,
+    end: &UsnCheckpoint,
+) -> Result<(HashSet<u64>, HashSet<u64>), String> {
+    let mut range = query(volume)?;
+    range.validate(end)?;
+    range.next = end.next_usn;
+    let changes = read_changes(
+        volume,
+        start,
+        range,
+        100_000,
+        Changes {
+            all_parents: true,
+            ..Changes::default()
+        },
+    )?;
+    let current = query(volume)?;
+    current.validate(start)?;
+    current.validate(end)?;
+    let ids = |references: HashSet<Reference>| {
+        references
+            .into_iter()
+            .map(|reference| reference.0)
+            .collect()
+    };
+    Ok((ids(changes.records), ids(changes.parents)))
 }
 
 #[cfg(test)]
@@ -314,5 +361,14 @@ mod tests {
         read_batch(&bytes, 100, 400, &mut changes, 5).unwrap();
         assert_eq!(changes.records, HashSet::from([Reference(42)]));
         assert_eq!(changes.parents, [70, 71, 72, 73, 90].map(Reference).into());
+        let mut audit = Changes {
+            all_parents: true,
+            ..Changes::default()
+        };
+        read_batch(&bytes, 100, 400, &mut audit, 6).unwrap();
+        assert_eq!(
+            audit.parents,
+            [70, 71, 72, 73, 74, 90].map(Reference).into()
+        );
     }
 }

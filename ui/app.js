@@ -162,9 +162,12 @@ function renderDevices() {
     const observed = drive.device_info_observed_at && drive.device_info_age_s >= 10
       ? element("span", "", `장치 정보: ${age(drive.device_info_age_s)} 관측`) : null;
     if (observed) observed.title = time(drive.device_info_observed_at);
+    const media = /^virtual$/i.test(drive.bus ?? "")
+      ? "가상 디스크 · 매체 미확인"
+      : ({ssd: "SSD", hdd: "HDD"}[drive.media] ?? "매체 미확인");
     return element("article", "device",
       element("div", "device-title", element("strong", "", drive.letter),
-        tag({ssd: "SSD", hdd: "HDD"}[drive.media] ?? "매체 미확인"),
+        tag(media),
         drive.detachable ? tag("탈착 가능") : null, health,
         element("span", "secondary phase", phaseNames[phase] ?? "상태 확인 중")),
       element("p", "", caption, observed ? " · " : null, observed),
@@ -276,7 +279,8 @@ async function selectEvidence(citation) {
         const summary = answer?.data?.summary;
         const highlights = summary?.highlights ?? summary;
         const candidates = items(summary?.breakdown?.categories ?? summary?.categories).flatMap((category) => items(category.top_findings));
-        const referenced = [...candidates, ...items(highlights?.top_findings), highlights?.largest_review, highlights?.largest_cleanup]
+        const retained = items(summary?.breakdown?.retained?.top_findings);
+        const referenced = [...candidates, ...retained, ...items(highlights?.top_findings), highlights?.largest_review, highlights?.largest_cleanup]
           .find((row) => row?.id === itemId);
         if (referenced) {
           item = element("article", "card", element("h3", "", "인용한 요약 항목"),
@@ -658,9 +662,10 @@ function renderRecommendationGroups(data, answer, args, recorded) {
   const kept = items(data.kept);
   for (const [name, label] of Object.entries(recommendations)) {
     const cards = work.filter((item) => item.recommendation === name).map((item) => renderWork(item, answer, args, recorded));
-    if (name === "cleanup" || name === "review") {
+    if (name === "cleanup" || name === "review" || name === "keep_on_ssd") {
       for (const item of findings) {
-        if ((item.risk === "safe" ? "cleanup" : "review") === name) cards.push(renderFinding(item));
+        const recommendation = item.recommendation ?? (item.risk === "safe" ? "cleanup" : "review");
+        if (recommendation === name) cards.push(renderFinding(item));
       }
     }
     if (name === "keep_on_ssd") cards.push(...kept.map((item) => renderWork(item, answer, args, recorded)));
@@ -710,6 +715,11 @@ function viewResponse(answer, args, recorded = false) {
     const unexplained = summary.highlights?.unexplained_top ?? summary.unexplained_top;
     if (items(unexplained).length) {
       content.append(element("h3", "section-title", "미설명 위치"), locationTable(unexplained));
+    }
+    const retained = summary.breakdown?.retained;
+    if (retained) {
+      content.append(element("p", "secondary",
+        `유지할 런타임 디스크 이미지 ${retained.count}건 · ${amount(retained, "allocated")}`));
     }
     const sectionLabels = { cleanup: "정리", review: "검토", kept: "SSD 유지", observations: "관찰", unexplained: "미설명 위치" };
     if (items(answer.next).length) {
@@ -1034,8 +1044,16 @@ function changeRows(rows, moved) {
     if (moved) return [element("code", "path", row.moved_from ?? "—"), element("code", "path", path ?? "—"),
       amount(row, "new_allocated"), coverage, open];
     const count = row.files_delta;
-    return [element("code", "path", path ?? "—"), signedAmount(row, "allocated_delta"),
-      amount(row, "old_allocated"), amount(row, "new_allocated"),
+    const rolledUp = row.rolled_up > 0;
+    const change = row.rollup === "decreases" || (row.rollup == null && row.allocated_delta < 0) ? "감소" : "증가";
+    const allocation = (which) => {
+      const wholeDirectory = "dir_" + which;
+      const value = amount(row, row[wholeDirectory] == null ? which : wholeDirectory);
+      return rolledUp ? `${value} · 폴더 전체` : value;
+    };
+    return [element("div", "", element("code", "path", path ?? "—"),
+      rolledUp ? element("div", "secondary", `하위 작은 ${change} ${numbers.format(row.rolled_up)}건 합산`) : null),
+      signedAmount(row, "allocated_delta"), allocation("old_allocated"), allocation("new_allocated"),
       Number.isFinite(count) ? `${count > 0 ? "+" : ""}${numbers.format(count)}` : "—", coverage, open];
   }));
 }

@@ -322,14 +322,84 @@ fn status_json(status: &Status) -> Value {
         "entries_seen": status.entries_seen,
         "progress": status.progress,
         "failure": failure,
-        "incremental_fallback": status.incremental_fallback.as_ref().map(|reason| format!(
-            "{}. A full scan was used instead. The fallback does not affect the published result.",
-            reason.trim().trim_end_matches('.')
-        )),
+        "incremental_fallback": status.incremental_fallback.as_deref().map(incremental_fallback_note),
+        "scan_note": "Refreshes read only changes when possible (about 2 seconds in testing). A full scan takes over when needed and produces the same result.",
         "query_note": "Queries read the last fully published snapshot. Refreshing means a newer snapshot is being prepared.",
         "latest_snapshot_id": status.latest_snapshot_id,
         "latest_snapshot_at": status.latest_snapshot_at.and_then(utc),
+        "base_full_snapshot_id": status.base_full_snapshot_id,
+        "base_full_observed_at": status.base_full_observed_at.and_then(utc),
+        "base_full_observed_local": status.base_full_observed_at.and_then(local_time),
+        "chain_length": status.chain_length,
     })
+}
+
+fn incremental_fallback_note(reason: &str) -> String {
+    let (code, detail) = reason.split_once(": ").unwrap_or((reason, ""));
+    let explanation = match code {
+        "backend_not_mft" => "The directory backend requires a full traversal",
+        "incremental_baseline_missing" => "No published baseline is available",
+        "incremental_baseline_incomplete" => {
+            "The published baseline lacks complete MFT observations or stable file IDs"
+        }
+        "incremental_baseline_open_failed" => "The published baseline could not be opened",
+        "incremental_baseline_format_unsupported" => {
+            "The published baseline uses a snapshot format that cannot be refreshed incrementally"
+        }
+        "incremental_baseline_invalid" | "invalid_incremental_baseline" => {
+            "The published baseline could not be validated"
+        }
+        "incremental_checkpoint_missing" => {
+            "The published baseline has no USN change-journal checkpoint"
+        }
+        "base_full_snapshot_unknown" => {
+            "The full scan that started this incremental lineage cannot be verified"
+        }
+        "chain_limit" | "incremental_chain_limit" => {
+            "The scan reached the limit of 20 consecutive incremental refreshes"
+        }
+        "full_scan_age" | "incremental_full_scan_due" => {
+            "The last full scan is at least 24 hours old or its timestamp cannot be verified"
+        }
+        "journal_id_changed" | "journal_changed_during_read" => {
+            "The USN change journal changed and its history cannot be reused"
+        }
+        "checkpoint_out_of_range" => {
+            "The USN change journal no longer retains all changes since the baseline"
+        }
+        "journal_inactive" | "journal_query_failed" | "journal_read_failed" => {
+            "The USN change journal could not be read"
+        }
+        "invalid_journal_bounds" | "journal_did_not_advance" => {
+            "The USN change journal returned inconsistent positions"
+        }
+        code if code.starts_with("invalid_journal_")
+            || code.starts_with("short_journal_")
+            || code.starts_with("unsupported_journal_") =>
+        {
+            "The USN change journal returned a record or buffer that could not be verified"
+        }
+        "too_many_changed_records" => {
+            "The volume has too many changed file records for an incremental refresh"
+        }
+        "mft_geometry_changed" | "mft_shrank" => "The MFT layout changed since the baseline",
+        "mft_open_failed" | "file_record_read_failed" => {
+            "The required MFT records could not be read"
+        }
+        "changed_file_outside_mft"
+        | "invalid_extension_owner"
+        | "changed_record_allocation_corrupt" => "A changed MFT record could not be verified",
+        "incremental_edit_failed" | "incremental_assembly_failed" => {
+            "The updated MFT observations could not be assembled and validated"
+        }
+        _ => reason.trim().trim_end_matches('.'),
+    };
+    let diagnostic = if explanation != reason && !detail.is_empty() {
+        format!(" ({detail})")
+    } else {
+        String::new()
+    };
+    format!("{explanation}{diagnostic}. A full scan replaces this refresh. The fallback does not affect the published result.")
 }
 
 #[cfg(test)]
@@ -346,15 +416,26 @@ fn status_explains_queries_and_incremental_fallback() {
         progress: None,
         latest_snapshot_id: Some("published".into()),
         latest_snapshot_at: None,
-        incremental_fallback: Some("The USN journal was replaced.".into()),
+        base_full_snapshot_id: Some("full".into()),
+        base_full_observed_at: Some(1_797_000_000),
+        chain_length: Some(3),
+        incremental_fallback: Some("checkpoint_out_of_range".into()),
     });
     assert_eq!(value["latest_snapshot_id"], "published");
+    assert_eq!(value["base_full_snapshot_id"], "full");
+    assert_eq!(value["base_full_observed_at"], utc(1_797_000_000).unwrap());
+    assert_eq!(
+        value["base_full_observed_local"],
+        local_time(1_797_000_000).unwrap()
+    );
+    assert_eq!(value["chain_length"], 3);
     assert!(value["query_note"]
         .as_str()
         .unwrap()
         .contains("last fully published snapshot"));
     let fallback = value["incremental_fallback"].as_str().unwrap();
-    assert!(fallback.contains("The USN journal was replaced. A full scan was used instead."));
+    assert!(fallback.contains("no longer retains all changes since the baseline"));
+    assert!(fallback.contains("A full scan replaces this refresh"));
     assert!(fallback.contains("does not affect the published result"));
 }
 
@@ -392,7 +473,11 @@ fn snapshot_json(index: &dyn Index, is_refreshing: bool) -> Value {
         "volume_used_h": human(volume_used),
     });
     if let Some(incremental) = &meta.incremental {
-        snapshot["incremental"] = json!(incremental);
+        snapshot["incremental"] = json!({
+            "base_snapshot_id": incremental.base_snapshot_id,
+            "changed_records": incremental.changed_records,
+            "chain_length": incremental.chain_length,
+        });
     }
     if let Some(accounting) = &meta.accounting {
         for (field, bytes) in [

@@ -90,6 +90,11 @@ pub struct UsnCheckpoint {
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct IncrementalInfo {
     pub base_snapshot_id: String,
+    /// 이 증분 계보를 시작한 전체 스캔. 이전 형식에는 비어 있다.
+    #[serde(default)]
+    pub base_full_snapshot_id: String,
+    #[serde(default)]
+    pub base_full_observed_at: i64,
     pub changed_records: u64,
     pub chain_length: u32,
 }
@@ -116,6 +121,8 @@ pub struct Meta {
     /// 이 스냅샷과 원자적으로 게시된 USN 경계.
     pub usn: Option<UsnCheckpoint>,
     pub incremental: Option<IncrementalInfo>,
+    /// 이 스냅샷이 요청된 증분 대신 전체 스캔으로 게시된 이유.
+    pub incremental_fallback: Option<String>,
     pub gaps: Vec<Gap>,
 }
 

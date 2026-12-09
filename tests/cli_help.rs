@@ -16,7 +16,7 @@ fn help_aliases_provide_the_same_small_plain_text_guide() {
         for fragment in [
             "tsa drives",
             "tsa scan",
-            "--full|--incremental",
+            "scan [--full]",
             "tsa status",
             "tsa insights",
             "tsa placement",
@@ -64,6 +64,11 @@ fn help_aliases_provide_the_same_small_plain_text_guide() {
             "{detail}"
         );
         assert!(detail.contains("data."), "{detail}");
+        if topic == "scan" {
+            assert!(detail.contains("reads only changes"));
+            assert!(detail.contains("same result"));
+            assert!(!detail.contains("--incremental"));
+        }
     }
     let output = Command::new(binary)
         .args(["help", "fields"])

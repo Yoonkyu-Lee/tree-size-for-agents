@@ -214,7 +214,8 @@ pub fn parse(args: &[String]) -> Result<Options, Error> {
     let command = match *command_name {
         "scan" => {
             let incremental = switches.remove("--incremental");
-            if switches.remove("--full") && incremental {
+            let full = switches.remove("--full");
+            if full && incremental {
                 return Err(Error::bad(
                     "--full and --incremental are mutually exclusive.",
                 ));
@@ -227,10 +228,10 @@ pub fn parse(args: &[String]) -> Result<Options, Error> {
                     _ => return Err(Error::bad("--backend expects auto, mft, or dir.")),
                 },
                 wait: switches.remove("--wait"),
-                mode: if incremental {
-                    ScanMode::Incremental
-                } else {
+                mode: if full {
                     ScanMode::Full
+                } else {
+                    ScanMode::Incremental
                 },
             }
         }
@@ -513,7 +514,7 @@ mod tests {
     #[test]
     fn only_the_incremental_flag_selects_incremental_mode() {
         for (flags, expected) in [
-            (&[][..], ScanMode::Full),
+            (&[][..], ScanMode::Incremental),
             (&["--full"][..], ScanMode::Full),
             (&["--incremental"][..], ScanMode::Incremental),
         ] {

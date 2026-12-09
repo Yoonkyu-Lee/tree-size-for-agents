@@ -78,7 +78,12 @@ impl Findings {
     pub fn summary(&self, index: &dyn Index) -> Value {
         let mut categories: BTreeMap<&str, Vec<&Finding>> = BTreeMap::new();
         let mut rules: BTreeMap<&str, (usize, usize, u64, u64, u64)> = BTreeMap::new();
+        let mut retained = Vec::new();
         for finding in &self.findings {
+            if finding.rule.active_disk_image() {
+                retained.push(finding);
+                continue;
+            }
             categories
                 .entry(&finding.rule.category)
                 .or_default()
@@ -105,6 +110,14 @@ impl Findings {
                 })).collect::<Vec<_>>(),
             })
         }).collect();
+        retained.sort_unstable_by_key(|item| {
+            (Reverse(item.allocated), item.rule.id.as_str(), item.policy)
+        });
+        let retained_allocated: u64 = retained.iter().map(|item| item.summary_allocated).sum();
+        let retained_top: Vec<_> = retained.iter().take(2).map(|item| json!({
+            "id": item.id(), "title": item.rule.title, "category": item.rule.category,
+            "allocated": item.allocated, "allocated_h": human(item.allocated), "recommendation": "keep_on_ssd",
+        })).collect();
         let rule_subtotals: Vec<_> = rules
             .into_iter()
             .filter(|(_, (count, _, _, _, _))| *count > 1)
@@ -116,7 +129,11 @@ impl Findings {
                 })
             })
             .collect();
-        let largest = self.findings.iter().flat_map(|finding| finding.locations.iter().map(move |location| (finding, location)))
+        let candidates = self
+            .findings
+            .iter()
+            .filter(|finding| !finding.rule.active_disk_image());
+        let largest = candidates.clone().flat_map(|finding| finding.locations.iter().map(move |location| (finding, location)))
             .max_by_key(|(_, location)| (location.stat.allocated, Reverse(location.stat.id)))
             .map(|(finding, location)| json!({
                 "rule": finding.rule.id, "path": index.path(location.stat.id),
@@ -124,7 +141,7 @@ impl Findings {
                 "reclaimable": finding.rule.suggested_reclaimable(location.stat.reclaimable),
                 "reclaimable_h": human(finding.rule.suggested_reclaimable(location.stat.reclaimable)),
             }));
-        let max_file = self.findings.iter().flat_map(|finding| finding.locations.iter().filter(|location| location.stat.kind == Kind::File).map(move |location| (finding, location)))
+        let max_file = candidates.flat_map(|finding| finding.locations.iter().filter(|location| location.stat.kind == Kind::File).map(move |location| (finding, location)))
             .max_by_key(|(_, location)| (location.stat.allocated, Reverse(location.stat.id)))
             .map(|(finding, location)| json!({
                 "rule": finding.rule.id, "path": index.path(location.stat.id),
@@ -145,7 +162,7 @@ impl Findings {
         })).collect();
         let unexplained_listed_allocated: u64 =
             self.unexplained.iter().map(|row| row.allocated).sum();
-        json!({
+        let mut summary = json!({
             "headline": {
                 "reclaimable_safe": reclaimable_safe,
                 "reclaimable_needs_review": reclaimable_needs_review,
@@ -161,7 +178,15 @@ impl Findings {
                 "unexplained_listed_allocated": unexplained_listed_allocated,
                 "unexplained_note": "The unexplained total includes all unclassified bytes. The highlighted paths cover only its largest selected parts.",
             },
-        })
+        });
+        if !retained.is_empty() {
+            summary["breakdown"]["retained"] = json!({
+                "count": retained.len(), "allocated": retained_allocated,
+                "allocated_h": human(retained_allocated), "top_findings": retained_top,
+                "note": "Keep these runtime disk images available. Category totals exclude them.",
+            });
+        }
+        summary
     }
 }
 

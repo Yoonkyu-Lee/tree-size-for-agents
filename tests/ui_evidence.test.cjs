@@ -95,3 +95,31 @@ test("a missing open record clears the detail and a network error preserves it",
   assert.equal(state.selected, null);
   assert.equal(detail.textContent, "이 근거 기록은 삭제되었습니다.");
 });
+
+test("diff rollups distinguish additions and removals from the whole-folder totals", () => {
+  const { context } = evidenceTab();
+  const base = {
+    path: "C:\\example",
+    dir_old_allocated: 2048, dir_new_allocated: 4096,
+  };
+  const increased = { ...base, allocated_delta: 64, rolled_up: 3, rollup: "increases" };
+  const decreased = { ...base, allocated_delta: -32, rolled_up: 2, rollup: "decreases" };
+  const result = context.changeRows([increased, decreased], false).textContent;
+  assert.match(result, /하위 작은 증가 3건 합산/);
+  assert.match(result, /하위 작은 감소 2건 합산/);
+  assert.match(result, /\+64 B2\.0 KB · 폴더 전체4\.0 KB · 폴더 전체/);
+  assert.match(result, /-32 B2\.0 KB · 폴더 전체4\.0 KB · 폴더 전체/);
+});
+
+test("a virtual drive with unknown media has a distinct drive-card badge", () => {
+  const { context, state, element } = evidenceTab();
+  state.drives = [
+    { letter: "C:", bus: "NVMe", media: "ssd", model: "Local SSD", filesystem: "NTFS", free: 4096 },
+    { letter: "V:", bus: "Virtual", media: "unknown", model: "Virtual Disk", filesystem: "NTFS", free: 4096 },
+    { letter: "D:", bus: "USB", media: "unknown", model: "Unclassified drive", filesystem: "NTFS", free: 4096 },
+  ];
+  context.renderDevices();
+  assert.match(element("devices").children[0].textContent, /C:SSD/);
+  assert.match(element("devices").children[1].textContent, /가상 디스크 · 매체 미확인/);
+  assert.match(element("devices").children[2].textContent, /D:매체 미확인/);
+});
