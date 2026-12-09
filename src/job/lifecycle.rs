@@ -1045,9 +1045,13 @@ mod tests {
         let incremental = open(&snapshots[1].0);
         assert!(full.meta().incremental.is_none() && incremental.meta().incremental.is_some());
         mft::audit_live_allocation_changes(
-            "C:", &incremental.raw().unwrap().unwrap(), &full.raw().unwrap().unwrap(),
-            incremental.meta().usn.as_ref().unwrap(), full.meta().usn.as_ref().unwrap(),
-        ).unwrap();
+            "C:",
+            &incremental.raw().unwrap().unwrap(),
+            &full.raw().unwrap().unwrap(),
+            incremental.meta().usn.as_ref().unwrap(),
+            full.meta().usn.as_ref().unwrap(),
+        )
+        .unwrap();
     }
 
     #[test]

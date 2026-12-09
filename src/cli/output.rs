@@ -1,4 +1,4 @@
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 use crate::query::presentation::human;
 
@@ -67,16 +67,22 @@ struct Page<'a> {
     budget_level: usize,
     summary_paging: bool,
     estimated_rows: Option<usize>,
+    fields: Map<String, Value>,
 }
 
 impl Frame<'_> {
     pub fn encode(&self) -> Result<Vec<u8>, Error> {
-        let value = json!({
+        self.encode_with(Map::new())
+    }
+
+    pub fn encode_with(&self, fields: Map<String, Value>) -> Result<Vec<u8>, Error> {
+        let mut value = json!({
             "ok": true,
             "snapshot": self.snapshot,
             "data": self.data,
             "evidence_id": self.evidence_id,
         });
+        value.as_object_mut().unwrap().extend(fields);
         let bytes = serialize(&value, false)?;
         if bytes.len() > self.max_bytes {
             return Err(minimum(bytes.len()));
@@ -99,6 +105,17 @@ impl Frame<'_> {
         cursor: Cursor,
         summary_paging: bool,
     ) -> Result<Vec<u8>, Error> {
+        self.paginate_with_fields(rows, end, cursor, summary_paging, Map::new())
+    }
+
+    pub fn paginate_with_fields(
+        self,
+        rows: &dyn Rows,
+        end: usize,
+        cursor: Cursor,
+        summary_paging: bool,
+        fields: Map<String, Value>,
+    ) -> Result<Vec<u8>, Error> {
         // A report cursor counts the summary as one slot, followed by the detail rows.
         let start = cursor.offset.saturating_sub(usize::from(summary_paging));
         if start > end || (start == end && cursor.offset != 0) {
@@ -119,6 +136,7 @@ impl Frame<'_> {
             budget_level: 0,
             summary_paging,
             estimated_rows: None,
+            fields,
         }
         .best()
     }
@@ -168,6 +186,9 @@ impl Page<'_> {
             "truncated": next < self.end,
             "evidence_id": self.frame.evidence_id,
         });
+        if self.budget_level == 0 {
+            value.as_object_mut().unwrap().extend(self.fields.clone());
+        }
         if next < self.end {
             self.cursor.offset = next + usize::from(self.summary_paging);
             value["next_cursor"] = json!(self.cursor.encode());

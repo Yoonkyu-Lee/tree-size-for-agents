@@ -1448,7 +1448,10 @@ pub(crate) fn audit_live_allocation_changes(
     if full.journal_id != later.id {
         return Err("the journal changed after the full comparison".into());
     }
-    let full_start = usn::Journal { next: full.next_usn, ..later };
+    let full_start = usn::Journal {
+        next: full.next_usn,
+        ..later
+    };
     let read = |base, high| {
         usn::changes(&handle, base, high, 100_000)
             .map(|ids| ids.into_iter().collect::<std::collections::HashSet<_>>())
@@ -1456,17 +1459,26 @@ pub(crate) fn audit_live_allocation_changes(
     let before_full = read(incremental, full_start)?;
     let after_full_started = read(full, later)?;
     let mut groups = [(0usize, 0u64, 0u64); 3];
-    let includes = |changed: &std::collections::HashSet<Reference>, old: Option<&raw::Record>, new: Option<&raw::Record>| {
-        [(before, old), (after, new)].into_iter().any(|(image, row)| {
-            row.is_some_and(|row| {
-                changed.contains(&Reference(row.reference)) || image.extensions(row).is_ok_and(|extensions| {
-                    extensions.iter().any(|&id| changed.contains(&Reference(id)))
+    let includes = |changed: &std::collections::HashSet<Reference>,
+                    old: Option<&raw::Record>,
+                    new: Option<&raw::Record>| {
+        [(before, old), (after, new)]
+            .into_iter()
+            .any(|(image, row)| {
+                row.is_some_and(|row| {
+                    changed.contains(&Reference(row.reference))
+                        || image.extensions(row).is_ok_and(|extensions| {
+                            extensions
+                                .iter()
+                                .any(|&id| changed.contains(&Reference(id)))
+                        })
                 })
             })
-        })
     };
-    let allocated = |row: Option<&raw::Record>| row.filter(|row| row.kind == 0 && row.names != 0)
-        .map_or(0, |row| row.allocated);
+    let allocated = |row: Option<&raw::Record>| {
+        row.filter(|row| row.kind == 0 && row.names != 0)
+            .map_or(0, |row| row.allocated)
+    };
     let mut left = before.records.iter().peekable();
     let mut right = after.records.iter().peekable();
     loop {
@@ -1474,7 +1486,10 @@ pub(crate) fn audit_live_allocation_changes(
             (None, None) => break,
             (Some(_), None) => (left.next(), None),
             (None, Some(_)) => (None, right.next()),
-            (Some(a), Some(b)) => match Reference(a.reference).index().cmp(&Reference(b.reference).index()) {
+            (Some(a), Some(b)) => match Reference(a.reference)
+                .index()
+                .cmp(&Reference(b.reference).index())
+            {
                 std::cmp::Ordering::Less => (left.next(), None),
                 std::cmp::Ordering::Equal => (left.next(), right.next()),
                 std::cmp::Ordering::Greater => (None, right.next()),
@@ -1484,16 +1499,26 @@ pub(crate) fn audit_live_allocation_changes(
         if previous == current {
             continue;
         }
-        let group = if includes(&before_full, old, new) { 0 }
-            else if includes(&after_full_started, old, new) { 1 } else { 2 };
+        let group = if includes(&before_full, old, new) {
+            0
+        } else if includes(&after_full_started, old, new) {
+            1
+        } else {
+            2
+        };
         groups[group].0 += 1;
         groups[group].1 += current.saturating_sub(previous);
         groups[group].2 += previous.saturating_sub(current);
     }
     for (label, (records, added, removed)) in
-        ["before_full_start", "after_full_start", "no_matching_usn"].into_iter().zip(groups)
+        ["before_full_start", "after_full_start", "no_matching_usn"]
+            .into_iter()
+            .zip(groups)
     {
-        eprintln!("{label} slots={records} added={added} removed={removed} net={}", i128::from(added) - i128::from(removed));
+        eprintln!(
+            "{label} slots={records} added={added} removed={removed} net={}",
+            i128::from(added) - i128::from(removed)
+        );
     }
     Ok(())
 }

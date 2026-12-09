@@ -46,6 +46,7 @@ pub enum Command {
         min_size: u64,
         target: Option<String>,
         only: Option<Section>,
+        item: Option<String>,
     },
     Diff {
         from: String,
@@ -137,7 +138,7 @@ pub fn parse(args: &[String]) -> Result<Options, Error> {
                 "--volume" | "--max-bytes" | "--cursor" | "--backend" | "-n" | "--by"
                 | "--kind" | "--depth" | "--min-size" | "--older-than" | "--newer-than"
                 | "--ext" | "--name" | "--category" | "--exclude" | "--target" | "--from"
-                | "--to" | "--min-delta" | "--only" => {
+                | "--to" | "--min-delta" | "--only" | "--item" => {
                     let value = inline
                         .or_else(|| {
                             args.next()
@@ -293,10 +294,21 @@ pub fn parse(args: &[String]) -> Result<Options, Error> {
             if target.as_ref() == Some(&volume) {
                 return Err(Error::bad("The target must differ from the source."));
             }
+            let only = section(named.remove("--only"), true)?;
+            let item = named.remove("--item").map(|id| {
+                if id.len() != 16 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                    return Err(Error::bad("--item expects a placement item ID."));
+                }
+                Ok(id.to_ascii_lowercase())
+            }).transpose()?;
+            if item.is_some() && (only.is_some() || cursor.is_some()) {
+                return Err(Error::bad("--item cannot be combined with --only or --cursor."));
+            }
             Command::Placement {
                 min_size: size(named.remove("--min-size").unwrap_or("1GB"))?,
                 target: target.map(|target| format!("{target}:")),
-                only: section(named.remove("--only"), true)?,
+                only,
+                item,
             }
         }
         "diff" => Command::Diff {
