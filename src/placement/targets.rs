@@ -1,0 +1,164 @@
+use std::hash::{DefaultHasher, Hash, Hasher};
+
+use serde_json::{json, Value};
+
+use crate::drives::{Drive, Media};
+use crate::query::presentation::human;
+
+pub fn drive_json(drive: &Drive) -> Value {
+    json!({
+        "letter": drive.letter, "volume_guid": drive.volume_guid, "label": drive.label,
+        "filesystem": drive.filesystem, "media": media_name(drive.media), "bus": drive.bus,
+        "model": drive.model, "firmware": drive.firmware, "rotation_rpm": drive.rotation_rpm,
+        "trim": drive.trim, "system": drive.system, "detachable": drive.detachable,
+        "size": drive.size, "size_h": human(drive.size), "free": drive.free, "free_h": human(drive.free),
+        "health": drive.health.as_ref().map(|health| json!({
+            "ok": health.ok, "temperature_c": health.temperature_c,
+            "power_on_hours": health.power_on_hours, "wear_percent": health.wear_percent,
+            "written_bytes": health.written_bytes, "written_bytes_h": health.written_bytes.map(human),
+            "reallocated_sectors": health.reallocated_sectors, "pending_sectors": health.pending_sectors,
+        })),
+    })
+}
+
+pub fn media_name(media: Media) -> &'static str {
+    match media {
+        Media::Ssd => "ssd",
+        Media::Hdd => "hdd",
+        Media::Unknown => "unknown",
+    }
+}
+
+pub fn target_identity(drives: &[Drive]) -> u64 {
+    let mut values: Vec<_> = drives
+        .iter()
+        .map(|drive| {
+            (
+                drive.letter.to_ascii_uppercase(),
+                drive.volume_guid.to_ascii_uppercase(),
+            )
+        })
+        .collect();
+    values.sort_unstable();
+    let mut hash = DefaultHasher::new();
+    values.hash(&mut hash);
+    hash.finish()
+}
+
+pub(super) fn excluded(letter: &str, exclude: &[String]) -> bool {
+    // E: is outside the placement experiment even when omitted from --exclude.
+    letter.eq_ignore_ascii_case("E:")
+        || exclude.iter().any(|item| letter.eq_ignore_ascii_case(item))
+}
+
+pub(super) fn candidates<'a>(
+    drives: &'a [Drive],
+    source: &str,
+    exclude: &[String],
+) -> Vec<&'a Drive> {
+    let mut eligible: Vec<_> = drives
+        .iter()
+        .filter(|drive| {
+            !excluded(&drive.letter, exclude)
+                && !drive.system
+                && !drive.letter.eq_ignore_ascii_case(source)
+        })
+        .collect();
+    eligible.sort_unstable_by(|a, b| a.letter.cmp(&b.letter));
+    eligible
+}
+
+pub(super) fn health_problem(drive: &Drive) -> Option<&'static str> {
+    let health = drive.health.as_ref()?;
+    if health.ok == Some(false) {
+        Some("The destination device reports a failing health status.")
+    } else if health.pending_sectors.unwrap_or(0) > 0 || health.reallocated_sectors.unwrap_or(0) > 0
+    {
+        Some("The destination device reports pending or reallocated sectors.")
+    } else {
+        None
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Destination<'a> {
+    pub letter: &'a str,
+    pub drive: Option<&'a Drive>,
+    pub blocked_reason: Option<&'static str>,
+}
+
+impl Destination<'_> {
+    pub fn json(self) -> Value {
+        match self.drive {
+            Some(drive) => {
+                let detail = drive_json(drive);
+                json!({
+                    "letter": drive.letter, "volume_guid": drive.volume_guid,
+                    "free": drive.free, "free_h": human(drive.free),
+                    "filesystem": drive.filesystem, "detachable": drive.detachable,
+                    "model": drive.model, "media": detail["media"], "bus": drive.bus, "health": detail["health"],
+                })
+            }
+            None => json!({
+                "letter": self.letter, "volume_guid": null, "free": null, "detachable": null,
+                "model": null, "media": null, "bus": null, "health": null,
+            }),
+        }
+    }
+}
+
+pub(super) fn for_work<'a>(
+    targets: &[&'a Drive],
+    requested: Option<&'a str>,
+    needs: u64,
+    always_available: bool,
+    require_ntfs: bool,
+) -> Option<Destination<'a>> {
+    let check = |drive: &'a Drive| {
+        let blocked_reason = health_problem(drive)
+            .or_else(|| {
+                drive
+                    .volume_guid
+                    .is_empty()
+                    .then_some("The destination volume GUID could not be verified.")
+            })
+            .or_else(|| {
+                (drive.detachable && always_available)
+                    .then_some("This subject depends on a continuously available volume.")
+            })
+            .or_else(|| {
+                (drive.free < needs).then_some("The destination has insufficient free space.")
+            })
+            .or_else(|| {
+                (require_ntfs && !drive.filesystem.eq_ignore_ascii_case("NTFS")).then_some(
+                    "This method requires a destination that can preserve NTFS file metadata.",
+                )
+            });
+        Destination {
+            letter: &drive.letter,
+            drive: Some(drive),
+            blocked_reason,
+        }
+    };
+    if let Some(letter) = requested {
+        return Some(
+            targets
+                .iter()
+                .find(|drive| drive.letter.eq_ignore_ascii_case(letter))
+                .map_or(
+                    Destination {
+                        letter,
+                        drive: None,
+                        blocked_reason: Some(
+                            "The requested destination is disconnected or unavailable.",
+                        ),
+                    },
+                    |drive| check(drive),
+                ),
+        );
+    }
+    targets
+        .iter()
+        .map(|drive| check(drive))
+        .find(|target| target.blocked_reason.is_none())
+}

@@ -1,0 +1,248 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde_json::{json, Value};
+
+use crate::index::{flags, Index, Kind, NodeId, Stat};
+use crate::query::presentation::{age_days, human, utc};
+use crate::query::{children_stats, is_within};
+
+use super::host::{Host, InstalledApp};
+
+pub(super) const PROJECT_MARKERS: &[&str] = &[
+    ".git",
+    "Cargo.toml",
+    "package.json",
+    "pyproject.toml",
+    "go.mod",
+    "pom.xml",
+    "settings.gradle",
+    "settings.gradle.kts",
+];
+
+pub(super) fn project_markers(index: &dyn Index, id: NodeId) -> Vec<&'static str> {
+    PROJECT_MARKERS
+        .iter()
+        .copied()
+        .filter(|marker| index.child(id, marker).is_some())
+        .collect()
+}
+
+pub(super) fn installed<'a>(
+    index: &dyn Index,
+    host: &'a Host,
+) -> BTreeMap<NodeId, Vec<&'a InstalledApp>> {
+    let mut installed: BTreeMap<NodeId, Vec<&'a InstalledApp>> = BTreeMap::new();
+    for app in &host.installed {
+        if let Some(id) = index.resolve(&app.location) {
+            if id != index.root() && index.stat(id).kind == Kind::Dir {
+                installed.entry(id).or_default().push(app);
+            }
+        }
+    }
+    installed
+}
+
+pub(super) fn owner<'a>(
+    index: &dyn Index,
+    installed: &'a BTreeMap<NodeId, Vec<&InstalledApp>>,
+    mut stat: Stat,
+) -> Option<(NodeId, &'a [&'a InstalledApp])> {
+    loop {
+        if let Some(apps) = installed.get(&stat.id) {
+            return Some((stat.id, apps));
+        }
+        stat = index.stat(stat.parent?);
+    }
+}
+
+pub(super) fn list(
+    index: &dyn Index,
+    scope: NodeId,
+    min_size: u64,
+    reference: i64,
+    installed: &BTreeMap<NodeId, Vec<&InstalledApp>>,
+) -> Vec<Value> {
+    let root = index.root();
+    let users = index.child(root, "Users");
+    let mut rows = Vec::new();
+    let relevant_profiles: BTreeSet<_> = users
+        .iter()
+        .flat_map(|&users| index.children(users).iter().copied())
+        .collect();
+    let mut pending = vec![(index.stat(scope), in_downloads(index, scope, users))];
+    while let Some((stat, in_downloads)) = pending.pop() {
+        if stat.kind == Kind::Dir {
+            let name = index.name(stat.id);
+            let parent = stat.parent;
+            if stat.allocated >= min_size && stat.id != root {
+                let markers = project_markers(index, stat.id);
+                if !markers.is_empty() {
+                    rows.push(observation(
+                        index,
+                        stat,
+                        reference,
+                        "project",
+                        json!({"markers": markers}),
+                    ));
+                }
+                if (parent == Some(root) && !standard_root(name))
+                    || (parent.is_some_and(|id| relevant_profiles.contains(&id))
+                        && !standard_profile(name))
+                {
+                    rows.push(observation(index, stat, reference, "nonstandard_folder", json!({
+                        "parent_scope": if parent == Some(root) { "drive_root" } else { "user_profile" },
+                    })));
+                }
+            }
+            if stat.allocated >= min_size
+                && ![
+                    ".git",
+                    "target",
+                    "node_modules",
+                    ".venv",
+                    "Windows",
+                    "System Volume Information",
+                    "$Recycle.Bin",
+                ]
+                .iter()
+                .any(|skip| name.eq_ignore_ascii_case(skip))
+            {
+                pending.extend(children_stats(index, stat.id).map(|child| {
+                    (
+                        child,
+                        in_downloads
+                            || (relevant_profiles.contains(&stat.id)
+                                && index.name(child.id).eq_ignore_ascii_case("Downloads")),
+                    )
+                }));
+            }
+        } else if stat.kind == Kind::File
+            && in_downloads
+            && stat.allocated >= min_size
+            && age_days(stat.newest, reference).is_some_and(|days| days >= 90)
+        {
+            rows.push(observation(
+                index,
+                stat,
+                reference,
+                "old_download",
+                json!({"minimum_age_days": 90}),
+            ));
+        }
+    }
+    let mut grouped: BTreeMap<String, Vec<(NodeId, &InstalledApp)>> = BTreeMap::new();
+    for (&id, apps) in installed {
+        if !is_within(index, id, scope) {
+            continue;
+        }
+        for &app in apps {
+            grouped
+                .entry(product_family(&app.name))
+                .or_default()
+                .push((id, app));
+        }
+    }
+    for (family, entries) in grouped {
+        let distinct_paths: BTreeSet<_> = entries.iter().map(|(id, _)| *id).collect();
+        let versions: BTreeSet<_> = entries
+            .iter()
+            .filter_map(|(_, app)| app.version.as_deref())
+            .collect();
+        if distinct_paths.len() > 1 || versions.len() > 1 {
+            rows.extend(entries.into_iter().map(|(id, app)| observation(
+                index, index.stat(id), reference, "related_installation",
+                json!({"family": family, "name": app.name, "version": app.version, "location_count": distinct_paths.len(), "version_count": versions.len()}),
+            )));
+        }
+    }
+    rows.sort_unstable_by(|a, b| {
+        b["allocated"]
+            .as_u64()
+            .cmp(&a["allocated"].as_u64())
+            .then(a["kind"].as_str().cmp(&b["kind"].as_str()))
+            .then(a["path"].as_str().cmp(&b["path"].as_str()))
+    });
+    rows
+}
+
+fn in_downloads(index: &dyn Index, mut id: NodeId, users: Option<NodeId>) -> bool {
+    while let Some(parent) = index.stat(id).parent {
+        if index.name(id).eq_ignore_ascii_case("Downloads")
+            && index.stat(parent).parent == users
+            && users.is_some()
+        {
+            return true;
+        }
+        id = parent;
+    }
+    false
+}
+
+fn standard_root(name: &str) -> bool {
+    [
+        "Windows",
+        "Users",
+        "Program Files",
+        "Program Files (x86)",
+        "ProgramData",
+        "System Volume Information",
+        "$Recycle.Bin",
+        "Recovery",
+        "Boot",
+        "PerfLogs",
+        "Documents and Settings",
+    ]
+    .iter()
+    .any(|known| name.eq_ignore_ascii_case(known))
+}
+
+fn standard_profile(name: &str) -> bool {
+    [
+        "AppData",
+        "Desktop",
+        "Documents",
+        "Downloads",
+        "Pictures",
+        "Music",
+        "Videos",
+        "Favorites",
+        "Contacts",
+        "Links",
+        "Saved Games",
+        "Searches",
+        "OneDrive",
+        "3D Objects",
+    ]
+    .iter()
+    .any(|known| name.eq_ignore_ascii_case(known))
+}
+
+fn product_family(name: &str) -> String {
+    let upper = name.to_ascii_uppercase();
+    for prefix in [
+        "MICROSOFT .NET SDK",
+        "MICROSOFT .NET RUNTIME",
+        "MICROSOFT ASP.NET CORE",
+        "PYTHON",
+        "JAVA",
+        "NODE.JS",
+        "ECLIPSE TEMURIN",
+        "MICROSOFT VISUAL C++",
+    ] {
+        if upper.starts_with(prefix) {
+            return prefix.to_owned();
+        }
+    }
+    upper
+}
+
+fn observation(index: &dyn Index, stat: Stat, reference: i64, kind: &str, detail: Value) -> Value {
+    let mut value = json!({
+        "kind": kind, "path": index.path(stat.id), "allocated": stat.allocated, "allocated_h": human(stat.allocated),
+        "files": stat.files, "newest": utc(stat.newest), "age_days": age_days(stat.newest, reference), "detail": detail,
+    });
+    if stat.flags & flags::INCOMPLETE != 0 {
+        value["incomplete"] = json!(true);
+    }
+    value
+}

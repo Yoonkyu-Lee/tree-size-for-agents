@@ -43,6 +43,7 @@ min_mib = 100
 regenerable = "redownload"
 risk = "review"
 loss = "환경에 수동 설치한 패키지와 로컬 수정은 다시 복구해야 합니다."
+workspace = "pyproject.toml"
 
 [rule.match]
 names = [".venv"]

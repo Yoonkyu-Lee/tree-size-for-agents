@@ -98,29 +98,47 @@ fn rust_workspace_groups_targets_and_uses_observed_timestamps() {
     let no_marker = fixture.dir(0, "other");
     let bare_target = fixture.dir(no_marker, "target");
     fixture.file(bare_target, "data", 300 * MIB, OBSERVED);
+    let dormant = fixture.dir(0, "dormant");
+    fixture.file(dormant, "Cargo.toml", 0, OLD);
+    let dormant_target = fixture.dir(dormant, "target");
+    fixture.file(dormant_target, "artifact", 120 * MIB, OLD);
     let index = fixture.finish();
 
     let items = findings(&index, index.root());
     assert_eq!(items.len(), 1);
     let found = &items[0];
     assert_eq!(found["rule"], "rust-target");
-    assert_eq!(found["total_reclaimable"], 350 * MIB);
-    assert_eq!(found["count"], 2);
-    assert_eq!(found["evidence"]["project_count"], 1);
-    assert_eq!(found["action"]["cwd"], serde_json::json!(["C:\\workspace"]));
+    assert_eq!(found["total_reclaimable"], 470 * MIB);
+    assert_eq!(found["count"], 3);
+    assert_eq!(found["evidence"]["project_count"], 2);
+    assert!(found["action"].get("command").is_none());
+    assert!(found["action"]["command_template"]
+        .as_str()
+        .unwrap()
+        .contains("{path}"));
+    assert_eq!(
+        found["evidence"]["source_age_distribution"]["over_30d"]["reclaimable"],
+        120 * MIB
+    );
+    assert_eq!(
+        found["evidence"]["source_age_distribution"]["within_7d"]["reclaimable"],
+        350 * MIB
+    );
     let expected_time = |time: i64| {
         chrono::DateTime::from_timestamp(time, 0)
             .unwrap()
             .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
     };
     assert_eq!(
-        found["evidence"]["source_last_modified"],
+        found["locations"][1]["source_last_modified"],
         expected_time(source_modified)
     );
     assert_eq!(
-        found["evidence"]["artifacts_last_written"],
+        found["locations"][1]["artifacts_last_written"],
         expected_time(second_artifact)
     );
+    assert_eq!(found["locations"][1]["cwd"], "C:\\workspace\\child-crate");
+    assert_eq!(found["locations"][1]["project_root"], "C:\\workspace");
     assert!(findings(&index, bare_target).is_empty());
     let unexplained = insights::collect(&index, index.root(), None, 0, OBSERVED)
         .unwrap()

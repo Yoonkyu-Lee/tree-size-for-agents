@@ -51,6 +51,7 @@ pub trait Rows {
     fn len(&self) -> usize;
     fn allocated(&self, position: usize) -> u64;
     fn row(&self, position: usize, compact: bool) -> (&'static str, Value);
+    fn rest_details(&self, _next: usize, _rest: &mut Value) {}
 }
 
 struct Page<'a> {
@@ -121,15 +122,17 @@ impl Page<'_> {
         let next = self.start + count;
         let omitted_allocated =
             self.remaining_allocated - count.checked_sub(1).map_or(0, |last| self.cached[last].2);
+        let mut rest = json!({
+            "count": self.rows.len() - next,
+            "allocated": omitted_allocated,
+            "allocated_h": human(omitted_allocated),
+        });
+        self.rows.rest_details(next, &mut rest);
         let mut value = json!({
             "ok": true,
             "snapshot": self.frame.snapshot,
             "data": data,
-            "rest": {
-                "count": self.rows.len() - next,
-                "allocated": omitted_allocated,
-                "allocated_h": human(omitted_allocated),
-            },
+            "rest": rest,
             "truncated": next < self.end,
         });
         if next < self.end {

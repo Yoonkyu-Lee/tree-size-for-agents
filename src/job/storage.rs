@@ -12,7 +12,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 
 pub(super) struct Store {
     path: PathBuf,
-    _directories: [File; 3],
+    _directories: Vec<File>,
 }
 
 pub(super) fn volume_key(volume: &str) -> Result<char, JobError> {
@@ -38,12 +38,13 @@ impl Store {
         if !local.is_absolute() || !is_allowed_drive(&local) {
             return Err(io::Error::other("LOCALAPPDATA must be on C: or D:"));
         }
-        let local = pin(&local)?;
-        let base = directory(&local.0, "tsa", create)?;
+        let (local, mut directories) = pin_local_path(&local)?;
+        let base = directory(&local, "tsa", create)?;
         let volume = directory(&base.0, &key.to_string(), create)?;
+        directories.extend([base.1, volume.1]);
         Ok(Self {
             path: volume.0,
-            _directories: [local.1, base.1, volume.1],
+            _directories: directories,
         })
     }
 
@@ -212,6 +213,38 @@ fn pin(path: &Path) -> io::Result<(PathBuf, File)> {
         return Err(io::Error::other("storage resolved outside C: and D:"));
     }
     Ok((canonical, file))
+}
+
+fn pin_local_path(path: &Path) -> io::Result<(PathBuf, Vec<File>)> {
+    use std::path::{Component, Prefix};
+    let mut parts = path.components();
+    let drive = match parts.next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::Disk(drive @ (b'C' | b'D')) | Prefix::VerbatimDisk(drive @ (b'C' | b'D')) => {
+                drive
+            }
+            _ => return Err(io::Error::other("invalid storage drive")),
+        },
+        _ => return Err(io::Error::other("missing storage drive")),
+    };
+    if parts.next() != Some(Component::RootDir) {
+        return Err(io::Error::other("storage directory must be absolute"));
+    }
+    crate::scan::windows::local_volume(&format!("{}:", char::from(drive)))?;
+    let (mut path, root) = pin(Path::new(&format!("{}:\\", char::from(drive))))?;
+    let mut handles = vec![root];
+    for component in parts {
+        let Component::Normal(name) = component else {
+            return Err(io::Error::other("invalid storage path component"));
+        };
+        let (next, handle) = pin(&path.join(name))?;
+        if next.parent() != Some(path.as_path()) {
+            return Err(io::Error::other("storage path escaped its parent"));
+        }
+        path = next;
+        handles.push(handle);
+    }
+    Ok((path, handles))
 }
 
 fn is_allowed_drive(path: &Path) -> bool {

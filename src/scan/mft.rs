@@ -1,4 +1,6 @@
-use super::ntfs::{self, invalid, Attribute, Details, Reference, Run, Segment, DATA, LIST};
+use super::ntfs::{
+    self, invalid, Attribute, Details, Reference, Run, Segment, DATA, LIST, REPARSE,
+};
 use super::{windows as win, Observations};
 use crate::index::{flags, Entry, Gap, Kind, NodeId};
 use std::fs::File;
@@ -22,6 +24,8 @@ pub(crate) fn scan(
     let mut records = Vec::new();
     records.try_reserve_exact(count).map_err(io::Error::other)?;
     let mut gaps = Vec::new();
+    #[cfg(test)]
+    let mut decode_errors = std::collections::BTreeMap::new();
     let block_size = (4 << 20).max(disk.cluster);
     let mut block = Aligned::new(block_size, disk.alignment);
     let mut record_offset = 0;
@@ -33,7 +37,14 @@ pub(crate) fn scan(
             let fingerprint = bytes.first_chunk::<32>().copied();
             let record = match disk.parse(bytes, index) {
                 Ok(record) => record,
-                Err(_) => {
+                Err(_error) => {
+                    #[cfg(test)]
+                    {
+                        let (count, _) = decode_errors
+                            .entry(_error.to_string())
+                            .or_insert((0, index));
+                        *count += 1;
+                    }
                     let changed = disk.record(index).ok().is_some_and(|fresh| {
                         fresh.bytes_ref().first_chunk::<32>().copied() != fingerprint
                     });
@@ -58,6 +69,8 @@ pub(crate) fn scan(
             Some(records.len() as f32 / count as f32),
         );
     }
+    #[cfg(test)]
+    eprintln!("MFT decode errors (count, first record): {decode_errors:?}");
     assemble(volume, records, gaps, disk.cluster as u64)
 }
 
@@ -72,6 +85,7 @@ struct Mft {
     volume: File,
     cluster: usize,
     alignment: usize,
+    sector: usize,
     record_size: usize,
     valid: u64,
     runs: Vec<Run>,
@@ -119,6 +133,7 @@ impl Mft {
             volume,
             cluster,
             alignment,
+            sector: data.BytesPerSector as usize,
             record_size,
             valid,
             runs: Vec::new(),
@@ -206,7 +221,7 @@ impl Mft {
             if attr.kind == LIST {
                 list = self.list(&attr)?;
             } else {
-                details.read(&attr)?;
+                self.read_details(&mut details, &attr)?;
             }
         }
         list.retain(|entry| entry.reference != reference);
@@ -224,7 +239,7 @@ impl Mft {
                 let mut found = false;
                 for attr in &attributes {
                     if attr.matches(entry)? {
-                        details.read(attr)?;
+                        self.read_details(&mut details, attr)?;
                         found = true;
                         break;
                     }
@@ -250,6 +265,25 @@ impl Mft {
             kind,
             links,
         }))
+    }
+
+    fn read_details(&mut self, details: &mut Details, attr: &Attribute<'_>) -> io::Result<()> {
+        if attr.kind != REPARSE || !attr.nonresident {
+            return details.read(attr);
+        }
+        if attr.start()? == 0 {
+            let first = attr
+                .runs()?
+                .next()
+                .transpose()?
+                .filter(|run| run.vcn == 0)
+                .and_then(|run| run.lcn)
+                .ok_or_else(|| invalid("missing reparse data run"))?;
+            let mut buffer = Aligned::new(self.sector, self.alignment);
+            self.read_physical(self.cluster_offset(first)?, buffer.bytes())?;
+            details.tag = u32::from_le_bytes(buffer.bytes()[..4].try_into().unwrap());
+        }
+        Ok(())
     }
 
     fn list(&mut self, attr: &Attribute<'_>) -> io::Result<Vec<ntfs::ListEntry>> {
@@ -334,6 +368,22 @@ impl Mft {
     }
 
     fn read_physical(&mut self, offset: u64, bytes: &mut [u8]) -> io::Result<()> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let prefix = (offset % self.sector as u64) as usize;
+        if prefix != 0
+            || bytes.len() % self.sector != 0
+            || bytes.as_ptr().align_offset(self.sector) != 0
+        {
+            let needed = prefix + bytes.len();
+            let length = needed.div_ceil(self.sector) * self.sector;
+            let mut aligned = Aligned::new(length, self.alignment);
+            self.volume.seek(SeekFrom::Start(offset - prefix as u64))?;
+            self.volume.read_exact(aligned.bytes())?;
+            bytes.copy_from_slice(&aligned.bytes()[prefix..needed]);
+            return Ok(());
+        }
         self.volume.seek(SeekFrom::Start(offset))?;
         self.volume.read_exact(bytes)
     }
@@ -385,6 +435,14 @@ fn assemble(
     let mut heads = vec![NONE; records.len()];
     let mut edges = Vec::new();
     for index in 0..records.len() {
+        if (12..=15).contains(&index)
+            && records[index]
+                .as_ref()
+                .is_some_and(|record| record.details.names.is_empty())
+        {
+            // NTFS reserves these in-use records even when they have no name.
+            records[index] = None;
+        }
         let Some(record) = records[index].as_mut() else {
             continue;
         };

@@ -4,7 +4,7 @@ pub(super) const LIST: u32 = 0x20;
 pub(super) const DATA: u32 = 0x80;
 const STANDARD: u32 = 0x10;
 const NAME: u32 = 0x30;
-const REPARSE: u32 = 0xc0;
+pub(super) const REPARSE: u32 = 0xc0;
 const END: u32 = u32::MAX;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -193,9 +193,12 @@ impl<'a> Attribute<'a> {
             .get(offset..)
             .ok_or_else(|| invalid("invalid mapping pairs offset"))?;
         let start = self.start()?;
-        let end = u64_at(self.bytes, 24)?
-            .checked_add(1)
-            .ok_or_else(|| invalid("invalid VCN"))?;
+        let last = u64_at(self.bytes, 24)?;
+        let end = if last == u64::MAX && start == 0 && self.logical()? == 0 {
+            0
+        } else {
+            last.checked_add(1).ok_or_else(|| invalid("invalid VCN"))?
+        };
         Ok(Runs {
             bytes,
             vcn: start,

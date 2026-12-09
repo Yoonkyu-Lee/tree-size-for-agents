@@ -39,6 +39,11 @@ pub enum Command {
         category: Option<String>,
         min_size: u64,
     },
+    Drives,
+    Placement {
+        min_size: u64,
+        target: Option<String>,
+    },
 }
 
 pub struct Options {
@@ -49,6 +54,7 @@ pub struct Options {
     pub cursor: Option<String>,
     pub pretty: bool,
     pub fingerprint: u64,
+    pub exclude: Vec<String>,
 }
 
 pub enum Time {
@@ -66,13 +72,15 @@ impl Time {
 }
 
 pub fn parse(args: &[String]) -> Result<Options, Error> {
-    use std::collections::{BTreeMap, HashSet};
+    use std::collections::{BTreeMap, BTreeSet, HashSet};
     use std::hash::{DefaultHasher, Hash, Hasher};
 
-    let lexical_error =
-        || Error::bad("Expected scan, status, top, tree, find, types, explain, or insights.");
+    let lexical_error = || {
+        Error::bad("Expected scan, status, top, tree, find, types, explain, insights, drives, or placement.")
+    };
     let mut named = BTreeMap::new();
     let mut switches = HashSet::new();
+    let mut exclude = BTreeSet::new();
     let mut positionals = Vec::new();
     let mut args = args.iter();
     let mut options_enabled = true;
@@ -91,7 +99,7 @@ pub fn parse(args: &[String]) -> Result<Options, Error> {
                 }
                 "--volume" | "--max-bytes" | "--cursor" | "--backend" | "-n" | "--by"
                 | "--kind" | "--depth" | "--min-size" | "--older-than" | "--newer-than"
-                | "--ext" | "--name" | "--category" => {
+                | "--ext" | "--name" | "--category" | "--exclude" | "--target" => {
                     let value = inline
                         .or_else(|| {
                             args.next()
@@ -100,7 +108,9 @@ pub fn parse(args: &[String]) -> Result<Options, Error> {
                         })
                         .filter(|value| !value.is_empty())
                         .ok_or_else(|| Error::bad(format!("Missing value for {name}.")))?;
-                    if named.insert(name, value).is_some() {
+                    if name == "--exclude" {
+                        exclude.insert(format!("{}:", volume_key(value)?));
+                    } else if named.insert(name, value).is_some() {
                         return Err(Error::bad(format!("Repeated option {name}.")));
                     }
                 }
@@ -123,6 +133,11 @@ pub fn parse(args: &[String]) -> Result<Options, Error> {
     }
     let cursor = named.remove("--cursor").map(str::to_owned);
     let explicit_volume = named.remove("--volume").map(volume_key).transpose()?;
+    if *command_name == "drives" && (positional.is_some() || explicit_volume.is_some()) {
+        return Err(Error::bad(
+            "drives accepts --exclude to restrict the volume list.",
+        ));
+    }
     let positional_volume = match (*command_name, positional) {
         ("scan", None) => return Err(Error::bad("scan requires a volume such as C:.")),
         ("scan" | "status", Some(volume)) => Some(volume_key(volume)?),
@@ -136,6 +151,14 @@ pub fn parse(args: &[String]) -> Result<Options, Error> {
     let volume = positional_volume
         .or(explicit_volume)
         .unwrap_or_else(|| "C".to_owned());
+    if *command_name == "placement" {
+        exclude.insert("E:".to_owned());
+        if exclude.contains(&format!("{volume}:")) {
+            return Err(Error::bad("The source volume is excluded from placement."));
+        }
+    } else if *command_name != "drives" && !exclude.is_empty() {
+        return Err(Error::bad("--exclude applies to drives and placement."));
+    }
     let path = (!matches!(*command_name, "scan" | "status"))
         .then_some(positional)
         .flatten()
@@ -146,6 +169,7 @@ pub fn parse(args: &[String]) -> Result<Options, Error> {
     volume.hash(&mut hasher);
     path.hash(&mut hasher);
     named.hash(&mut hasher);
+    exclude.hash(&mut hasher);
     let fingerprint = hasher.finish();
 
     let command = match *command_name {
@@ -211,6 +235,22 @@ pub fn parse(args: &[String]) -> Result<Options, Error> {
                 .transpose()?,
             min_size: size(named.remove("--min-size").unwrap_or("100MB"))?,
         },
+        "drives" => Command::Drives,
+        "placement" => {
+            let target = named.remove("--target").map(volume_key).transpose()?;
+            if target
+                .as_ref()
+                .is_some_and(|target| target == &volume || exclude.contains(&format!("{target}:")))
+            {
+                return Err(Error::bad(
+                    "The target must differ from the source and cannot be excluded.",
+                ));
+            }
+            Command::Placement {
+                min_size: size(named.remove("--min-size").unwrap_or("1GB"))?,
+                target: target.map(|target| format!("{target}:")),
+            }
+        }
         _ => return Err(lexical_error()),
     };
     if let Some(option) = named
@@ -236,6 +276,7 @@ pub fn parse(args: &[String]) -> Result<Options, Error> {
         cursor,
         pretty,
         fingerprint,
+        exclude: exclude.into_iter().collect(),
     })
 }
 

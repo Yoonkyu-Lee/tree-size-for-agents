@@ -159,23 +159,28 @@ pub(super) fn status(volume: &str) -> Result<Status, JobError> {
 }
 
 pub(super) fn open_latest(volume: &str) -> Result<Box<dyn Index>, JobError> {
+    open_snapshot(volume, 0)?.ok_or_else(|| JobError::NoSnapshot(volume.into()))
+}
+
+pub(super) fn open_snapshot(
+    volume: &str,
+    mut skip: usize,
+) -> Result<Option<Box<dyn Index>>, JobError> {
     let key = volume_key(volume)?;
-    let volume = format!("{key}:");
     let store = match Store::open(key, false) {
         Ok(store) => store,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return Err(JobError::NoSnapshot(volume))
-        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(job_io(error)),
     };
     let mut last_error = None;
     for path in store.snapshots().map_err(job_io)? {
         match snapshot::Snapshot::open(&path, true) {
-            Ok(index) => return Ok(Box::new(index)),
+            Ok(index) if skip == 0 => return Ok(Some(Box::new(index))),
+            Ok(_) => skip -= 1,
             Err(error) => last_error = Some(error),
         }
     }
-    Err(last_error.map_or(JobError::NoSnapshot(volume), job_io))
+    last_error.map_or(Ok(None), |error| Err(job_io(error)))
 }
 
 pub(super) fn run_worker(args: &[String]) -> i32 {
@@ -419,11 +424,15 @@ mod tests {
             .join("target")
             .join("tsa-w1-ads.bin");
         let ads = fixture.with_file_name("tsa-w1-ads.bin:fixture");
+        let resident = fixture.with_file_name("tsa-w1-ads.bin:resident");
         let fixture_link = fixture.with_file_name("tsa-w1-ads-link.bin");
         if !fixture.exists() {
             fs::write(&fixture, vec![1u8; 8192]).unwrap();
             fs::write(&ads, vec![2u8; 8192]).unwrap();
             fs::hard_link(&fixture, &fixture_link).unwrap();
+        }
+        if !resident.exists() {
+            fs::write(resident, [3u8; 53]).unwrap();
         }
         let id = format!("{:032x}", time_since_epoch().as_nanos());
         let clock = Instant::now();
@@ -478,7 +487,12 @@ mod tests {
             results.sort_unstable();
             eprintln!("fresh_process_{mode}_top_ms={results:?}");
         }
-        for prior in store.snapshots().unwrap().into_iter().filter(|prior| prior != &path) {
+        for prior in store
+            .snapshots()
+            .unwrap()
+            .into_iter()
+            .filter(|prior| prior != &path)
+        {
             let other = snapshot::Snapshot::open(&prior, true).unwrap();
             if other.meta().backend != index.meta().backend {
                 compare_directories(&index, &other);
@@ -492,16 +506,28 @@ mod tests {
         let mut random = 0x9e3779b97f4a7c15u64;
         for id in 0..first.len() {
             let stat = first.stat(id);
-            if stat.kind != Kind::Dir || stat.parent.is_none() { continue; }
+            if stat.kind != Kind::Dir || stat.parent.is_none() {
+                continue;
+            }
             let path = first.path(id);
-            let Some(other_id) = second.resolve(&path) else { continue; };
+            let Some(other_id) = second.resolve(&path) else {
+                continue;
+            };
             let other = second.stat(other_id);
-            if other.kind != Kind::Dir { continue; }
+            if other.kind != Kind::Dir {
+                continue;
+            }
             seen += 1;
             random ^= random << 13;
             random ^= random >> 7;
             random ^= random << 17;
-            let row = (path, stat.allocated, other.allocated, stat.flags, other.flags);
+            let row = (
+                path,
+                stat.allocated,
+                other.allocated,
+                stat.flags,
+                other.flags,
+            );
             if sample.len() < 10 {
                 sample.push(row);
             } else if random % seen < 10 {
@@ -509,8 +535,12 @@ mod tests {
             }
         }
         for (path, left, right, flags_a, flags_b) in sample {
-            eprintln!("directory={path:?} {}={left} {}={right} difference={} flags={flags_a}/{flags_b}",
-                first.meta().backend, second.meta().backend, i128::from(left) - i128::from(right));
+            eprintln!(
+                "directory={path:?} {}={left} {}={right} difference={} flags={flags_a}/{flags_b}",
+                first.meta().backend,
+                second.meta().backend,
+                i128::from(left) - i128::from(right)
+            );
         }
     }
 

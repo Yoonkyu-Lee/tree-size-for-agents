@@ -49,7 +49,7 @@ impl Node {
 }
 
 fn range(start: u32, len: u32) -> Range<usize> {
-    start as usize..start as usize + len as usize
+    start as usize..(start as usize).saturating_add(len as usize)
 }
 
 /// An immutable in-memory index produced by [super::IndexBuilder].
@@ -66,7 +66,7 @@ pub(super) trait Arrays: Send + Sync {
     fn meta_ref(&self) -> &Meta;
     fn root_id(&self) -> NodeId;
     fn nodes(&self) -> &[Node];
-    fn names(&self) -> &str;
+    fn names(&self) -> &[u8];
     fn child_ids(&self) -> &[NodeId];
     fn group_ids(&self) -> &[NodeId];
 }
@@ -81,8 +81,8 @@ impl Arrays for MemoryIndex {
     fn nodes(&self) -> &[Node] {
         &self.nodes
     }
-    fn names(&self) -> &str {
-        &self.names
+    fn names(&self) -> &[u8] {
+        self.names.as_bytes()
     }
     fn child_ids(&self) -> &[NodeId] {
         &self.children
@@ -105,7 +105,7 @@ impl<T: Arrays> Index for T {
         let node = self.nodes()[id as usize];
         Stat {
             id,
-            parent: (node.parent != NodeId::MAX).then_some(node.parent),
+            parent: (node.parent < self.len() && node.parent != id).then_some(node.parent),
             kind: node.kind(),
             flags: node.flags,
             logical: node.logical,
@@ -122,12 +122,19 @@ impl<T: Arrays> Index for T {
     }
 
     fn name(&self, id: NodeId) -> &str {
-        &self.names()[self.nodes()[id as usize].names()]
+        self.nodes()
+            .get(id as usize)
+            .and_then(|node| self.names().get(node.names()))
+            .and_then(|name| std::str::from_utf8(name).ok())
+            .unwrap_or_default()
     }
 
     fn path(&self, mut id: NodeId) -> String {
         let mut parts = Vec::new();
         while id != self.root() {
+            if id >= self.len() || parts.len() == self.nodes().len() {
+                return String::new();
+            }
             parts.push(self.name(id));
             id = self.nodes()[id as usize].parent;
         }
@@ -143,17 +150,33 @@ impl<T: Arrays> Index for T {
     }
 
     fn children(&self, id: NodeId) -> &[NodeId] {
-        &self.child_ids()[self.nodes()[id as usize].children()]
+        self.child_ids()
+            .get(self.nodes()[id as usize].children())
+            .filter(|children| {
+                children.iter().all(|&child| {
+                    self.nodes()
+                        .get(child as usize)
+                        .is_some_and(|node| node.parent == id && child != id)
+                })
+            })
+            .unwrap_or_default()
     }
 
     fn child(&self, id: NodeId, name: &str) -> Option<NodeId> {
-        let children = self.children(id);
+        let children = self.child_ids().get(self.nodes()[id as usize].children())?;
         let first =
             children.partition_point(|&child| compare_names(self.name(child), name).is_lt());
         let mut matches = children[first..]
             .iter()
             .copied()
-            .take_while(|&child| compare_names(self.name(child), name).is_eq());
+            .take_while(|&child| compare_names(self.name(child), name).is_eq())
+            .filter(|&child| {
+                child != id
+                    && self
+                        .nodes()
+                        .get(child as usize)
+                        .is_some_and(|node| node.parent == id)
+            });
         let first = matches.next()?;
         if self.name(first) == name {
             return Some(first);
@@ -175,11 +198,10 @@ impl<T: Arrays> Index for T {
 
     fn same_file(&self, id: NodeId) -> Vec<NodeId> {
         let node = self.nodes()[id as usize];
-        if node.group_len == 0 {
-            vec![id]
-        } else {
-            self.group_ids()[node.group()].to_vec()
-        }
+        self.group_ids()
+            .get(node.group())
+            .filter(|group| !group.is_empty() && group.iter().all(|&member| member < self.len()))
+            .map_or_else(|| vec![id], <[NodeId]>::to_vec)
     }
 
     fn len(&self) -> u32 {

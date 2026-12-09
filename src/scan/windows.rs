@@ -20,6 +20,7 @@ pub(super) const NO_FOLLOW: u32 =
     FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL;
 
 pub(crate) fn volume_usage(volume: &str) -> io::Result<(u64, u64)> {
+    local_volume(volume)?;
     let path = wide(&format!("{volume}\\"));
     let (mut size, mut free) = (0, 0);
     if unsafe { GetDiskFreeSpaceExW(path.as_ptr(), null_mut(), &mut size, &mut free) } == 0 {
@@ -28,11 +29,54 @@ pub(crate) fn volume_usage(volume: &str) -> io::Result<(u64, u64)> {
     Ok((size, free))
 }
 
+pub(crate) fn local_volume(volume: &str) -> io::Result<()> {
+    if !matches!(volume, "C:" | "D:") {
+        return Err(io::Error::from_raw_os_error(15));
+    }
+    let name = wide(volume);
+    let mut target = [0u16; 1024];
+    let length =
+        unsafe { QueryDosDeviceW(name.as_ptr(), target.as_mut_ptr(), target.len() as u32) };
+    if length == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let prefix = "\\Device\\HarddiskVolume"
+        .encode_utf16()
+        .collect::<Vec<_>>();
+    if !target.starts_with(&prefix) {
+        return Err(io::Error::from_raw_os_error(15));
+    }
+    Ok(())
+}
+
+pub(super) fn allocation_unit(volume: &str) -> io::Result<u64> {
+    let path = wide(&format!("{volume}\\"));
+    let (mut sectors, mut bytes, mut free, mut total) = (0, 0, 0, 0);
+    if unsafe {
+        GetDiskFreeSpaceW(
+            path.as_ptr(),
+            &mut sectors,
+            &mut bytes,
+            &mut free,
+            &mut total,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let cluster = u64::from(sectors) * u64::from(bytes);
+    if cluster == 0 {
+        return Err(io::Error::other("volume returned a zero allocation unit"));
+    }
+    Ok(cluster)
+}
+
 pub(super) fn wide(path: &str) -> Vec<u16> {
     path.encode_utf16().chain([0]).collect()
 }
 
 pub(super) fn root_handle(root: &str) -> io::Result<File> {
+    local_volume(root)?;
     OpenOptions::new()
         .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES)
         .share_mode(SHARE)
@@ -41,6 +85,7 @@ pub(super) fn root_handle(root: &str) -> io::Result<File> {
 }
 
 pub(crate) fn volume_handle(volume: &str) -> io::Result<File> {
+    local_volume(volume)?;
     OpenOptions::new()
         .read(true)
         .share_mode(SHARE)

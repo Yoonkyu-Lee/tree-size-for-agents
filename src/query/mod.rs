@@ -40,7 +40,12 @@ pub struct NodeRow {
 
 impl NodeRow {
     fn new(stat: Stat, depth: Option<u32>, sort_value: u64) -> Self {
-        Self { allocated: stat.allocated, id: stat.id, depth, sort_value }
+        Self {
+            allocated: stat.allocated,
+            id: stat.id,
+            depth,
+            sort_value,
+        }
     }
 
     pub fn json(self, index: &dyn Index, reference: i64) -> Value {

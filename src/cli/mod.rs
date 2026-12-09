@@ -10,9 +10,11 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
+use crate::drives::{self, Drive};
 use crate::index::{flags, Index, NodeId};
 use crate::insights;
 use crate::job::{self, JobError, Phase, Status};
+use crate::placement;
 use crate::query::presentation::{age_days, human, now, utc};
 use crate::query::{self, NodeRow, TypeRow};
 use args::{Command, Options};
@@ -74,23 +76,27 @@ impl Error {
 }
 
 fn emit(result: Result<Vec<u8>, Error>, pretty: bool) -> i32 {
-    let (bytes, code) = match result {
-        Ok(bytes) => (bytes, 0),
+    let (code, bytes) = response(result, pretty);
+    if std::io::stdout().lock().write_all(&bytes).is_err() {
+        1
+    } else {
+        code
+    }
+}
+
+fn response(result: Result<Vec<u8>, Error>, pretty: bool) -> (i32, Vec<u8>) {
+    match result {
+        Ok(bytes) => (0, bytes),
         Err(error) => {
             let value = json!({"ok": false, "error": {
                 "code": error.code, "message": error.message, "hint": error.hint,
             }});
             let code = if error.code == "BAD_ARGS" { 2 } else { 1 };
-            match output::serialize(&value, pretty) {
-                Ok(bytes) => (bytes, code),
-                Err(_) => return 1,
-            }
+            (
+                code,
+                output::serialize(&value, pretty).expect("error envelope is valid JSON"),
+            )
         }
-    };
-    if std::io::stdout().lock().write_all(&bytes).is_err() {
-        1
-    } else {
-        code
     }
 }
 
@@ -124,11 +130,63 @@ fn execute(options: Options) -> Result<Vec<u8>, Error> {
             }));
             return frame(snapshot.unwrap_or(Value::Null), status_json(&status)).encode();
         }
+        Command::Drives => {
+            return drive_page(
+                &options,
+                drives::list_excluding(&options.exclude).map_err(Error::internal)?,
+            );
+        }
         _ => {}
     }
     let index = job::open_latest(&volume).map_err(|error| job_error(error, &volume, false))?;
     let status = job::status(&volume).map_err(|error| job_error(error, &volume, false))?;
-    execute_query(index.as_ref(), &options, refreshing(&status.phase))
+    if matches!(options.command, Command::Placement { .. }) {
+        let previous =
+            job::open_previous(&volume).map_err(|error| job_error(error, &volume, false))?;
+        let drives = drives::list_excluding(&options.exclude).map_err(Error::internal)?;
+        let host = placement::Host::read().map_err(Error::internal)?;
+        let input = PlacementInput {
+            drives: &drives,
+            previous: previous.as_deref(),
+            host: &host,
+        };
+        execute_query(
+            index.as_ref(),
+            &options,
+            refreshing(&status.phase),
+            Some(input),
+        )
+    } else {
+        execute_query(index.as_ref(), &options, refreshing(&status.phase), None)
+    }
+}
+
+struct DriveRows(Vec<Drive>);
+
+impl Rows for DriveRows {
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+    fn allocated(&self, position: usize) -> u64 {
+        self.0[position].size.saturating_sub(self.0[position].free)
+    }
+    fn row(&self, position: usize, _compact: bool) -> (&'static str, Value) {
+        ("items", placement::drive_json(&self.0[position]))
+    }
+}
+
+fn drive_page(options: &Options, mut drives: Vec<Drive>) -> Result<Vec<u8>, Error> {
+    drives.sort_unstable_by(|a, b| a.letter.cmp(&b.letter));
+    let generation = format!("drives-{:016x}", placement::target_identity(&drives));
+    let cursor = query_cursor(options, &generation)?;
+    let rows = DriveRows(drives);
+    Frame {
+        snapshot: Value::Null,
+        data: json!({"items": [], "drive_count": rows.len()}),
+        max_bytes: options.max_bytes,
+        pretty: options.pretty,
+    }
+    .paginate(&rows, rows.len(), cursor)
 }
 
 fn wait_for(volume: &str, scan_id: &str) -> Result<Status, Error> {
@@ -214,34 +272,43 @@ fn job_error(error: JobError, volume: &str, scan: bool) -> Error {
 
 /// Run a query against a supplied snapshot using the same parser and output as the executable.
 pub fn query_snapshot(index: &dyn Index, args: &[String], refreshing: bool) -> (i32, Vec<u8>) {
-    match args::parse(args).and_then(|options| execute_query(index, &options, refreshing)) {
-        Ok(bytes) => (0, bytes),
-        Err(err) => {
-            let value = json!({"ok": false, "error": {
-                "code": err.code, "message": err.message, "hint": err.hint,
-            }});
-            let code = if err.code == "BAD_ARGS" { 2 } else { 1 };
-            (
-                code,
-                output::serialize(&value, false).expect("error envelope is valid JSON"),
-            )
-        }
-    }
+    response(
+        args::parse(args).and_then(|options| execute_query(index, &options, refreshing, None)),
+        false,
+    )
 }
 
-fn execute_query(
+pub fn placement_snapshot(
     index: &dyn Index,
-    options: &Options,
-    is_refreshing: bool,
-) -> Result<Vec<u8>, Error> {
-    let meta = index.meta();
-    let snapshot_id = &meta.snapshot_id;
-    let cursor = if let Some(encoded) = &options.cursor {
+    drives: &[Drive],
+    previous: Option<&dyn Index>,
+    host: &placement::Host,
+    args: &[String],
+) -> (i32, Vec<u8>) {
+    let input = PlacementInput {
+        drives,
+        previous,
+        host,
+    };
+    response(
+        args::parse(args).and_then(|options| execute_query(index, &options, false, Some(input))),
+        false,
+    )
+}
+
+struct PlacementInput<'a> {
+    drives: &'a [Drive],
+    previous: Option<&'a dyn Index>,
+    host: &'a placement::Host,
+}
+
+fn query_cursor(options: &Options, generation: &str) -> Result<Cursor, Error> {
+    if let Some(encoded) = &options.cursor {
         let cursor = Cursor::decode(encoded)?;
-        if cursor.snapshot != *snapshot_id {
+        if cursor.snapshot != generation {
             return Err(Error::new(
                 "CURSOR_STALE",
-                "The cursor refers to a different snapshot.",
+                "The snapshot or connected volumes changed since this cursor was issued.",
                 "Run the query again without --cursor.",
             ));
         }
@@ -250,14 +317,38 @@ fn execute_query(
                 "The cursor belongs to a different query. Repeat its original arguments.",
             ));
         }
-        cursor
+        Ok(cursor)
     } else {
-        Cursor {
-            snapshot: snapshot_id.clone(),
+        Ok(Cursor {
+            snapshot: generation.to_owned(),
             fingerprint: options.fingerprint,
             offset: 0,
-        }
-    };
+        })
+    }
+}
+
+fn execute_query(
+    index: &dyn Index,
+    options: &Options,
+    is_refreshing: bool,
+    placement: Option<PlacementInput<'_>>,
+) -> Result<Vec<u8>, Error> {
+    let meta = index.meta();
+    let snapshot_id = &meta.snapshot_id;
+    let generation = placement.as_ref().map_or_else(
+        || snapshot_id.clone(),
+        |input| {
+            format!(
+                "{snapshot_id}:{:016x}:{}",
+                placement::target_identity(input.drives),
+                input
+                    .previous
+                    .map(|index| index.meta().snapshot_id.as_str())
+                    .unwrap_or_default()
+            )
+        },
+    );
+    let cursor = query_cursor(options, &generation)?;
     let scope = options
         .path
         .as_ref()
@@ -359,9 +450,39 @@ fn execute_query(
             let findings =
                 insights::collect(index, scope, category.as_deref(), *min_size, reference)
                     .map_err(Error::internal)?;
+            data["summary"] = findings.summary(index);
             (ResultRows::Insights(findings), usize::MAX)
         }
-        Command::Scan { .. } | Command::Status => {
+        Command::Placement { min_size, target } => {
+            let input = placement
+                .ok_or_else(|| Error::bad("Placement requires connected drive information."))?;
+            let report = placement::plan(
+                index,
+                input.drives,
+                placement::Options {
+                    scope,
+                    min_size: *min_size,
+                    target: target.as_deref(),
+                    exclude: &options.exclude,
+                    previous: input.previous,
+                    host: input.host,
+                },
+            )
+            .map_err(Error::internal)?;
+            data.as_object_mut()
+                .expect("query data is an object")
+                .remove("items");
+            data["work"] = json!([]);
+            data["observations"] = json!([]);
+            data["target_candidates"] = json!([]);
+            data["total_frees"] = json!(report.total_frees);
+            data["total_frees_h"] = json!(human(report.total_frees));
+            data["work_count"] = json!(report.work.len());
+            data["observation_count"] = json!(report.observations.len());
+            data["target_candidate_count"] = json!(report.candidates.len());
+            (ResultRows::Placement(report), usize::MAX)
+        }
+        Command::Scan { .. } | Command::Status | Command::Drives => {
             return Err(Error::bad("A snapshot query is required."))
         }
     };
@@ -384,6 +505,7 @@ enum ResultRows {
     Types(Vec<TypeRow>),
     Explain(query::LinkEvidence, Vec<Value>),
     Insights(insights::Findings),
+    Placement(placement::Report),
 }
 
 struct QueryRows<'a> {
@@ -401,6 +523,9 @@ impl Rows for QueryRows<'_> {
                 evidence.links.len() + evidence.outside_sample.len() + rules.len()
             }
             ResultRows::Insights(rows) => rows.findings.len() + rows.unexplained.len(),
+            ResultRows::Placement(report) => {
+                report.work.len() + report.observations.len() + report.candidates.len()
+            }
         }
     }
 
@@ -413,6 +538,24 @@ impl Rows for QueryRows<'_> {
                 || rows.unexplained[position - rows.findings.len()].allocated,
                 |finding| finding.allocated,
             ),
+            ResultRows::Placement(report) => report
+                .work
+                .get(position)
+                .map_or(0, |item| item["subject"]["allocated"].as_u64().unwrap_or(0)),
+        }
+    }
+
+    fn rest_details(&self, next: usize, rest: &mut Value) {
+        if let ResultRows::Insights(rows) = &self.rows {
+            let findings = &rows.findings[next.min(rows.findings.len())..];
+            let unexplained = &rows.unexplained[next.saturating_sub(rows.findings.len())..];
+            let allocated: u64 = findings.iter().map(|finding| finding.allocated).sum();
+            let reclaimable: u64 = findings.iter().map(|finding| finding.reclaimable).sum();
+            let unexplained_allocated: u64 = unexplained.iter().map(|row| row.allocated).sum();
+            rest["reclaimable"] = json!(reclaimable);
+            rest["reclaimable_h"] = json!(human(reclaimable));
+            rest["findings"] = json!({"count": findings.len(), "allocated": allocated, "allocated_h": human(allocated)});
+            rest["unexplained"] = json!({"count": unexplained.len(), "allocated": unexplained_allocated, "allocated_h": human(unexplained_allocated)});
         }
     }
 
@@ -441,6 +584,19 @@ impl Rows for QueryRows<'_> {
                 (
                     "unexplained",
                     rows.unexplained[position - rows.findings.len()].json(self.index),
+                )
+            }
+            ResultRows::Placement(report) => {
+                if let Some(item) = report.work.get(position) {
+                    return ("work", item.clone());
+                }
+                let position = position - report.work.len();
+                if let Some(candidate) = report.candidates.get(position) {
+                    return ("target_candidates", candidate.clone());
+                }
+                (
+                    "observations",
+                    report.observations[position - report.candidates.len()].clone(),
                 )
             }
         }

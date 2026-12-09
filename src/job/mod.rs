@@ -78,6 +78,17 @@ pub fn open_latest(_volume: &str) -> Result<Box<dyn Index>, JobError> {
     Err(unsupported())
 }
 
+/// 마지막 게시본 바로 전의 스냅샷을 연다. 이전 게시본이 없으면 None이다.
+pub fn open_previous(volume: &str) -> Result<Option<Box<dyn Index>>, JobError> {
+    #[cfg(windows)]
+    return lifecycle::open_snapshot(volume, 1);
+    #[cfg(not(windows))]
+    {
+        let _ = volume;
+        Err(unsupported())
+    }
+}
+
 /// 숨은 하위 명령 `tsa __scan ...`의 본체. cli가 인자를 그대로 넘긴다. 종료 코드를 반환한다.
 pub fn run_worker(_args: &[String]) -> i32 {
     #[cfg(windows)]

@@ -1,6 +1,13 @@
 //! 계약 파일. 저장 장치 목록. 파일 스캔 없이 즉시 동작한다. 구현은 W1.
 //! 시그니처를 바꾸려면 총괄에게 먼저 알린다.
 
+#[cfg(windows)]
+mod hardware;
+#[cfg(windows)]
+mod smart;
+#[cfg(windows)]
+mod windows;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Media {
     Ssd,
@@ -58,5 +65,17 @@ pub struct Health {
 
 /// 지금 연결된 볼륨. 100 ms 안에 끝나야 한다.
 pub fn list() -> Result<Vec<Drive>, String> {
-    todo!("W1")
+    list_excluding(&[])
+}
+
+/// 제외한 드라이브 문자는 볼륨 핸들이나 장치 정보를 질의하기 전에 건너뛴다.
+/// 항목은 `"E:"`처럼 드라이브 문자로 지정하며 대소문자를 구분하지 않는다.
+pub fn list_excluding(excluded: &[String]) -> Result<Vec<Drive>, String> {
+    #[cfg(windows)]
+    return windows::list(excluded);
+    #[cfg(not(windows))]
+    {
+        let _ = excluded;
+        Err("drive enumeration requires Windows".into())
+    }
 }

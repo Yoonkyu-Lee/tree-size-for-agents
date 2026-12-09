@@ -1,0 +1,191 @@
+[[method]]
+id = "verified-robocopy"
+product = "Windows Robocopy"
+versions = "Windows 10/11 or Windows Server with Robocopy and PowerShell"
+backend = "Local NTFS filesystem"
+docs = "https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/robocopy"
+undo = ["While the original remains, switch consumers back to it.","After approved source removal, restore from the verified copy and verify again."]
+preconditions = ["Use a new destination path and stop writers before copying.","Verify that junctions, links, permissions, and alternate streams are handled as required for this subject."]
+
+[[method.steps]]
+do = "Copy the folder to a new destination directory."
+command = "robocopy \"$source\" \"$destination\" /E /COPY:DAT /DCOPY:DAT /XJ /SL /R:1 /W:1"
+verify = "Check the exit code, the skipped file list, and every copy error."
+
+[[method.steps]]
+do = "Compare source and destination before changing the source."
+verify = "Compare relative paths and SHA-256 for all files and named streams. Verify timestamps, attributes and any required ACLs."
+
+[[method.steps]]
+do = "After verification, make any source removal a separate explicit decision."
+
+[[method]]
+id = "verified-file-copy"
+product = "Windows Robocopy"
+versions = "Windows 10/11 or Windows Server with Robocopy and PowerShell"
+backend = "Local NTFS filesystem"
+docs = "https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/robocopy"
+undo = ["Restore from the verified copy if the original was removed."]
+preconditions = ["Use a new destination and ensure the source file is closed."]
+
+[[method.steps]]
+do = "Copy the source file to a new destination directory."
+command = "robocopy \"$sourceParent\" \"$destination\" \"$sourceName\" /COPY:DAT /R:1 /W:1"
+verify = "Check the exit code and that the file was copied."
+
+[[method.steps]]
+do = "Compare the original and the copy."
+verify = "Compare SHA-256, named data streams, and required file attributes before approving source removal."
+
+[[method.steps]]
+do = "After verification, make any source removal a separate explicit decision."
+
+[[method]]
+id = "windows-known-folder"
+product = "Windows File Explorer"
+versions = "Windows 10/11 with the registered personal folder Location tab"
+backend = "Windows personal folder redirection"
+docs = "https://learn.microsoft.com/troubleshoot/windows-client/shell-experience/change-personal-folder-location-fails"
+undo = ["Use the same Location tab to restore the original folder path."]
+preconditions = ["Confirm consumers can tolerate this volume being unavailable, and that the known folder is not managed by sync or policy."]
+
+[[method.steps]]
+do = "Create a dedicated destination folder for this one Windows personal folder."
+
+[[method.steps]]
+do = "In File Explorer open the folder's Properties, then Location and Move. Select the destination."
+verify = "Check that Windows opens the destination through the known folder and verify copied data."
+
+[[method]]
+id = "steam-library"
+product = "Steam"
+versions = "Steam desktop client with the Storage tab"
+backend = "Steam Library managed app manifests"
+docs = "https://help.steampowered.com/en/faqs/view/4bd4-4528-6b2e-8327"
+undo = ["Use the Steam Storage Move command to return the installations to the original library."]
+preconditions = ["Back up local saves and verify the selected entries in the Steam library."]
+
+[[method.steps]]
+do = "Add a Steam library on the target in Settings > Storage."
+
+[[method.steps]]
+do = "Select the games within the observed library and use Move."
+verify = "Verify installed files and launch a moved game."
+
+[[method]]
+id = "wsl-export-import"
+product = "Windows Subsystem for Linux"
+versions = "Windows 10 version 1809 or later with export/import support"
+backend = "Registered WSL 2 distribution"
+docs = "https://learn.microsoft.com/windows/wsl/reference"
+undo = ["Keep or restore the original registered distribution until verification is complete."]
+preconditions = ["Allow space for both the export and the restored installation.","Check the distribution name and registration before running commands."]
+
+[[method.steps]]
+do = "Terminate only the matched distribution and export a backup."
+command = "wsl.exe --export \"$distribution\" \"$exportFile\""
+
+[[method.steps]]
+do = "Import the backup to a dedicated target directory under a temporary name."
+command = "wsl.exe --import \"$temporaryDistribution\" \"$destination\" \"$exportFile\" --version 2"
+verify = "Start the imported distribution and verify user files, default user, services, and tools."
+
+[[method.steps]]
+do = "After verification, decide separately whether to remove the original registration."
+
+[[method]]
+id = "docker-desktop-disk"
+product = "Docker Desktop"
+versions = "Docker Desktop with the Resources > Advanced disk image setting"
+backend = "Windows WSL 2 Docker data disk"
+docs = "https://docs.docker.com/desktop/features/wsl"
+undo = ["Use Docker Desktop to move the disk image back or restore the backup."]
+preconditions = ["Confirm the Docker data disk and Docker Desktop backend."]
+
+[[method.steps]]
+do = "Back up persistent Docker volumes and stop workloads."
+
+[[method.steps]]
+do = "Open Docker Desktop Settings > Resources > Advanced and change Disk image location."
+verify = "Restart Docker Desktop and check images, containers and named volumes."
+
+[[method]]
+id = "cargo-home"
+product = "Cargo"
+versions = "Cargo releases supporting CARGO_HOME"
+backend = "Cargo registry and Git cache layout"
+docs = "https://doc.rust-lang.org/cargo/reference/environment-variables.html"
+undo = ["Restore the original CARGO_HOME value and original cache paths."]
+preconditions = ["Check Cargo configuration, bin path and credentials in the original Cargo home before changing it."]
+
+[[method.steps]]
+do = "Prepare a Cargo home on the destination and change CARGO_HOME for the intended environment."
+
+[[method.steps]]
+do = "Let Cargo populate caches at the new location."
+verify = "Use a representative build and verify registry configuration before retiring old caches."
+
+[[method]]
+id = "npm-cache"
+product = "npm"
+versions = "npm versions supporting cache configuration"
+backend = "npm local download cache"
+docs = "https://docs.npmjs.com/cli/using-npm/config#cache"
+undo = ["Restore the old npm cache setting."]
+preconditions = ["Record the previous effective cache directory and keep it until validation."]
+
+[[method.steps]]
+do = "Set the npm cache setting for the intended user environment."
+command = "npm config set cache \"$destination\""
+verify = "Check npm config get cache and verify a representative install."
+
+[[method.steps]]
+do = "Once verified, review the previous cache for cleanup."
+
+[[method]]
+id = "pip-cache"
+product = "pip"
+versions = "pip versions supporting cache configuration"
+backend = "pip HTTP and wheel cache"
+docs = "https://pip.pypa.io/en/stable/topics/caching/"
+undo = ["Restore the old PIP_CACHE_DIR setting."]
+preconditions = ["Record the previous effective cache directory and keep it until validation."]
+
+[[method.steps]]
+do = "Set PIP_CACHE_DIR in the environment that uses this cache."
+verify = "Confirm with pip cache dir and a representative install."
+
+[[method.steps]]
+do = "Once verified, review the previous cache for cleanup."
+
+[[method]]
+id = "gradle-home"
+product = "Gradle"
+versions = "Gradle versions supporting GRADLE_USER_HOME"
+backend = "Gradle user home"
+docs = "https://docs.gradle.org/current/userguide/directory_layout.html"
+undo = ["Restore the old GRADLE_USER_HOME value and restart Gradle daemons."]
+preconditions = ["Preserve user-home settings, credentials and init scripts."]
+
+[[method.steps]]
+do = "Set GRADLE_USER_HOME for the intended environment while Gradle daemons are stopped."
+verify = "Verify init scripts and settings and run a representative build."
+
+[[method.steps]]
+do = "Let Gradle repopulate the cache and review the old cache separately."
+
+[[method]]
+id = "nuget-cache"
+product = "NuGet"
+versions = "NuGet clients supporting NUGET_PACKAGES"
+backend = "NuGet global packages folder"
+docs = "https://learn.microsoft.com/nuget/consume-packages/managing-the-global-packages-and-cache-folders"
+undo = ["Restore the previous NUGET_PACKAGES setting."]
+preconditions = ["Check build and IDE environments for overriding settings."]
+
+[[method.steps]]
+do = "Set NUGET_PACKAGES for the intended environment."
+verify = "Check dotnet nuget locals global-packages --list and restore a representative project."
+
+[[method.steps]]
+do = "Once verified, review the previous package cache for cleanup."

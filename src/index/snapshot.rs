@@ -228,46 +228,15 @@ impl Snapshot {
     }
 
     fn validate(&self) -> io::Result<()> {
-        let bytes = self.data.bytes();
-        let nodes = try_cast_slice::<_, Node>(&bytes[self.layout.nodes.clone()])
+        let nodes = try_cast_slice::<_, Node>(&self.data.bytes()[self.layout.nodes.clone()])
             .map_err(|_| invalid("misaligned snapshot nodes"))?;
-        let children = self.child_ids();
-        let groups = self.group_ids();
-        let names = std::str::from_utf8(&bytes[self.layout.names.clone()])
-            .map_err(|_| invalid("invalid snapshot name encoding"))?;
-        let mut seen = vec![false; nodes.len()];
-        let mut pending = vec![self.root_id()];
-        if nodes[self.root_id() as usize].parent != NodeId::MAX
-            || nodes[self.root_id() as usize].kind != 1
+        let root = nodes[self.root_id() as usize];
+        if root.parent != NodeId::MAX
+            || root.kind != 1
+            || root.children().end > self.child_ids().len()
+            || root.names().end > self.layout.names.len()
         {
             return Err(invalid("invalid snapshot root"));
-        }
-        let mut count = 0;
-        while let Some(id) = pending.pop() {
-            if std::mem::replace(&mut seen[id as usize], true) {
-                return Err(invalid("duplicate child or cycle"));
-            }
-            count += 1;
-            let node = nodes[id as usize];
-            if names.get(node.names()).is_none()
-                || node.kind > 2
-                || (node.kind != 1 && node.child_len != 0)
-                || groups.get(node.group()).is_none()
-            {
-                return Err(invalid("invalid snapshot node"));
-            }
-            let ids = children
-                .get(node.children())
-                .ok_or_else(|| invalid("invalid child range"))?;
-            for &child in ids.iter().rev() {
-                if nodes.get(child as usize).map(|child| child.parent) != Some(id) {
-                    return Err(invalid("invalid child ID"));
-                }
-                pending.push(child);
-            }
-        }
-        if count != nodes.len() || groups.iter().any(|&id| id as usize >= nodes.len()) {
-            return Err(invalid("invalid snapshot node references"));
         }
         Ok(())
     }
@@ -283,9 +252,9 @@ impl Arrays for Snapshot {
     fn nodes(&self) -> &[Node] {
         cast_slice(&self.data.bytes()[self.layout.nodes.clone()])
     }
-    fn names(&self) -> &str {
-        // The pool was validated on open and the mapping cannot be modified in place.
-        unsafe { std::str::from_utf8_unchecked(&self.data.bytes()[self.layout.names.clone()]) }
+    fn names(&self) -> &[u8] {
+        // Ranges and UTF-8 are checked when a query accesses each node.
+        &self.data.bytes()[self.layout.names.clone()]
     }
     fn child_ids(&self) -> &[NodeId] {
         cast_slice(&self.data.bytes()[self.layout.children.clone()])

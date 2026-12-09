@@ -44,6 +44,7 @@ pub(crate) fn scan(
 ) -> io::Result<(Observations, Cost)> {
     win::enable_backup_privilege()?;
     let root = win::root_handle(volume)?;
+    let allocation_unit = win::allocation_unit(volume)?;
     let root_info = win::info::<FILE_BASIC_INFO>(&root, FileBasicInfo)?;
     let mut entries = vec![Entry {
         parent: None,
@@ -77,7 +78,7 @@ pub(crate) fn scan(
                 let queue = &queue;
                 let root = &root;
                 scope.spawn(move || {
-                    let mut worker = Enumerator::new(root);
+                    let mut worker = Enumerator::new(root, allocation_unit);
                     loop {
                         let directory = {
                             let (list, ready) = queue;
@@ -215,15 +216,17 @@ fn append(directory: &str, name: &str) -> String {
 
 struct Enumerator<'a> {
     root: &'a File,
+    allocation_unit: u64,
     directory: Vec<u8>,
     streams: Vec<u8>,
     cost: Cost,
 }
 
 impl<'a> Enumerator<'a> {
-    fn new(root: &'a File) -> Self {
+    fn new(root: &'a File, allocation_unit: u64) -> Self {
         Self {
             root,
+            allocation_unit,
             directory: vec![0; 64 * 1024],
             streams: vec![0; 4096],
             cost: Cost::default(),
@@ -264,7 +267,7 @@ impl<'a> Enumerator<'a> {
             }
             let start = children.len();
             for record in Records::new(&self.directory) {
-                let (bytes, next) = record?;
+                let bytes = record?;
                 const NAME: usize = offset_of!(FILE_ID_EXTD_DIR_INFO, FileName);
                 let details = prefix::<FILE_ID_EXTD_DIR_INFO>(bytes, NAME)?;
                 let name = decode_name(bytes, NAME, details.FileNameLength)?;
@@ -288,7 +291,7 @@ impl<'a> Enumerator<'a> {
                         kind,
                         flags: win::stat_flags(details.FileAttributes),
                         logical: details.EndOfFile.max(0) as u64,
-                        allocated: details.AllocationSize.max(0) as u64,
+                        allocated: physical(details.AllocationSize, self.allocation_unit),
                         created: win::unix_seconds(details.CreationTime),
                         modified: win::unix_seconds(details.LastWriteTime),
                         file_id: 0,
@@ -296,7 +299,6 @@ impl<'a> Enumerator<'a> {
                     },
                     issue,
                 });
-                let _ = next;
             }
             for child in &mut children[start..] {
                 if child.entry.kind == Kind::File {
@@ -324,6 +326,7 @@ impl<'a> Enumerator<'a> {
         match standard {
             Ok(value) if value.Directory == 0 && value.DeletePending == 0 => {
                 child.entry.links = value.NumberOfLinks;
+                child.entry.logical = value.EndOfFile.max(0) as u64;
             }
             Ok(_) => {
                 child.issue = Some("changed_during_scan");
@@ -332,7 +335,8 @@ impl<'a> Enumerator<'a> {
             Err(error) => child.issue = Some(win::reason(&error)),
         }
         let start = Instant::now();
-        match stream_allocation(&handle, &mut self.streams) {
+        let compressed = child.entry.flags & (flags::COMPRESSED | flags::SPARSE) != 0;
+        match stream_allocation(&handle, &mut self.streams, self.allocation_unit, compressed) {
             Ok(value) => child.entry.allocated = value,
             Err(error) => child.issue = Some(win::reason(&error)),
         }
@@ -356,7 +360,12 @@ fn buffer_info(file: &File, class: FILE_INFO_BY_HANDLE_CLASS, buffer: &mut [u8])
     }
 }
 
-fn stream_allocation(file: &File, buffer: &mut Vec<u8>) -> io::Result<u64> {
+fn stream_allocation(
+    file: &File,
+    buffer: &mut Vec<u8>,
+    unit: u64,
+    compressed: bool,
+) -> io::Result<u64> {
     loop {
         match buffer_info(file, FileStreamInfo, buffer) {
             Ok(()) => break,
@@ -371,17 +380,27 @@ fn stream_allocation(file: &File, buffer: &mut Vec<u8>) -> io::Result<u64> {
     }
     let mut total = 0u64;
     for record in Records::new(buffer) {
-        let (bytes, _) = record?;
+        let bytes = record?;
         const NAME: usize = offset_of!(FILE_STREAM_INFO, StreamName);
         let details = prefix::<FILE_STREAM_INFO>(bytes, NAME)?;
         let name = decode_name(bytes, NAME, details.StreamNameLength)?;
         if name.ends_with(":$DATA") {
-            total = total
-                .checked_add(details.StreamAllocationSize.max(0) as u64)
-                .ok_or_else(bad_buffer)?;
+            let mut allocated = physical(details.StreamAllocationSize, unit);
+            if compressed && name == "::$DATA" && allocated != 0 {
+                let compression = win::info::<FILE_COMPRESSION_INFO>(file, FileCompressionInfo)?;
+                allocated = allocated.min(physical(compression.CompressedFileSize, unit));
+            }
+            total = total.checked_add(allocated).ok_or_else(bad_buffer)?;
         }
     }
     Ok(total)
+}
+
+fn physical(bytes: i64, unit: u64) -> u64 {
+    // NTFS can report rounded resident bytes in FileStreamInfo. A resident
+    // stream takes space inside the MFT record and has no allocated clusters.
+    let bytes = bytes.max(0) as u64;
+    bytes - bytes % unit
 }
 
 // Read the fixed portion of a Win32 record without assuming buffer alignment
@@ -419,7 +438,7 @@ impl<'a> Records<'a> {
 }
 
 impl<'a> Iterator for Records<'a> {
-    type Item = io::Result<(&'a [u8], usize)>;
+    type Item = io::Result<&'a [u8]>;
 
     fn next(&mut self) -> Option<Self::Item> {
         if self.0.is_empty() {
@@ -431,13 +450,13 @@ impl<'a> Iterator for Records<'a> {
         };
         let next = u32::from_le_bytes(*first) as usize;
         if next == 0 {
-            return Some(Ok((bytes, 0)));
+            return Some(Ok(bytes));
         }
         if next < 8 || next >= bytes.len() {
             return Some(Err(bad_buffer()));
         }
         self.0 = &bytes[next..];
-        Some(Ok((&bytes[..next], next)))
+        Some(Ok(&bytes[..next]))
     }
 }
 
