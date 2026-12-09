@@ -14,7 +14,7 @@ use crate::query::presentation::{age_days, human, utc};
 use rules::{Cwd, RuleSet};
 
 pub use rules::CATEGORIES;
-pub(crate) use rules::{Regenerable, Risk, Rule};
+pub(crate) use rules::{Risk, Rule};
 
 const LOCATION_LIMIT: usize = 3;
 const UNEXPLAINED_LIMIT: usize = 5;
@@ -423,6 +423,13 @@ pub(crate) fn source_modified(index: &dyn Index, workspace: NodeId, marker: &str
         "Cargo.toml" => &["rs"],
         "package.json" => &["js", "jsx", "ts", "tsx", "cjs", "mjs", "vue", "svelte"],
         "pyproject.toml" => &["py", "pyi", "pyx"],
+        "go.mod" => &["go"],
+        "pom.xml" | "settings.gradle" | "settings.gradle.kts" => {
+            &["java", "kt", "kts", "scala", "groovy"]
+        }
+        ".git" => &[
+            "rs", "go", "py", "js", "jsx", "ts", "tsx", "c", "cpp", "h", "hpp", "cs", "java", "kt",
+        ],
         _ => &[],
     };
     let mut newest = 0;

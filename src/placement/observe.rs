@@ -23,7 +23,12 @@ pub(super) fn project_markers(index: &dyn Index, id: NodeId) -> Vec<&'static str
     PROJECT_MARKERS
         .iter()
         .copied()
-        .filter(|marker| index.child(id, marker).is_some())
+        .filter(|&marker| {
+            index.child(id, marker).is_some_and(|child| {
+                let kind = index.stat(child).kind;
+                kind == Kind::File || (marker == ".git" && kind == Kind::Dir)
+            })
+        })
         .collect()
 }
 
@@ -74,7 +79,7 @@ pub(super) fn list(
         if stat.kind == Kind::Dir {
             let name = index.name(stat.id);
             let parent = stat.parent;
-            if stat.allocated >= min_size && stat.id != root {
+            if stat.id != root {
                 let markers = project_markers(index, stat.id);
                 if !markers.is_empty() {
                     rows.push(observation(
@@ -85,27 +90,31 @@ pub(super) fn list(
                         json!({"markers": markers}),
                     ));
                 }
-                if (parent == Some(root) && !standard_root(name))
-                    || (parent.is_some_and(|id| relevant_profiles.contains(&id))
-                        && !standard_profile(name))
+                if stat.allocated >= min_size
+                    && ((parent == Some(root) && !standard_root(name))
+                        || (parent.is_some_and(|id| relevant_profiles.contains(&id))
+                            && !standard_profile(name)))
                 {
                     rows.push(observation(index, stat, reference, "nonstandard_folder", json!({
                         "parent_scope": if parent == Some(root) { "drive_root" } else { "user_profile" },
                     })));
                 }
             }
-            if stat.allocated >= min_size
-                && ![
-                    ".git",
-                    "target",
-                    "node_modules",
-                    ".venv",
-                    "Windows",
-                    "System Volume Information",
-                    "$Recycle.Bin",
-                ]
-                .iter()
-                .any(|skip| name.eq_ignore_ascii_case(skip))
+            if ![
+                ".git",
+                "target",
+                "node_modules",
+                ".venv",
+                "Windows",
+                "System Volume Information",
+                "$Recycle.Bin",
+                ".cargo",
+                ".gradle",
+                ".rustup",
+                "npm-cache",
+            ]
+            .iter()
+            .any(|skip| name.eq_ignore_ascii_case(skip))
             {
                 pending.extend(children_stats(index, stat.id).map(|child| {
                     (
@@ -153,6 +162,38 @@ pub(super) fn list(
                 index, index.stat(id), reference, "related_installation",
                 json!({"family": family, "name": app.name, "version": app.version, "location_count": distinct_paths.len(), "version_count": versions.len()}),
             )));
+        }
+    }
+    let local = |id, path: &[&str]| path.iter().try_fold(id, |id, name| index.child(id, name));
+    let mut runtime_roots = BTreeMap::new();
+    for profile in relevant_profiles {
+        for (family, path) in [
+            ("Rust toolchain", &[".rustup", "toolchains"][..]),
+            (".NET SDK", &[".dotnet", "sdk"][..]),
+            ("Gradle distribution", &[".gradle", "wrapper", "dists"][..]),
+        ] {
+            if let Some(id) = local(profile, path) {
+                runtime_roots.insert(id, family);
+            }
+        }
+    }
+    for program_files in ["Program Files", "Program Files (x86)"] {
+        if let Some(id) = local(root, &[program_files, "dotnet", "sdk"]) {
+            runtime_roots.insert(id, ".NET SDK");
+        }
+    }
+    for (id, family) in runtime_roots {
+        let versions: Vec<_> = children_stats(index, id)
+            .filter(|child| child.kind == Kind::Dir)
+            .collect();
+        if versions.len() > 1 {
+            for &version in &versions {
+                if is_within(index, version.id, scope) {
+                    rows.push(observation(index, version, reference, "runtime_version", json!({
+                        "family": family, "directory_name": index.name(version.id), "version_directory_count": versions.len(),
+                    })));
+                }
+            }
         }
     }
     rows.sort_unstable_by(|a, b| {

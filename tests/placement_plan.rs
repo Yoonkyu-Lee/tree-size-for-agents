@@ -134,6 +134,9 @@ fn connected_backup_has_verified_copy_and_disconnected_backup_is_blocked() {
     assert_eq!(item["target"]["volume_guid"], "d-guid");
     assert_eq!(item["target"]["model"], "HDD example");
     assert_eq!(item["frees_on_source"], 0);
+    assert_eq!(item["alternatives"][0]["recommendation"], "move");
+    assert_eq!(item["alternatives"][0]["blocked"], false);
+    assert_eq!(item["alternatives"][0]["frees_on_source"], 7 * GIB);
     assert_eq!(item["needs_on_target"], 7 * GIB);
     assert_eq!(item["method"]["steps"][0]["required_free"], 7 * GIB);
     assert!(item["method"]["steps"][0]["do"]
@@ -147,6 +150,8 @@ fn connected_backup_has_verified_copy_and_disconnected_backup_is_blocked() {
     let blocked = action(&disconnected, "C:\\WindowsImageBackup");
     assert_eq!(blocked["subject_id"], item["subject_id"]);
     assert_eq!(blocked["blocked"], true);
+    assert_eq!(blocked["alternatives"][0]["blocked"], true);
+    assert_eq!(blocked["alternatives"][0]["frees_on_source"], 0);
     assert_eq!(blocked["target"]["letter"], "D:");
     assert!(blocked["target"]["volume_guid"].is_null());
 }

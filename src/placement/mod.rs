@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 
 use crate::drives::Drive;
 use crate::index::{flags, Index, Kind, NodeId, Stat};
-use crate::insights::{self, Regenerable, Risk, Rule};
+use crate::insights::{self, Risk, Rule};
 use crate::query::presentation::{age_days, human, utc};
 use crate::query::{descendants, extension, is_within};
 use host::normal_path;
@@ -64,13 +64,15 @@ pub fn plan(index: &dyn Index, drives: &[Drive], options: Options<'_>) -> Result
             );
         }
     }
-    let eligible = candidates(drives, volume, options.exclude);
+    let eligible = candidates(drives, volume, options.exclude, options.target);
     let target_candidates = eligible.iter().filter(|drive| {
         options.target.is_none_or(|target| target.eq_ignore_ascii_case(&drive.letter))
             && (options.target.is_some() || drive.free >= options.min_size)
     }).map(|drive| {
         let mut value = drive_json(drive);
-        value["reason"] = json!(if drive.detachable {
+            value["reason"] = json!(if drive.system {
+                "Explicitly requested system volume with observed free space."
+            } else if drive.detachable {
             "Separate non-system volume with observed free space. It is available only while connected."
         } else {
             "Separate non-system volume with observed free space."
@@ -212,6 +214,15 @@ impl Profile {
             evidence: json!({}),
         }
     }
+
+    fn copy_after_review(mut self, kind: Kind) -> Self {
+        self.method = Some(if kind == Kind::Dir {
+            "verified-robocopy"
+        } else {
+            "verified-file-copy"
+        });
+        self
+    }
 }
 
 impl Context<'_> {
@@ -243,7 +254,11 @@ impl Context<'_> {
                         .any(|(_, recognized)| *recognized)
                 {
                     rows.truncate(visit.first_row);
-                    rows.push((self.work_item(stat, Profile::review("unclassified", "What is this folder used for, and must it remain available when the external drive is disconnected?")), false));
+                    let profile = self.project_profile(stat).unwrap_or_else(|| Profile::review(
+                        "unclassified",
+                        "What is this folder used for, and must it remain available when the external drive is disconnected?",
+                    )).copy_after_review(stat.kind);
+                    rows.push((self.work_item(stat, profile), false));
                 }
                 continue;
             }
@@ -259,7 +274,12 @@ impl Context<'_> {
                     }),
                 ));
             } else {
-                rows.push((self.work_item(stat, Profile::review("unclassified", "Is this data needed for current work when the external drive is disconnected?")), false));
+                let profile = Profile::review(
+                    "unclassified",
+                    "Is this data needed for current work when the external drive is disconnected?",
+                )
+                .copy_after_review(stat.kind);
+                rows.push((self.work_item(stat, profile), false));
             }
         }
         Ok(rows.into_iter().map(|(value, _)| value).collect())
@@ -307,23 +327,10 @@ impl Context<'_> {
                 profile.evidence["registered_known_folder"] = json!(folder);
                 return Ok(Some(profile));
             }
-            let markers = observe::project_markers(index, stat.id);
-            if !markers.is_empty() {
-                let last_source = markers
-                    .iter()
-                    .map(|marker| insights::source_modified(index, stat.id, marker))
-                    .max()
-                    .unwrap_or(0);
-                let recent = age_days(last_source, self.reference).is_some_and(|days| days <= 30);
-                let mut profile = if recent {
-                    Profile::keep("active_project", "random", "Project sources have recent observed modifications and may be needed for ongoing work.")
-                } else {
-                    Profile::review("project", "Does anyone still build or edit this project, or can it be stored offline?")
-                };
-                profile.evidence["project_markers"] = json!(markers);
-                profile.evidence["source_last_modified"] = json!(utc(last_source));
-                profile.evidence["source_age_days"] = json!(age_days(last_source, self.reference));
-                profile.evidence["recent_threshold_days"] = json!(30);
+            if let Some(profile) = self
+                .project_profile(stat)
+                .filter(|profile| profile.recommendation == Recommendation::Keep)
+            {
                 return Ok(Some(profile));
             }
         }
@@ -339,6 +346,7 @@ impl Context<'_> {
             }
             if ["mp4", "mkv", "mov", "avi", "webm", "wav", "flac"].contains(&ext.as_str()) {
                 let mut profile = Profile::review("media", "Is this folder used for editing source media, or does it contain completed material for offline storage?");
+                profile = profile.copy_after_review(stat.kind);
                 profile.evidence["filename_extension"] = json!(ext);
                 return Ok(Some(profile));
             }
@@ -357,11 +365,48 @@ impl Context<'_> {
         Ok(None)
     }
 
+    fn project_profile(&self, stat: Stat) -> Option<Profile> {
+        let markers = observe::project_markers(self.index, stat.id);
+        if markers.is_empty() {
+            return None;
+        }
+        let last_source = markers
+            .iter()
+            .map(|marker| insights::source_modified(self.index, stat.id, marker))
+            .max()
+            .unwrap_or(0);
+        let age = age_days(last_source, self.reference);
+        let mut profile = if age.is_some_and(|days| days <= 30) {
+            Profile::keep("active_project", "random", "Project sources have recent observed modifications and may be needed for ongoing work.")
+        } else {
+            Profile::review(
+                "project",
+                "Does anyone still build or edit this project, or can it be stored offline?",
+            )
+        };
+        profile.evidence["project_markers"] = json!(markers);
+        profile.evidence["source_last_modified"] = json!(utc(last_source));
+        profile.evidence["source_age_days"] = json!(age);
+        profile.evidence["recent_threshold_days"] = json!(30);
+        Some(profile)
+    }
+
     fn from_rule(&self, stat: Stat, rule: &'static Rule) -> Profile {
+        let source_modified = stat
+            .parent
+            .zip(rule.workspace.as_deref())
+            .map(|(parent, marker)| insights::source_modified(self.index, parent, marker));
+        let source_age = source_modified.and_then(|time| age_days(time, self.reference));
         let mut profile = match rule.id.as_str() {
             "wsl-disk" | "docker-desktop-disk" => Profile::keep("virtual_disk", "random", "A locally registered runtime can depend on random access to this disk image."),
             "large-media" => Profile::review("media", "Is this folder used for editing source media, or does it contain completed material for offline storage?"),
             "old-installers" | "old-archives" => Profile::review("download", "Is this folder still needed for installs or work when the external drive is disconnected?"),
+            "rust-target" if source_age.is_some_and(|days| days <= 30) => Profile::keep(
+                "active_build_tree", "random", "The source next to this build directory has recent observed changes.",
+            ),
+            "rust-target" if source_age.is_none() => Profile::review(
+                "build_tree", "Is a current build or project still using these generated artifacts?",
+            ),
             _ if matches!(rule.risk, Risk::Safe) && stat.reclaimable > 0 => Profile {
                 recommendation: Recommendation::Cleanup,
                 question: None,
@@ -372,6 +417,10 @@ impl Context<'_> {
         profile.rule = Some(rule);
         profile.evidence["matched_rule"] = json!(rule.id);
         profile.evidence["risk"] = json!(rule.risk);
+        if let Some(time) = source_modified {
+            profile.evidence["source_last_modified"] = json!(utc(time));
+            profile.evidence["source_age_days"] = json!(source_age);
+        }
         if rule.workspace.is_some()
             || [
                 "cargo-registry",
@@ -413,6 +462,11 @@ impl Context<'_> {
             {
                 Some("docker-desktop-disk")
             }
+            "large-media" | "old-installers" | "old-archives" => Some(if stat.kind == Kind::Dir {
+                "verified-robocopy"
+            } else {
+                "verified-file-copy"
+            }),
             _ => None,
         };
         profile
@@ -442,7 +496,7 @@ impl Context<'_> {
                 io: "sequential",
                 reason: "This directory has the Windows system image backup layout.",
                 question: None,
-                method: Some("verified-robocopy"),
+                method: Some("windows-image-backup"),
                 ..Profile::review("system_image_backup", "")
             };
             profile.evidence["layout"] = json!("WindowsImageBackup/<computer>/Backup */*.vhd(x)");
@@ -508,6 +562,11 @@ impl Context<'_> {
         let transfer_method = method.zip(destination).map(|(method, destination)| {
             let mut bindings =
                 json!({"source": path, "sourceName": index.name(stat.id), "destination": null});
+            bindings["targetVolume"] = json!(destination.letter);
+            if method.id == "windows-image-backup" {
+                bindings["destination"] =
+                    json!(format!("{}\\WindowsImageBackup", destination.letter));
+            }
             if let Some(parent) = stat.parent {
                 bindings["sourceParent"] = json!(index.path(parent));
                 if let Some(distribution) = self
@@ -522,13 +581,38 @@ impl Context<'_> {
             method.json(destination, needs, &bindings)
         });
         if !transfer {
-            if let Some((destination, method)) = destination.zip(transfer_method.as_ref()) {
+            if let Some((destination, method)) =
+                destination
+                    .zip(transfer_method.as_ref())
+                    .filter(|(destination, _)| {
+                        !profile.always || !destination.drive.is_some_and(|drive| drive.detachable)
+                    })
+            {
                 alternatives.push(json!({
-                    "recommendation": "move",
+                    "recommendation": if profile.question.is_some() { "archive_copy" } else { "move" },
                     "conditional": true, "blocked": destination.blocked_reason.is_some() || source_gap,
                     "blocked_reason": destination.blocked_reason.or(source_gap.then_some("Source scope is incomplete.")),
+                    "requires_answer": profile.question.is_some(),
                     "target": destination.json(), "method": method,
-                    "frees_on_source": stat.reclaimable, "frees_on_source_h": human(stat.reclaimable),
+                    "frees_on_source": if profile.question.is_some() { 0 } else { stat.reclaimable },
+                    "frees_on_source_h": human(if profile.question.is_some() { 0 } else { stat.reclaimable }),
+                    "needs_on_target": needs, "needs_on_target_h": human(needs),
+                }));
+            }
+        } else if mode == Recommendation::Archive {
+            if let Some((destination, method)) = destination.zip(transfer_method.as_ref()) {
+                let frees = if blocked_reason.is_none() {
+                    stat.reclaimable
+                } else {
+                    0
+                };
+                alternatives.push(json!({
+                    "id": identifier(&path, Recommendation::Move.name(), destination.drive.map_or("", |drive| &drive.volume_guid)),
+                    "recommendation": Recommendation::Move.name(), "conditional": true,
+                    "blocked": blocked_reason.is_some(), "blocked_reason": blocked_reason,
+                    "condition": "Use the verified copy to confirm recovery before separately approving original removal.",
+                    "target": destination.json(), "uses_primary_method": true, "method_id": method["id"],
+                    "frees_on_source": frees, "frees_on_source_h": human(frees),
                     "needs_on_target": needs, "needs_on_target_h": human(needs),
                 }));
             }
@@ -576,7 +660,7 @@ impl Context<'_> {
         let id = identifier(&path, mode.name(), target_guid);
         let mut shape = json!({
             "kind": profile.kind, "io": profile.io,
-            "regenerable": rule.map(|rule| rule.regenerable).unwrap_or(Regenerable::Unavailable),
+            "regenerable": rule.map(|rule| json!(rule.regenerable)).unwrap_or_else(|| json!("unknown")),
             "needs_always_available": profile.always,
             "availability_reason": profile.reason,
         });
@@ -605,10 +689,11 @@ impl Context<'_> {
 
     fn churn(&self, stat: Stat, path: &str) -> Option<Value> {
         let before = self.options.previous?;
-        if !before
-            .meta()
-            .volume
-            .eq_ignore_ascii_case(&self.index.meta().volume)
+        if before.meta().snapshot_id == self.index.meta().snapshot_id
+            || !before
+                .meta()
+                .volume
+                .eq_ignore_ascii_case(&self.index.meta().volume)
         {
             return None;
         }

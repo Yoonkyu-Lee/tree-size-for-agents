@@ -55,12 +55,14 @@ pub(super) fn candidates<'a>(
     drives: &'a [Drive],
     source: &str,
     exclude: &[String],
+    requested: Option<&str>,
 ) -> Vec<&'a Drive> {
     let mut eligible: Vec<_> = drives
         .iter()
         .filter(|drive| {
             !excluded(&drive.letter, exclude)
-                && !drive.system
+                && (!drive.system
+                    || requested.is_some_and(|target| target.eq_ignore_ascii_case(&drive.letter)))
                 && !drive.letter.eq_ignore_ascii_case(source)
         })
         .collect();

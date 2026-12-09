@@ -480,6 +480,20 @@ fn execute_query(
             data["work_count"] = json!(report.work.len());
             data["observation_count"] = json!(report.observations.len());
             data["target_candidate_count"] = json!(report.candidates.len());
+            let mut recommendations = std::collections::BTreeMap::new();
+            for item in &report.work {
+                if let Some(kind) = item["recommendation"].as_str() {
+                    *recommendations.entry(kind).or_insert(0) += 1;
+                }
+            }
+            data["recommendation_counts"] = json!(recommendations);
+            let mut observation_counts = std::collections::BTreeMap::new();
+            for item in &report.observations {
+                if let Some(kind) = item["kind"].as_str() {
+                    *observation_counts.entry(kind).or_insert(0) += 1;
+                }
+            }
+            data["observation_counts"] = json!(observation_counts);
             (ResultRows::Placement(report), usize::MAX)
         }
         Command::Scan { .. } | Command::Status | Command::Drives => {
@@ -538,10 +552,18 @@ impl Rows for QueryRows<'_> {
                 || rows.unexplained[position - rows.findings.len()].allocated,
                 |finding| finding.allocated,
             ),
-            ResultRows::Placement(report) => report
-                .work
-                .get(position)
-                .map_or(0, |item| item["subject"]["allocated"].as_u64().unwrap_or(0)),
+            ResultRows::Placement(report) => {
+                let Some(position) = position.checked_sub(report.candidates.len()) else {
+                    return 0;
+                };
+                if let Some(item) = report.work.get(position) {
+                    item["subject"]["allocated"].as_u64().unwrap_or(0)
+                } else {
+                    report.observations[position - report.work.len()]["allocated"]
+                        .as_u64()
+                        .unwrap_or(0)
+                }
+            }
         }
     }
 
@@ -587,16 +609,16 @@ impl Rows for QueryRows<'_> {
                 )
             }
             ResultRows::Placement(report) => {
-                if let Some(item) = report.work.get(position) {
-                    return ("work", item.clone());
-                }
-                let position = position - report.work.len();
                 if let Some(candidate) = report.candidates.get(position) {
                     return ("target_candidates", candidate.clone());
                 }
+                let position = position - report.candidates.len();
+                if let Some(item) = report.work.get(position) {
+                    return ("work", item.clone());
+                }
                 (
                     "observations",
-                    report.observations[position - report.candidates.len()].clone(),
+                    report.observations[position - report.work.len()].clone(),
                 )
             }
         }
