@@ -1,3 +1,5 @@
+use std::iter::once;
+
 use super::volume_key;
 use crate::{job, journal::Entry};
 use serde_json::{json, Value};
@@ -9,7 +11,7 @@ pub(super) fn summary(entry: &Entry) -> Value {
     })
 }
 
-pub(super) fn excluded(entry: &Entry, response: &Value, exclude: &[String]) -> bool {
+pub(crate) fn excluded(entry: &Entry, response: &Value, exclude: &[String]) -> bool {
     // Rejection envelopes report what the CLI refused. Their arguments do
     // not constitute an observation of the excluded volume.
     if entry.exit_code != 0 && response["ok"].as_bool() == Some(false) {
@@ -19,10 +21,15 @@ pub(super) fn excluded(entry: &Entry, response: &Value, exclude: &[String]) -> b
         let volume = format!("{letter}:");
         exclude.contains(&volume)
     };
-    let drive_results = entry
-        .args
-        .first()
-        .is_some_and(|command| command == "drives");
+    let command = entry.args.first().map(String::as_str);
+    let data = &response["data"];
+    if command == Some("journal") && array(&data["items"]).next().is_some() {
+        // A saved listing includes summaries of other responses. Their full
+        // original responses may have expired, so use the recorded exclusions.
+        return exclude.iter().any(|current| {
+            !array(&data["excluded_volumes"]).any(|saved| saved.as_str() == Some(current))
+        });
+    }
     let mut args = entry.args.iter();
     let mut excluded_arg = false;
     while let Some(arg) = args.next() {
@@ -40,10 +47,10 @@ pub(super) fn excluded(entry: &Entry, response: &Value, exclude: &[String]) -> b
             .as_str()
             .and_then(path_volume)
             .is_some_and(excluded)
-        || (drive_results
+        || (command == Some("drives")
             && array(&response["data"]["items"])
                 .any(|row| volume(&row["letter"]).is_some_and(excluded)))
-        || targets(response).any(|target| volume(&target["letter"]).is_some_and(excluded))
+        || targets(response).filter_map(target_letter).any(excluded)
 }
 
 pub(super) fn details(entry: &Entry, response: Value, exclude: &[String]) -> Value {
@@ -89,15 +96,12 @@ fn current(
     } else {
         None
     };
-    let target = targets(response).find(|target| volume(&target["letter"]).is_some());
-    let connection = if let Some(target) = target {
-        Some(
-            resolve(
-                volume(&target["letter"]),
-                target["volume_guid"].as_str().unwrap_or_default(),
-            )
-            .is_some(),
-        )
+    let connection = if let Some(letter) = targets(response).find_map(target_letter) {
+        let guid = targets(response)
+            .filter(|target| target_letter(target) == Some(letter))
+            .find_map(|target| target["volume_guid"].as_str())
+            .unwrap_or_default();
+        Some(resolve(Some(letter), guid).is_some())
     } else if source_letter.is_some() || !source_guid.is_empty() {
         Some(source.is_some())
     } else {
@@ -181,6 +185,8 @@ fn path_volume(path: &str) -> Option<char> {
 fn targets(response: &Value) -> impl Iterator<Item = &Value> {
     let data = &response["data"];
     array(&data["work"])
+        .chain(once(&data["item"]))
+        .chain(once(&data["summary"]["highlights"]["largest_review"]))
         .flat_map(|item| {
             [&item["target"], &item["if_yes"]["target"]]
                 .into_iter()
@@ -188,6 +194,10 @@ fn targets(response: &Value) -> impl Iterator<Item = &Value> {
         })
         .chain(array(&response["target_candidates"]))
         .chain(array(&data["target_candidates"]))
+}
+
+fn target_letter(target: &Value) -> Option<char> {
+    volume(target).or_else(|| volume(&target["letter"]))
 }
 
 #[cfg(test)]
@@ -220,6 +230,12 @@ mod tests {
         assert_eq!(response["data"]["work"][0]["target"]["free"], 129);
         assert!(excluded(&entry, &response, &["D:".into()]));
         assert!(!excluded(&entry, &response, &["E:".into()]));
+        let compact = json!({
+            "snapshot": {"volume": "C:"},
+            "data": {"work": [{"if_yes": {"target": "D:"}}]}
+        });
+        assert!(excluded(&entry, &compact, &["D:".into()]));
+        assert!(!excluded(&entry, &compact, &["E:".into()]));
     }
 
     #[test]
@@ -244,5 +260,24 @@ mod tests {
             &json!({"ok": true, "data": {"volume": "D:"}}),
             &exclude
         ));
+    }
+
+    #[test]
+    fn saved_journal_listing_respects_exclusions_added_since_recording() {
+        let entry = Entry {
+            id: "ev-fixture".into(),
+            at: 1,
+            args: vec!["journal".into()],
+            exit_code: 0,
+            snapshot_id: String::new(),
+            volume_guid: String::new(),
+            response: String::new(),
+        };
+        let response = json!({"ok": true, "data": {
+            "items": [{"args": ["top", "relative-path"]}],
+            "excluded_volumes": ["E:"]
+        }});
+        assert!(!excluded(&entry, &response, &["E:".into()]));
+        assert!(excluded(&entry, &response, &["D:".into(), "E:".into()]));
     }
 }

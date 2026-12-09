@@ -225,7 +225,10 @@ impl Page<'_> {
             page["details_omitted"] = json!(true);
         }
         if summary_view {
-            if let Some((_, section)) = self.fields["next"][0]["command"]
+            let first = &self.fields["next"][0];
+            if first["tool"].is_string() && self.budget_level == 0 {
+                page["shortcut"] = json!({"tool": first["tool"], "arguments": first["arguments"]});
+            } else if let Some((_, section)) = first["command"]
                 .as_str()
                 .and_then(|command| command.rsplit_once(" --only "))
             {

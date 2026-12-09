@@ -222,14 +222,14 @@ impl Findings {
                 "reclaimable_safe": reclaimable_safe,
                 "reclaimable_needs_review": reclaimable_needs_review,
                 "unexplained_allocated": self.unexplained_allocated,
-                "text": format!("Safe findings account for {} across rule matches. Placement uses a default 1 GB cleanup group minimum and requires review for entire groups that include mixed targets. Use placement for actionable savings. {} needs review. {} is unexplained by the rules.",
+                "text": format!("Safe findings account for {} across rule matches. Placement uses a default 1 GB cleanup group minimum and requires review for entire groups that include mixed targets. Use placement for actionable savings. {} needs review. No rule matched {} of observed allocation in this scope.",
                     human(reclaimable_safe), human(reclaimable_needs_review), human(self.unexplained_allocated)),
             },
             "highlights": {"unexplained_top": unexplained_top,
                 "largest_location": largest, "largest_file_location": max_file},
             "breakdown": {
                 "categories": categories, "rule_subtotals": rule_subtotals,
-                "classified_allocated": self.unique_allocated, "classified_allocated_h": human(self.unique_allocated),
+                "rule_matched_allocated": self.unique_allocated, "rule_matched_allocated_h": human(self.unique_allocated),
             },
         });
         if !retained.is_empty() {

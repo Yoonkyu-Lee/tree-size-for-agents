@@ -161,6 +161,68 @@ fn action<'a>(report: &'a placement::Report, path: &str) -> &'a Value {
 }
 
 #[test]
+fn review_surfaces_grouped_media_and_uses_readable_file_extensions() {
+    let mut builder = IndexBuilder::new(index("grouped-media", 0).meta().clone());
+    let mut file_id = 0;
+    let mut push = |parent, name: &str, kind, size| {
+        file_id += 1;
+        builder
+            .push(Entry {
+                parent,
+                name: name.into(),
+                kind,
+                flags: 0,
+                logical: size,
+                allocated: size,
+                created: TIME - 86_400,
+                modified: TIME - 600,
+                file_id,
+                links: 1,
+            })
+            .unwrap()
+    };
+    let root = push(None, "C:", Kind::Dir, 0);
+    let users = push(Some(root), "Users", Kind::Dir, 0);
+    let profile = push(Some(users), "test", Kind::Dir, 0);
+    let desktop = push(Some(profile), "Desktop", Kind::Dir, 0);
+    let project = push(Some(desktop), "ActiveProject", Kind::Dir, 0);
+    push(Some(project), "Cargo.toml", Kind::File, 4096);
+    push(Some(project), "capture.mp4", Kind::File, 10 * GIB);
+    let local = push(Some(profile), ".local", Kind::Dir, 0);
+    push(Some(local), "payload.337", Kind::File, 2 * GIB);
+    push(Some(local), "payload.340", Kind::File, 2 * GIB);
+    push(Some(local), "tool.exe", Kind::File, GIB);
+    let current = builder.build().unwrap();
+    let drives = [drive("C:", "c-guid", true), drive("D:", "d-guid", false)];
+    let plan = report(&current, None, &drives, None);
+
+    let highlight = &plan.summary["highlights"]["largest_grouped_media"];
+    assert_eq!(
+        highlight["path"],
+        r"C:\Users\test\Desktop\ActiveProject\capture.mp4"
+    );
+    assert_eq!(
+        highlight["grouped_under"],
+        r"C:\Users\test\Desktop\ActiveProject"
+    );
+    assert_eq!(highlight["group_recommendation"], "keep_on_ssd");
+    assert!(highlight["group_reason"]
+        .as_str()
+        .unwrap()
+        .contains("recent"));
+    assert_eq!(highlight["allocated"], 10 * GIB);
+
+    let local_review = action(&plan, r"C:\Users\test\.local");
+    assert_eq!(local_review["recommendation"], "review");
+    let question = local_review["question"].as_str().unwrap();
+    assert!(question.contains(".exe"), "{question}");
+    assert!(
+        !question.contains("337") && !question.contains("340"),
+        "{question}"
+    );
+}
+
+#[test]
 fn connected_backup_has_verified_copy_and_disconnected_backup_is_blocked() {
     let current = index("current", 0);
     let drives = [drive("C:", "c-guid", true), drive("D:", "d-guid", false)];

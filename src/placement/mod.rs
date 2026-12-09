@@ -186,11 +186,30 @@ pub fn plan(index: &dyn Index, drives: &[Drive], options: Options<'_>) -> Result
         context.cargo_target_alternative(item);
     }
     let mut kept = Vec::new();
+    let mut grouped_media: Option<(Stat, NodeId, Recommendation, &str)> = None;
     for (((stat, profile), &total), excludes) in
         residual.into_iter().zip(residual_totals).zip(exclusions)
     {
         if total.allocated == 0 {
             continue;
+        }
+        if stat.kind == Kind::Dir {
+            let threshold = grouped_media
+                .as_ref()
+                .map_or(context.options.min_size, |(file, ..)| {
+                    file.allocated.saturating_add(1)
+                });
+            if total.allocated >= threshold {
+                if let Some(file) = observe::largest_grouped_media(
+                    index,
+                    stat.id,
+                    &excludes,
+                    threshold,
+                    context.reference,
+                )? {
+                    grouped_media = Some((file, stat.id, profile.recommendation, profile.reason));
+                }
+            }
         }
         if profile.recommendation == Recommendation::Keep {
             let path = index.path(stat.id);
@@ -242,7 +261,7 @@ pub fn plan(index: &dyn Index, drives: &[Drive], options: Options<'_>) -> Result
         .find(|drive| drive.letter.eq_ignore_ascii_case(volume))
         .map(|drive| drive.free)
         .unwrap_or(index.meta().volume_free);
-    let summary = summary(
+    let mut summary = summary(
         &work,
         &kept,
         &observations,
@@ -251,6 +270,15 @@ pub fn plan(index: &dyn Index, drives: &[Drive], options: Options<'_>) -> Result
         total_frees,
         index.stat(context.options.scope).allocated,
     );
+    if let Some((file, folder, recommendation, why)) = grouped_media {
+        summary["highlights"]["largest_grouped_media"] = json!({
+            "path": index.path(file.id), "allocated": file.allocated, "allocated_h": human(file.allocated),
+            "grouped_under": index.path(folder),
+            "group_recommendation": recommendation.name(),
+            "reason": "Placement covers this file in the parent folder's recommendation.",
+            "group_reason": why,
+        });
+    }
     let churn = context.previous().map(|previous| json!({
         "previous_snapshot_id": previous.meta().snapshot_id, "previous_observed_at": utc(previous.meta().finished_at),
         "observed_at": utc(context.reference),
@@ -981,11 +1009,10 @@ impl Context<'_> {
             )
             .or_else(|| {
                 if profile.kind == "unclassified" {
-                    let extensions = profile.evidence["top_extensions"].as_array()
-                        .into_iter().flatten().filter_map(|row| row["extension"].as_str())
-                        .filter(|ext| !ext.is_empty()).collect::<Vec<_>>().join(", ");
+                    let extensions = observe::extension_labels(profile.evidence["top_extensions"].as_array()
+                        .into_iter().flatten().filter_map(|row| row["extension"].as_str()));
                     if !extensions.is_empty() {
-                        return Some(format!("Can the {extensions} files be stored offline without disrupting their consumers?"));
+                        return Some(format!("Can this data be stored offline without disrupting its consumers? Largest extensions by allocation are {extensions}."));
                     }
                 }
                 profile.question.map(str::to_owned)

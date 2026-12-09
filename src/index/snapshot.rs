@@ -347,7 +347,23 @@ impl Snapshot {
         mmap: bool,
         marker: Option<&Verification>,
     ) -> io::Result<Self> {
-        let mut file = open_file(path)?;
+        Self::from_file(open_file(path)?, mmap, marker)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn open_for_query(path: &Path, marker: Option<&Verification>) -> io::Result<Self> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+        // Delay retention deletion until the request releases its mapping.
+        let file = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(path)?;
+        Self::from_file(file, true, marker)
+    }
+
+    fn from_file(mut file: File, mmap: bool, marker: Option<&Verification>) -> io::Result<Self> {
         let len = file.metadata()?.len();
         let length = usize::try_from(len).map_err(|_| invalid("snapshot too large"))?;
         if length < size_of::<Header>() {

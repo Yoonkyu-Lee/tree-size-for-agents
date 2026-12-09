@@ -54,6 +54,9 @@ fn configured_exclusion_blocks_scan_status_queries_and_placement_targets() {
     for args in [
         &["scan", "D:"][..],
         &["status", "D:"],
+        &["status", "--path", "D:/folder"],
+        &["scan", "--path", "D:/folder"],
+        &["drives", "--volume", "D:"],
         &["top", "D:/"],
         &["placement", "C:/", "--target", "D:"],
     ] {
@@ -61,7 +64,10 @@ fn configured_exclusion_blocks_scan_status_queries_and_placement_targets() {
         let value: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(output.status.code(), Some(1), "{value}");
         assert_eq!(value["error"]["code"], "VOLUME_EXCLUDED");
-        assert_eq!(value["error"]["hint"], "tsa exclude remove D:");
+        assert_eq!(
+            value["error"]["hint"],
+            "This volume is excluded by the user's configuration. Do not remove the exclusion unless the user asks."
+        );
     }
     let flag = command(&isolated, &["status", "C:", "--exclude", "C:"], true);
     let flag: Value = serde_json::from_slice(&flag.stdout).unwrap();
@@ -115,6 +121,78 @@ fn records_printed_success_and_error_bytes_without_recording_manage_commands() {
     let recent = command(&isolated, &["journal"], false);
     let recent: Value = serde_json::from_slice(&recent.stdout).unwrap();
     assert_eq!(recent["data"]["items"].as_array().unwrap().len(), 0);
+}
+
+#[cfg(windows)]
+#[test]
+fn mcp_volume_paths_and_validation_errors_use_the_shared_journal() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    use serde_json::json;
+
+    let isolated = isolated_store();
+    let mut server = Command::new(env!("CARGO_BIN_EXE_tsa"))
+        .args(["mcp", "--exclude", "D:", "--exclude", "E:"])
+        .env("LOCALAPPDATA", &isolated)
+        .env("TSA_NO_JOURNAL", "0")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let cases = [
+        ("tsa_status", json!({"path": "C:\\unknown-folder"})),
+        ("tsa_scan", json!({"path": "D:\\blocked"})),
+        ("tsa_drives", json!({"path": "D:\\blocked"})),
+        ("tsa_status", json!({"path": "D:\\blocked", "volume": "C:"})),
+        ("tsa_status", json!({"pth": "C:\\"})),
+        ("tsa_status", json!([])),
+        ("tsa_journal", json!({"limit": 6})),
+        ("tsa_help", json!({"topic": "placement"})),
+    ];
+    let mut input = server.stdin.take().unwrap();
+    for (id, (name, arguments)) in cases.into_iter().enumerate() {
+        writeln!(
+            input,
+            "{}",
+            json!({
+                "id": id, "jsonrpc": "2.0", "method": "tools/call", "params": {
+                    "name": name, "arguments": arguments, "_meta": {
+                        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                        "io.modelcontextprotocol/clientCapabilities": {}
+                    }
+                }
+            })
+        )
+        .unwrap();
+    }
+    drop(input);
+    let output = server.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let replies: Vec<Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let reply: Value = serde_json::from_str(line).unwrap();
+            serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+        })
+        .collect();
+    assert_eq!(replies.len(), 8);
+    assert_eq!(replies[0]["ok"], true);
+    assert_eq!(replies[1]["error"]["code"], "VOLUME_EXCLUDED");
+    assert_eq!(replies[2]["error"]["code"], "VOLUME_EXCLUDED");
+    for reply in &replies[3..6] {
+        assert_eq!(reply["error"]["code"], "BAD_ARGS");
+        assert!(reply["evidence_id"].is_string());
+        assert!(replies[6]["data"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["id"] == reply["evidence_id"]));
+    }
+    let help = replies[7]["data"]["text"].as_str().unwrap();
+    assert!(help.contains("tsa_placement {\"path\":\"C:\\\\\",\"item\":\"<id>\"}"));
+    assert!(!help.contains("--item"));
 }
 
 #[cfg(windows)]

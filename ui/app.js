@@ -746,6 +746,13 @@ function viewResponse(answer, args, recorded = false) {
     }
     content.append(jsonDetails("요약 필드", summary));
   }
+  const groupedMedia = data.largest_grouped_media ?? summary?.highlights?.largest_grouped_media;
+  if (groupedMedia) {
+    content.append(element("h3", "section-title", "폴더 권고에 포함된 미디어"),
+      locationTable([groupedMedia]),
+      element("p", "secondary", groupedMedia.group_reason),
+      element("p", "path secondary", groupedMedia.grouped_under));
+  }
   if (data.stat) {
     const stat = data.stat;
     content.append(fields([["할당량", amount(stat, "allocated")], ["논리 크기", amount(stat, "logical")],

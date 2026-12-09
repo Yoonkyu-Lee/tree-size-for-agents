@@ -93,6 +93,7 @@ pub struct Options {
     pub pretty: bool,
     pub fingerprint: u64,
     pub exclude: Vec<String>,
+    pub mcp_exclude: Option<Vec<String>>,
 }
 
 pub enum Time {
@@ -138,7 +139,7 @@ pub fn parse(args: &[String]) -> Result<Options, Error> {
                 "--volume" | "--max-bytes" | "--cursor" | "--backend" | "-n" | "--by"
                 | "--kind" | "--depth" | "--min-size" | "--older-than" | "--newer-than"
                 | "--ext" | "--name" | "--category" | "--exclude" | "--target" | "--from"
-                | "--to" | "--min-delta" | "--only" | "--item" => {
+                | "--to" | "--min-delta" | "--only" | "--item" | "--path" => {
                     let value = inline
                         .or_else(|| {
                             args.next()
@@ -172,37 +173,45 @@ pub fn parse(args: &[String]) -> Result<Options, Error> {
     }
     let cursor = named.remove("--cursor").map(str::to_owned);
     let explicit_volume = named.remove("--volume").map(volume_key).transpose()?;
-    if *command_name == "drives" && (positional.is_some() || explicit_volume.is_some()) {
-        return Err(Error::bad(
-            "drives accepts --exclude to restrict the volume list.",
-        ));
+    if *command_name == "drives" && positional.is_some() {
+        return Err(Error::bad("Use --volume or --path to select one drive."));
     }
-    let path = if matches!(*command_name, "scan" | "status" | "drives") {
-        None
+    let volume_command = matches!(*command_name, "scan" | "status" | "drives");
+    let path = if volume_command {
+        named
+            .remove("--path")
+            .map(absolute_query_path)
+            .transpose()?
     } else {
         positional.map(absolute_query_path).transpose()?
     };
-    let positional_volume = match (*command_name, positional) {
-        ("scan", None) => return Err(Error::bad("scan requires a volume such as C:.")),
-        ("scan" | "status", Some(volume)) => Some(volume_key(volume)?),
-        _ => path
-            .as_deref()
-            .map(|path| volume_key(&path[..2]))
-            .transpose()?,
-    };
-    if let (Some(explicit), Some(positional)) = (&explicit_volume, &positional_volume) {
-        if explicit != positional {
-            return Err(Error::bad(
-                "The path or positional volume conflicts with --volume.",
-            ));
-        }
-    }
-    let volume = if *command_name == "drives" {
-        String::new()
+    let inferred = path
+        .as_deref()
+        .map(|path| volume_key(&path[..2]))
+        .transpose()?;
+    let positional_volume = if volume_command {
+        positional.map(volume_key).transpose()?
     } else {
-        positional_volume
-            .or(explicit_volume)
-            .map_or_else(default_volume, Ok)?
+        None
+    };
+    let mut volumes = [explicit_volume, positional_volume, inferred]
+        .into_iter()
+        .flatten();
+    let selected = volumes.next();
+    if volumes.any(|volume| Some(&volume) != selected.as_ref()) {
+        return Err(Error::bad(
+            "The specified path and volume must be on the same drive.",
+        ));
+    }
+    let volume = match (selected, *command_name) {
+        (Some(volume), _) => volume,
+        (None, "drives") => String::new(),
+        (None, "scan") => {
+            return Err(Error::bad(
+                "scan requires a path or a drive letter such as C:.",
+            ))
+        }
+        (None, _) => default_volume()?,
     };
     let mut hasher = DefaultHasher::new();
     command_name.hash(&mut hasher);
@@ -349,6 +358,7 @@ pub fn parse(args: &[String]) -> Result<Options, Error> {
         pretty,
         fingerprint,
         exclude: exclude.into_iter().collect(),
+        mcp_exclude: None,
     })
 }
 

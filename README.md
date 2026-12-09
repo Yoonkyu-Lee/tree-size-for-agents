@@ -18,6 +18,7 @@ tree-size-for-agents/
 │  ├─ placement/    저장 구조조정: 무엇을 SSD에 두고 무엇을 옮길지의 작업 단위
 │  ├─ journal/      근거 기록: CLI 호출과 당시 응답, evidence_id
 │  ├─ serve/        사람용 로컬 읽기 전용 웹 서버 (같은 조회 함수를 호출)
+│  ├─ mcp/          에이전트용 MCP 서버 (stdio, CLI 와 같은 봉투와 근거 기록)
 │  ├─ insights/     규칙 엔진: 패턴 -> 추천 액션과 근거
 │  └─ cli/          인자 해석, JSON 출력 봉투, 오류 코드
 ├─ ui/              웹 화면 정적 파일 3개 (바이너리에 내장, 빌드 도구 없음)

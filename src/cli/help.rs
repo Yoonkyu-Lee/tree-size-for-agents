@@ -10,21 +10,23 @@ scan [--full]: refresh changed entries.
 status: scan and retained snapshots.
 insights [--category CATEGORY]: usage patterns.
 placement [--only SECTION]: cleanup, moves and retention.
-explain: sizes, hardlinks and rules.
+explain: sizes, links and rules.
 top [-n 20]: rank children.
 types [-n 20]: group extensions.
 find [--older-than 90d]: filter by modification time.
 tree [--depth 2]: show branches.
 diff [--from ID]: compare snapshots.
 journal: list evidence.
-serve: open evidence viewer.
+help: explain commands and fields.
+mcp: expose tools over stdio.
+serve: view evidence.
 exclude: skip volumes.
 
 Access time is unused.
 Options: --volume, --exclude, --max-bytes 6000, --cursor, --pretty.
 Paths infer volume. Detail: --only, --item ID, --max-bytes 16000.
-JSON: ok selects data or error/hint. view:summary leads to next commands.
-Reuse page.next_cursor. pages_left estimates pages. rest counts omitted rows.
+JSON: ok selects data or error/hint. next links to details.
+Reuse page.next_cursor. rest counts omitted rows.
 incomplete means partial coverage. unobserved means unexplained volume usage.
 Queries read the published snapshot. refreshing means a scan is pending.
 Ask the user each question. Resolve requires_review. Cite <evidence_id>#<item id>.
@@ -57,9 +59,18 @@ pub(super) fn text(args: &[String]) -> Result<Option<String>, Error> {
     }
 }
 
+pub(crate) fn command_description(command: &str) -> Option<&'static str> {
+    OVERVIEW.lines().find_map(|line| {
+        let (usage, description) = line.split_once(": ")?;
+        (usage.split_whitespace().next() == Some(command)).then_some(description)
+    })
+}
+
 fn detail(command: &str) -> Result<String, Error> {
     let (body, query) = match command {
-        "drives" => ("Usage: tsa drives [--exclude VOLUME ...] [--max-bytes 6000] [--cursor TOKEN] [--pretty].
+        "drives" => ("Usage: tsa drives [--volume VOLUME | --path PATH] [--exclude VOLUME ...]
+                 [--max-bytes 6000] [--cursor TOKEN] [--pretty].
+Select a single drive by letter or infer it from a local path. Omit both to list all included drives.
 Repeat --exclude to skip probing those volumes.
 data.items lists letter, volume_guid, filesystem, size, free, media, bus,
 system, detachable and device health. Unknown health values are null.
@@ -67,8 +78,8 @@ device_info_observed_at and device_info_age_s describe when the device
 information was observed, including for cached observations.
 Use the GUID to identify a volume after reconnecting it.
 ", false),
-        "scan" => ("Usage: tsa scan [volume] [--backend auto|mft|dir] [--full] [--wait]
-               [--volume VOLUME] [--max-bytes 6000] [--pretty].
+        "scan" => ("Usage: tsa scan <volume | --volume VOLUME | --path PATH>
+               [--backend auto|mft|dir] [--full] [--wait] [--max-bytes 6000] [--pretty].
 auto selects a supported backend. mft may require an elevated terminal.
 The default refresh reads only changes when possible (about 2 seconds in testing).
 A full scan takes over automatically when needed and produces the same result.
@@ -79,7 +90,8 @@ data.scan_id identifies the background scan. already_running means it reused
 an existing scan. --wait includes the final data.status. Otherwise poll
 tsa status <volume> and query when a snapshot is available.
 ", false),
-        "status" => ("Usage: tsa status [volume] [--volume VOLUME] [--exclude VOLUME] [--max-bytes 6000] [--pretty].
+        "status" => ("Usage: tsa status [volume | --volume VOLUME | --path PATH]
+                 [--exclude VOLUME] [--max-bytes 6000] [--pretty].
 data.phase is idle, scanning, building, done or failed. progress is a fraction
 or null, and entries_seen counts observed entries. latest_snapshot_id identifies
 the usable snapshot. Queries always read the last fully published snapshot.
@@ -140,7 +152,9 @@ risk review: establish ownership, contents or dependencies before proposing acti
 risk caution: data or system operation can be affected. App-specific checks are needed.
 regenerable: expected recovery, including automatic rebuild, redownload, system management, unknown or unavailable.
 activity: active means recently modified source may rebuild artifacts. idle means older source. mixed or unknown describe uncertain groups.
-requires_review: resolve the stated checks and ask the user's question before acting.
+review: the recommendation asks a question. if_yes describes an eligible move if the answer allows it.
+requires_review: an approval or verification is needed before acting. It can apply to multiple recommendations.
+cleanup_after_review: the estimate applies after the stated cleanup checks and user approval.
 unobserved: volume usage left unexplained after observed files and available accounting.
 volume_used: total volume capacity minus reported free space.
 scope_allocated: unique observed allocation beneath the queried path.
@@ -149,6 +163,11 @@ KB, MB and GB in human-readable sizes use powers of 1024.
 incomplete: partial observations or a material unexplained volume residual.
 reclaimable_safe and reclaimable_needs_review: separate estimates from insights.
 placement headline: safe cleanup, cleanup needing review, and conditional moves are separate estimates.
+rule_matched_allocated: allocation covered by findings in this report, including managed paths and subject to category filters.
+unexplained_allocated: observed allocation in the scope that matched no rule, across all categories.
+rest: omitted rows and the relevant totals. Insights uses rest.findings and rest.unexplained.
+Placement uses rest.work for omitted work and kept rows, and rest.observations for omitted observations.
+Other lists use rest.count and rest.allocated. Diff uses a signed rest.allocated_delta.
 ", false),
         "insights" => ("Usage: tsa insights [path] [--category CATEGORY] [--min-size 100MB]
                     [--only summary|cleanup|review|unexplained].
@@ -160,6 +179,7 @@ and other managed paths appear in breakdown.retained outside category totals.
 summary.sections lists counts. next gives commands. --only combines with --category.
 data.findings show risk, evidence, locations, action and loss.
 Use explain or top on an unexplained path before proposing an action.
+Rule-matched allocation depends on category filters. Unexplained allocation is scope-wide.
 rest.unexplained.outside_list counts disjoint paths and bytes below the size
 threshold, outside selected branches, or beyond the five listed paths.
 Get user approval before running a suggested cleanup command.
@@ -193,6 +213,8 @@ moves and free space after safe cleanup. breakdown explains the totals.
 subtotals in summary.breakdown.recommendations. Use activity to distinguish
 idle sources from active sources that may recreate generated output.
 Default view is summary. summary.sections lists counts. next gives commands.
+largest_grouped_media identifies a large media file covered by a parent
+recommendation and explains why it is absent as a separate row.
 Ask question before using if_yes. review_blocked_reason explains why a review
 has no executable plan. Copy verification and source removal are
 separate decisions. kept.excludes lists separate cleanup IDs and sizes.
@@ -208,6 +230,12 @@ operation is unavailable. page.shortcut shows a section filter. Ask the user
 each question, resolve requires_review
 and get approval before running any suggested command.
 ", true),
+        "mcp" => ("Usage: tsa mcp [--exclude VOLUME ...].
+Runs an MCP server over stdin and stdout. Supports 2026-07-28 discovery
+and 2025-11-25 initialization. Repeat --exclude for drives to skip.
+Scan returns a ticket immediately. Use tsa_status for progress.
+Tool responses use the JSON envelope and the same evidence journal as the CLI.
+", false),
         "serve" => ("Usage: tsa serve [--port 0] [--no-open] [--exclude VOLUME ...].
 Starts a local read-only server and prints its URL as JSON.
 Port 0 lets the system choose a port. --no-open leaves the browser closed.

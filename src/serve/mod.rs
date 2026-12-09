@@ -2,6 +2,7 @@
 //! API 계약은 work/phase3-serve-ui.md.
 
 mod evidence;
+pub(crate) use evidence::excluded as journal_entry_excluded;
 mod http;
 #[cfg(windows)]
 mod windows;

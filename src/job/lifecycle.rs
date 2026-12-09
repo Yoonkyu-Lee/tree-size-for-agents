@@ -308,7 +308,13 @@ fn open_id(store: &Store, volume: &str, guid: &str, id: &str) -> Result<Box<dyn 
         .find(|(_, info)| info.id == id)
         .ok_or_else(|| JobError::NoSnapshot(volume.into()))?;
     let marker = store.marker(&path);
-    let opened = snapshot::Snapshot::open_verified(&path, true, marker.as_ref()).map_err(job_io)?;
+    let opened = snapshot::Snapshot::open_for_query(&path, marker.as_ref()).map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            JobError::NoSnapshot(volume.into())
+        } else {
+            job_io(error)
+        }
+    })?;
     if opened.meta().snapshot_id != id || !same_guid(&opened.meta().volume_guid, guid) {
         return Err(JobError::NoSnapshot(volume.into()));
     }
@@ -349,7 +355,7 @@ fn select_snapshot(
             }
         }
         let marker = store.marker(&path);
-        match snapshot::Snapshot::open_verified(&path, true, marker.as_ref()) {
+        match snapshot::Snapshot::open_for_query(&path, marker.as_ref()) {
             Ok(index) if skip == 0 => return Ok(Some(Box::new(index))),
             Ok(_) => skip -= 1,
             Err(error) => last_error = Some(error),
@@ -1038,6 +1044,54 @@ mod tests {
         );
         let latest = select_snapshot(&store, "D:", VOLUME_A, 0).unwrap().unwrap();
         assert_eq!(latest.meta().accounting, index.meta().accounting);
+    }
+
+    #[test]
+    fn mapped_query_survives_publication_and_retention_retries_after_unmap() {
+        let store = Store::test_store().unwrap();
+        let publish = |number, clock| {
+            let id = format!("{number:032x}");
+            let index = fixture_index(&id, VOLUME_A, clock);
+            let staged = store.stage_snapshot(&index, &id, None).unwrap();
+            let _lock = store.lock().unwrap();
+            let (path, warning) = store.commit_snapshot(&staged, &id).unwrap();
+            assert!(warning.is_none(), "{warning:?}");
+            (id, path)
+        };
+        let (old_id, old_path) = publish(1, 1);
+        let old_marker = old_path.with_extension("verified");
+        let open_latest = || select_snapshot(&store, "D:", VOLUME_A, 0).unwrap().unwrap();
+
+        std::thread::scope(|threads| {
+            let (opened, ready) = std::sync::mpsc::channel();
+            let (published, resume) = std::sync::mpsc::channel();
+            let old_id = &old_id;
+            let reader = threads.spawn(move || {
+                let index = open_latest();
+                opened.send(()).unwrap();
+                resume.recv().unwrap();
+                let children = index.children(index.root());
+                assert_eq!(children.len(), 2);
+                assert_eq!(index.stat(index.root()).allocated, 512);
+                assert_eq!(&index.meta().snapshot_id, old_id);
+            });
+            ready.recv().unwrap();
+            publish(2, 2);
+            let (latest_id, _) = publish(3, 40 * 3600);
+            assert!(
+                old_path.try_exists().unwrap(),
+                "mapped body reclaimed early"
+            );
+            assert!(old_marker.try_exists().unwrap());
+            assert_eq!(open_latest().meta().snapshot_id, latest_id);
+            published.send(()).unwrap();
+            reader.join().unwrap();
+        });
+
+        let (latest_id, _) = publish(4, 40 * 3600 + 1);
+        assert_eq!(open_latest().meta().snapshot_id, latest_id);
+        assert!(!old_path.try_exists().unwrap());
+        assert!(!old_marker.try_exists().unwrap());
     }
 
     #[test]

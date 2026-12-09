@@ -333,7 +333,7 @@ fn unexplained_excludes_all_aliases_of_storage_accounted_for_by_a_rule() {
         "C:\\Archive"
     );
     assert_eq!(summary["headline"]["unexplained_allocated"], 100 * MIB);
-    assert_eq!(summary["breakdown"]["classified_allocated"], 500 * MIB);
+    assert_eq!(summary["breakdown"]["rule_matched_allocated"], 500 * MIB);
     assert_eq!(summary["headline"]["reclaimable_safe"], 0);
     assert_eq!(summary["headline"]["reclaimable_needs_review"], 0);
 }
@@ -459,7 +459,7 @@ fn finding_reclaims_a_hardlink_only_when_all_locations_are_selected() {
     assert_eq!(whole.findings[0].allocated, 200 * MIB);
     assert_eq!(whole.findings[0].reclaimable, 200 * MIB);
     assert_eq!(
-        whole.summary(&index)["breakdown"]["classified_allocated"],
+        whole.summary(&index)["breakdown"]["rule_matched_allocated"],
         200 * MIB
     );
     let one = findings(&index, targets[0]);
@@ -501,7 +501,7 @@ fn runtime_disk_images_are_retained_outside_candidate_categories() {
         breakdown["retained"]["top_findings"][0]["recommendation"],
         "keep_on_ssd"
     );
-    assert_eq!(breakdown["classified_allocated"], (17 * 1024 + 150) * MIB);
+    assert_eq!(breakdown["rule_matched_allocated"], (17 * 1024 + 150) * MIB);
     assert_eq!(summary["headline"]["reclaimable_needs_review"], 150 * MIB);
 }
 
@@ -538,7 +538,7 @@ fn summary_counts_a_file_shared_between_two_findings_once() {
         .iter()
         .all(|finding| finding.allocated == 200 * MIB && finding.reclaimable == 0));
     let summary = whole.summary(&index);
-    assert_eq!(summary["breakdown"]["classified_allocated"], 200 * MIB);
+    assert_eq!(summary["breakdown"]["rule_matched_allocated"], 200 * MIB);
     let categories = summary["breakdown"]["categories"].as_array().unwrap();
     assert_eq!(
         categories

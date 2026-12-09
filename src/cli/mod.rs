@@ -33,9 +33,20 @@ pub fn run() -> i32 {
         .collect()
     {
         Ok(args) => args,
+        Err(_) if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("mcp")) => {
+            eprintln!("tsa mcp arguments must be valid Unicode.");
+            return 2;
+        }
         Err(_) => return emit(Err(Error::bad("Arguments must be valid Unicode.")), false),
     };
     panic::set_hook(Box::new(|_| {}));
+    if args.first().is_some_and(|arg| arg == "mcp") {
+        return panic::catch_unwind(AssertUnwindSafe(|| crate::mcp::run(&args[1..])))
+            .unwrap_or_else(|_| {
+                eprintln!("tsa mcp stopped after an internal error.");
+                1
+            });
+    }
     match panic::catch_unwind(AssertUnwindSafe(|| {
         if args.first().is_some_and(|arg| arg == "__scan") {
             return job::run_worker(&args[1..]);
@@ -51,13 +62,36 @@ pub fn run() -> i32 {
             Ok(Some(help)) => {
                 i32::from(std::io::stdout().lock().write_all(help.as_bytes()).is_err())
             }
-            Ok(None) => evidence::run(&args, pretty),
+            Ok(None) => {
+                let (code, bytes) = evidence::run(&args, pretty, &[]);
+                if write_stdout(&bytes) {
+                    code
+                } else {
+                    1
+                }
+            }
             Err(error) => emit(Err(error), pretty),
         }
     })) {
         Ok(code) => code,
         Err(_) => emit(Err(Error::internal("The command panicked.")), false),
     }
+}
+
+pub(crate) use help::command_description;
+
+pub(crate) fn run_mcp_command(args: &[String], exclude: &[String]) -> (i32, Vec<u8>) {
+    evidence::run_mcp(args, exclude)
+}
+
+pub(crate) fn mcp_bad_args(command: &str, message: String) -> (i32, Vec<u8>) {
+    evidence::invalid_mcp(command, message)
+}
+
+pub(crate) fn fields_help() -> String {
+    help::text(&["help".into(), "fields".into()])
+        .expect("fields help exists")
+        .expect("fields is a help topic")
 }
 
 #[derive(Debug)]
@@ -177,10 +211,11 @@ fn execute(
         }
         Command::Status => {
             let status = job::status(&volume).map_err(|error| job_error(error, &volume, true))?;
+            let mcp = options.mcp_exclude.is_some();
             let snapshot = status.latest_snapshot_id.as_ref().map(|id| {
                 if let Ok(index) = job::open_latest(&volume) {
                     if index.meta().snapshot_id == *id {
-                        return snapshot_json(index.as_ref(), refreshing(&status.phase));
+                        return snapshot_json(index.as_ref(), refreshing(&status.phase), mcp);
                     }
                 }
                 let mut snapshot = json!({"id": id, "volume": volume});
@@ -189,6 +224,7 @@ fn execute(
                     status.latest_snapshot_at,
                     &volume,
                     refreshing(&status.phase),
+                    mcp,
                 );
                 snapshot
             });
@@ -197,9 +233,19 @@ fn execute(
             return frame(snapshot.unwrap_or(Value::Null), data).encode();
         }
         Command::Drives => {
+            let skip;
+            let excluded = if options.volume.is_empty() {
+                &options.exclude
+            } else {
+                skip = ('A'..='Z')
+                    .map(|letter| format!("{letter}:"))
+                    .filter(|letter| *letter != volume)
+                    .collect();
+                &skip
+            };
             return drive_page(
                 &options,
-                drives::list_excluding(&options.exclude).map_err(Error::internal)?,
+                drives::list_excluding(excluded).map_err(Error::internal)?,
                 evidence_id,
             );
         }
@@ -455,7 +501,13 @@ fn refreshing(phase: &Phase) -> bool {
     matches!(phase, Phase::Scanning | Phase::Building)
 }
 
-fn set_freshness(snapshot: &mut Value, observed_at: Option<i64>, volume: &str, refreshing: bool) {
+fn set_freshness(
+    snapshot: &mut Value,
+    observed_at: Option<i64>,
+    volume: &str,
+    refreshing: bool,
+    mcp: bool,
+) {
     let observed_at = observed_at.filter(|&timestamp| timestamp != 0);
     let age_s = observed_at.map(|timestamp| now().saturating_sub(timestamp).max(0));
     snapshot["observed_at"] = json!(observed_at.and_then(utc));
@@ -465,11 +517,15 @@ fn set_freshness(snapshot: &mut Value, observed_at: Option<i64>, volume: &str, r
     if age_s.is_some_and(|age| age >= 86_400) {
         snapshot["stale"] = json!(true);
         let next = if refreshing { "status" } else { "scan" };
-        snapshot["hint"] = json!(format!("tsa {next} {volume}"));
+        snapshot["hint"] = if mcp {
+            json!({"tool": format!("tsa_{next}"), "arguments": {"volume": volume}})
+        } else {
+            json!(format!("tsa {next} {volume}"))
+        };
     }
 }
 
-fn snapshot_json(index: &dyn Index, is_refreshing: bool) -> Value {
+fn snapshot_json(index: &dyn Index, is_refreshing: bool, mcp: bool) -> Value {
     let meta = index.meta();
     let volume_used = meta.volume_size.saturating_sub(meta.volume_free);
     let mut snapshot = json!({
@@ -510,6 +566,7 @@ fn snapshot_json(index: &dyn Index, is_refreshing: bool) -> Value {
         Some(meta.finished_at),
         &meta.volume,
         is_refreshing,
+        mcp,
     );
     snapshot
 }
@@ -527,7 +584,7 @@ fn unobserved_bytes(index: &dyn Index) -> u64 {
     usage.saturating_sub(index.stat(index.root()).allocated)
 }
 
-fn compact_snapshot(index: &dyn Index, is_refreshing: bool) -> Value {
+fn compact_snapshot(index: &dyn Index, is_refreshing: bool, mcp: bool) -> Value {
     let meta = index.meta();
     let mut snapshot = json!({"id": meta.snapshot_id});
     set_freshness(
@@ -535,6 +592,7 @@ fn compact_snapshot(index: &dyn Index, is_refreshing: bool) -> Value {
         Some(meta.finished_at),
         &meta.volume,
         is_refreshing,
+        mcp,
     );
     // A small accounting residual is expected on a live volume.
     let incomplete = index.stat(index.root()).flags & flags::INCOMPLETE != 0
@@ -686,7 +744,7 @@ fn execute_query(
     } else {
         meta.finished_at
     };
-    let snapshot = compact_snapshot(index, is_refreshing);
+    let snapshot = compact_snapshot(index, is_refreshing, options.mcp_exclude.is_some());
     let stat = index.stat(scope);
     let mut data = json!({
         "path": index.path(scope),
@@ -846,12 +904,28 @@ fn execute_query(
             if matches!(only, Some(section) if !matches!(section, Section::Summary)) {
                 placement_view::compact_candidates(&mut candidates);
             }
+            if options.mcp_exclude.is_some()
+                && (cursor.offset != 0
+                    || matches!(only, Some(section) if !matches!(section, Section::Summary)))
+            {
+                let (_, mut arguments) = report_arguments(options, &data["path"]);
+                arguments["item"] = json!("<item id>");
+                fields.insert(
+                    "item_call".into(),
+                    json!({"tool":"tsa_placement", "arguments":arguments}),
+                );
+            }
             for field in ["items", "scope_allocated", "scope_allocated_h"] {
                 data.as_object_mut().unwrap().remove(field);
             }
             data["work"] = json!([]);
             data["kept"] = json!([]);
             data["observations"] = json!([]);
+            if cursor.offset == 0 && matches!(only, Some(Section::Review)) {
+                if let Some(media) = report.summary.pointer("/highlights/largest_grouped_media") {
+                    data["largest_grouped_media"] = media.clone();
+                }
+            }
             if !matches!(only, Some(Section::Kept | Section::Observations)) {
                 fields.insert("target_candidates".to_owned(), json!(candidates));
             }
@@ -924,33 +998,23 @@ fn report_navigation(
     options: &Options,
     sections: &[(&str, usize)],
 ) {
-    let (command, qualifiers, min_size, default_min_size) = match &options.command {
-        Command::Insights {
-            category, min_size, ..
-        } => (
-            "insights",
-            category.as_ref().map(|name| format!(" --category {name}")),
-            *min_size,
-            100 << 20,
-        ),
-        Command::Placement {
-            target, min_size, ..
-        } => (
-            "placement",
-            target.as_ref().map(|name| format!(" --target {name}")),
-            *min_size,
-            1 << 30,
-        ),
-        _ => unreachable!("report sections"),
+    let (command, arguments) = report_arguments(options, &data["path"]);
+    let path = data["path"].as_str().unwrap().replace('\'', "''");
+    let cli_command = || {
+        let mut command = format!("tsa {command} '{path}'");
+        for key in ["category", "target", "min_size"] {
+            if let Some(value) = arguments.get(key) {
+                let flag = key.replace('_', "-");
+                command.push_str(&format!(
+                    " --{flag} {}",
+                    value
+                        .as_str()
+                        .map_or_else(|| value.to_string(), str::to_owned)
+                ));
+            }
+        }
+        command
     };
-    let path = data["path"].as_str().unwrap();
-    let mut command = format!("tsa {command} '{}'", path.replace('\'', "''"));
-    if let Some(qualifiers) = qualifiers {
-        command.push_str(&qualifiers);
-    }
-    if min_size != default_min_size {
-        command.push_str(&format!(" --min-size {min_size}"));
-    }
     data["summary"]["sections"] = Value::Object(
         sections
             .iter()
@@ -958,18 +1022,95 @@ fn report_navigation(
             .collect(),
     );
     fields.insert("view".into(), json!("summary"));
-    fields.insert("next".into(), json!(sections.iter().filter(|(_, count)| *count > 0)
-        .map(|&(name, count)| {
-            let purpose = match name {
-                "cleanup" => "Inspect cleanup candidates and approval conditions",
-                "review" => "Read the questions and any conditional plans",
-                "kept" => "See what should stay available on this volume",
-                "observations" => "Inspect project and profile observations",
-                "unexplained" => "Inspect the largest unexplained paths",
-                _ => unreachable!("report section"),
-            };
-            json!({"why": format!("{purpose} ({count} items)."), "command": format!("{command} --only {name}")})
-        }).collect::<Vec<_>>()));
+    fields.insert(
+        "next".into(),
+        json!(sections
+            .iter()
+            .filter(|(_, count)| *count > 0)
+            .map(|&(name, count)| {
+                let purpose = match name {
+                    "cleanup" => "Inspect cleanup candidates and approval conditions",
+                    "review" => "Read the questions and any conditional plans",
+                    "kept" => "See what should stay available on this volume",
+                    "observations" => "Inspect project and profile observations",
+                    "unexplained" => "Inspect the largest unexplained paths",
+                    _ => unreachable!("report section"),
+                };
+                let why = format!("{purpose} ({count} items).");
+                if options.mcp_exclude.is_some() {
+                    let mut arguments = arguments.clone();
+                    arguments["only"] = json!(name);
+                    json!({"why": why, "tool": format!("tsa_{command}"), "arguments": arguments})
+                } else {
+                    json!({"why": why, "command": format!("{} --only {name}", cli_command())})
+                }
+            })
+            .collect::<Vec<_>>()),
+    );
+}
+
+fn report_arguments(options: &Options, path: &Value) -> (&'static str, Value) {
+    let (command, filter, min_size, default_min_size) = match &options.command {
+        Command::Insights {
+            category, min_size, ..
+        } => (
+            "insights",
+            category.as_ref().map(|name| ("category", name)),
+            *min_size,
+            100 << 20,
+        ),
+        Command::Placement {
+            target, min_size, ..
+        } => (
+            "placement",
+            target.as_ref().map(|name| ("target", name)),
+            *min_size,
+            1 << 30,
+        ),
+        _ => unreachable!("report sections"),
+    };
+    let mut arguments = json!({"path": path});
+    if let Some((key, value)) = filter {
+        arguments[key] = json!(value);
+    }
+    if min_size != default_min_size {
+        arguments["min_size"] = json!(min_size);
+    }
+    if let Some(exclude) = options
+        .mcp_exclude
+        .as_ref()
+        .filter(|exclude| !exclude.is_empty())
+    {
+        arguments["exclude"] = json!(exclude);
+    }
+    (command, arguments)
+}
+
+#[cfg(test)]
+#[test]
+fn mcp_navigation_preserves_report_filters_and_path() {
+    let args = [
+        "insights",
+        "--category=rust",
+        "--min-size=2GB",
+        "--exclude=D:",
+        "C:/",
+    ];
+    let args: Vec<String> = args.into_iter().map(str::to_owned).collect();
+    let mut options = args::parse(&args).unwrap();
+    options.mcp_exclude = Some(options.exclude.clone());
+    let mut data = json!({"path": r"C:\A folder's name"});
+    let mut fields = Map::new();
+    report_navigation(&mut data, &mut fields, &options, &[("cleanup", 1)]);
+    let link = &fields["next"][0];
+    assert!(link.get("command").is_none());
+    assert_eq!(link["tool"], "tsa_insights");
+    assert_eq!(
+        link["arguments"],
+        json!({
+            "path": r"C:\A folder's name", "only": "cleanup", "category": "rust", "min_size": 2u64 << 30, "exclude": ["D:"]
+        })
+    );
 }
 
 enum ResultRows {

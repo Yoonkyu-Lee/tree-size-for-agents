@@ -6,6 +6,7 @@ pub mod index;
 pub mod insights;
 pub mod job;
 pub mod journal;
+pub mod mcp;
 pub mod placement;
 pub mod query;
 pub mod scan;

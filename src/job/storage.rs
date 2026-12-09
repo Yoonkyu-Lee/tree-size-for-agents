@@ -196,7 +196,11 @@ impl Store {
             .and_then(|()| {
                 for path in self.snapshots()? {
                     if path != output && snapshot::has_embedded_raw(&path)? {
-                        self.compact_legacy(&path, id)?;
+                        if let Err(error) = self.compact_legacy(&path, id) {
+                            if !reader_holds_snapshot(&error) {
+                                return Err(error);
+                            }
+                        }
                     }
                 }
                 Ok(())
@@ -247,7 +251,7 @@ impl Store {
             }
             if let Err(error) = self.remove(&old) {
                 // A reader may still hold an older mapped snapshot.
-                if !matches!(error.raw_os_error(), Some(32 | 1224)) {
+                if !reader_holds_snapshot(&error) {
                     return Err(error);
                 }
             } else {
@@ -523,6 +527,16 @@ impl Store {
         }
         Ok(())
     }
+}
+
+fn reader_holds_snapshot(error: &io::Error) -> bool {
+    use windows_sys::Win32::Foundation::{ERROR_SHARING_VIOLATION, ERROR_USER_MAPPED_FILE};
+    error.raw_os_error().is_some_and(|code| {
+        matches!(
+            code as u32,
+            ERROR_SHARING_VIOLATION | ERROR_USER_MAPPED_FILE
+        )
+    })
 }
 
 pub(crate) fn app_folder(name: &str, create: bool) -> io::Result<(PathBuf, Vec<File>)> {

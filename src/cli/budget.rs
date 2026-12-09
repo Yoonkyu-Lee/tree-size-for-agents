@@ -57,7 +57,7 @@ pub(super) fn reduce_frame(frame: &mut Frame<'_>, level: usize) {
         if let Some(gaps) = frame.snapshot.get_mut("gaps") {
             remove(gaps, &["sample"]);
         }
-        remove(data, &["target_candidates"]);
+        remove(data, &["target_candidates", "largest_grouped_media"]);
     } else if let Some(candidates) = data
         .get_mut("target_candidates")
         .and_then(Value::as_array_mut)

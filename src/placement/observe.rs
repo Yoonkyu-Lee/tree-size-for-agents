@@ -60,6 +60,46 @@ pub(super) fn owner<'a>(
     }
 }
 
+pub(super) fn extension_labels<'a>(extensions: impl Iterator<Item = &'a str>) -> String {
+    extensions
+        .filter(|ext| {
+            ext.len() <= 12
+                && ext.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+                && ext.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        })
+        .take(3)
+        .map(|ext| format!(".{ext}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+pub(super) fn largest_grouped_media(
+    index: &dyn Index,
+    root: NodeId,
+    excluded: &[NodeId],
+    mut threshold: u64,
+    reference: i64,
+) -> Result<Option<Stat>, String> {
+    let mut largest = None;
+    let mut pending = index.children(root).to_vec();
+    while let Some(id) = pending.pop() {
+        let stat = index.stat(id);
+        if stat.allocated < threshold || excluded.contains(&id) {
+            continue;
+        }
+        if stat.kind == Kind::Dir {
+            pending.extend_from_slice(index.children(id));
+        } else if stat.kind == Kind::File
+            && crate::insights::storage_rule(index, stat, reference)?
+                .is_some_and(|rule| rule.id == "large-media")
+        {
+            threshold = stat.allocated;
+            largest = Some(stat);
+        }
+    }
+    Ok(largest)
+}
+
 pub(super) fn review_context(
     index: &dyn Index,
     root: Stat,
@@ -117,13 +157,10 @@ pub(super) fn review_context(
             .then_with(|| b_count.cmp(a_count))
             .then_with(|| a.cmp(b))
     });
-    let extensions = ranked
-        .iter()
-        .filter(|(ext, _)| !ext.is_empty())
-        .take(3)
-        .map(|(ext, _)| ext.as_str())
-        .collect::<Vec<_>>()
-        .join(", ");
+    let extensions = extension_labels(ranked.iter().map(|(ext, _)| ext.as_str()));
+    let examples = (!extensions.is_empty())
+        .then(|| format!(" Common extensions are {extensions}."))
+        .unwrap_or_default();
     evidence["file_count"] = json!(files);
     evidence["top_extensions"] = json!(ranked
         .iter()
@@ -145,9 +182,11 @@ pub(super) fn review_context(
     if evidence.get("policy").is_some() || evidence.get("registered_known_folder").is_some() {
         None
     } else if fraction(archives, files) >= 50 {
-        Some(format!("Most files are archives. Common extensions: {extensions}. Can they be stored offline after verifying a copy?"))
+        Some(format!(
+            "Most files are archives.{examples} Can they be stored offline after verifying a copy?"
+        ))
     } else if fraction(installers, files) >= 50 {
-        Some(format!("Most files look like installation packages. Common extensions: {extensions}. Can they be stored offline between installs?"))
+        Some(format!("Most files look like installation packages.{examples} Can they be stored offline between installs?"))
     } else if age_days(newest, reference).is_some_and(|days| days > 90) {
         Some(
             "No files here were modified in the last 90 days. Can this data be stored offline?"

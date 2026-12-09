@@ -15,9 +15,7 @@ pub(super) fn apply(options: &mut Options, additional: &[String]) -> Result<(), 
     }
     options.exclude.sort_unstable();
     options.exclude.dedup();
-    if !matches!(options.command, Command::Drives)
-        && options.exclude.contains(&format!("{}:", options.volume))
-    {
+    if options.exclude.contains(&format!("{}:", options.volume)) {
         return Err(blocked(&options.volume));
     }
     if let Command::Placement {
@@ -41,7 +39,7 @@ pub(super) fn blocked(volume: &str) -> Error {
     Error::new(
         "VOLUME_EXCLUDED",
         format!("Volume {volume} is excluded."),
-        format!("tsa exclude remove {volume}"),
+        "This volume is excluded by the user's configuration. Do not remove the exclusion unless the user asks.",
     )
 }
 

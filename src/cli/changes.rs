@@ -244,7 +244,7 @@ pub(super) fn report_page(
     }
     let rows = ChangeRows::new(&report);
     Frame {
-        snapshot: compact_snapshot(new, is_refreshing),
+        snapshot: compact_snapshot(new, is_refreshing, options.mcp_exclude.is_some()),
         data,
         max_bytes: options.max_bytes,
         pretty: options.pretty,
