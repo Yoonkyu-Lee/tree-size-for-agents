@@ -66,6 +66,7 @@ struct Page<'a> {
     compact: bool,
     budget_level: usize,
     summary_paging: bool,
+    estimated_rows: Option<usize>,
 }
 
 impl Frame<'_> {
@@ -117,6 +118,7 @@ impl Frame<'_> {
             compact: false,
             budget_level: 0,
             summary_paging,
+            estimated_rows: None,
         }
         .best()
     }
@@ -169,8 +171,35 @@ impl Page<'_> {
         if next < self.end {
             self.cursor.offset = next + usize::from(self.summary_paging);
             value["next_cursor"] = json!(self.cursor.encode());
+            value["remaining_count"] = json!(self.end - next);
+            let rows_per_page = if count == 0 {
+                self.estimate_rows()
+            } else {
+                count
+            };
+            value["pages_left"] = json!((self.end - next).div_ceil(rows_per_page));
         }
         value
+    }
+
+    fn estimate_rows(&mut self) -> usize {
+        if let Some(estimate) = self.estimated_rows {
+            return estimate;
+        }
+        let remaining = self.end - self.start;
+        let samples = remaining.min(8);
+        let sample_bytes = (0..samples)
+            .map(|n| self.rows.row(self.start + n * remaining / samples, 3).1)
+            .map(|row| serde_json::to_vec(&row).map_or(0, |bytes| bytes.len() + 1))
+            .sum::<usize>();
+        let row_bytes = sample_bytes.div_ceil(samples.max(1)).max(1);
+        // Subsequent pages omit the summary. Allow space for the envelope and
+        // estimate a mix of work, kept and observation rows from the samples.
+        let overhead =
+            serde_json::to_vec(&self.frame.snapshot).map_or(0, |bytes| bytes.len()) + 700;
+        let estimate = (self.frame.max_bytes.saturating_sub(overhead) / row_bytes).max(1);
+        self.estimated_rows = Some(estimate);
+        estimate
     }
 
     fn best(mut self) -> Result<Vec<u8>, Error> {

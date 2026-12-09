@@ -19,6 +19,14 @@ pub enum Backend {
     Dir,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScanMode {
+    #[default]
+    Full,
+    Incremental,
+}
+
 #[derive(Clone, Debug)]
 pub struct Ticket {
     pub scan_id: String,
@@ -49,6 +57,8 @@ pub struct Status {
     /// 지금 조회 가능한(마지막으로 게시된) 스냅샷.
     pub latest_snapshot_id: Option<String>,
     pub latest_snapshot_at: Option<i64>,
+    /// 증분 요청이 전체 스캔으로 전환된 이유.
+    pub incremental_fallback: Option<String>,
 }
 
 #[derive(Debug)]
@@ -61,9 +71,18 @@ pub enum JobError {
 }
 
 /// 분리된 백그라운드 프로세스로 스캔을 시작하고 즉시 반환한다.
-pub fn start(_volume: &str, _backend: Backend) -> Result<Ticket, JobError> {
+pub fn start(volume: &str, backend: Backend) -> Result<Ticket, JobError> {
+    start_with_mode(volume, backend, ScanMode::Full)
+}
+
+/// 증분 요청을 지정한다. 기준본을 사용할 수 없으면 전체 스캔하고 이유를 status에 남긴다.
+pub fn start_with_mode(
+    _volume: &str,
+    _backend: Backend,
+    _mode: ScanMode,
+) -> Result<Ticket, JobError> {
     #[cfg(windows)]
-    return lifecycle::start(_volume, _backend);
+    return lifecycle::start(_volume, _backend, _mode);
     #[cfg(not(windows))]
     Err(unsupported())
 }

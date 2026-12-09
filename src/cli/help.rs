@@ -3,32 +3,34 @@ use super::Error;
 const OVERVIEW: &str = "tsa inspects Windows disk snapshots and plans storage changes.
 
 Start: tsa drives -> tsa scan VOLUME -> tsa status VOLUME ->
-tsa insights PATH -> tsa placement PATH ->
-tsa explain PATH, tsa top PATH or tsa find PATH. For lost free space: tsa diff PATH.
+tsa insights PATH -> tsa placement PATH. Why did space fall? tsa diff PATH.
 
-drives: volumes, free space and health.
-scan <volume>: start a background scan.
-status [volume]: scan state and retained snapshots.
-insights [path]: explain usage and suggest cleanup.
-placement [path]: what to clean, move or keep.
-explain <path>: size, hardlinks and matching rules.
-top [path]: rank immediate children.
-find [path]: filter descendants.
-tree [path]: show large branches.
-types [path]: group by extension.
-journal [--limit N]: list evidence.
-serve: open the evidence viewer.
-exclude [add|remove VOLUME]: manage skipped volumes.
+drives: free space and device health.
+scan [--full|--incremental]: start a background scan.
+status: check scan and retained snapshots.
+insights [--category CATEGORY]: usage patterns.
+placement: plan cleanup, moves and retention.
+explain: sizes, hardlinks and rules.
+top: rank children.
+types: group by extension.
+find: filter descendants.
+tree: show branches.
+journal: list evidence.
+serve: open evidence viewer.
+exclude: manage skipped volumes.
 
+Use tsa top and tsa types to inspect a folder, tsa explain for one path.
+tsa find --older-than 90d uses modified time. Access time is unused.
 Options: --volume, --exclude, --max-bytes 6000, --cursor, --pretty.
 Paths infer volume. Relative paths use the working directory.
+For detail try --max-bytes 16000 or --only on insights and placement.
 
-JSON: ok selects snapshot/data or error/hint. rest is omitted rows.
-Pass next_cursor to --cursor with the same query. incomplete or gaps signal
-partial coverage. unobserved excludes known reserved_free and filesystem_metadata.
+JSON: ok selects snapshot/data or error/hint. rest counts omitted rows.
+Reuse next_cursor with the same query. pages_left is approximate.
+incomplete or gaps mean partial coverage. unobserved means unexplained usage.
 snapshot.stale means old data.
 Ask the user each question. Resolve requires_review.
-Cite evidence_id so users can check it in tsa serve.
+Cite <evidence_id>#<item id> and open it in tsa serve.
 tsa deletes nothing. Get user approval before running suggested commands.
 Run tsa help <command> for options and fields.
 ";
@@ -36,6 +38,7 @@ Run tsa help <command> for options and fields.
 const QUERY_OPTIONS: &str =
     "Query options: --volume VOLUME (system drive by default), --exclude VOLUME,
 --max-bytes 6000 (compact JSON), --cursor TOKEN and --pretty.
+Try --max-bytes 16000 for more detail. Cite <evidence_id>#<item id>.
 With no path the query starts at the volume root.
 An explicit path determines the volume. Relative paths use the working directory.
 ";
@@ -62,9 +65,10 @@ device_info_observed_at and device_info_age_s describe when the device
 information was observed, including for cached observations.
 Use the GUID to identify a volume after reconnecting it.
 ", false),
-        "scan" => ("Usage: tsa scan <volume> [--backend auto|mft|dir] [--wait]
+        "scan" => ("Usage: tsa scan <volume> [--backend auto|mft|dir] [--full|--incremental] [--wait]
                [--volume VOLUME] [--max-bytes 6000] [--pretty].
 auto selects a supported backend. mft may require an elevated terminal.
+Full scans are the default. --incremental tries a USN refresh and may fall back to a full scan.
 data.scan_id identifies the background scan. already_running means it reused
 an existing scan. --wait includes the final data.status. Otherwise poll
 tsa status <volume> and query when a snapshot is available.
@@ -75,6 +79,9 @@ or null, and entries_seen counts observed entries. latest_snapshot_id identifies
 the usable snapshot. Queries keep using it while refreshing is true.
 data.snapshots lists retained IDs, observed_at, age_s, backend, stable_file_ids
 and roles (latest, previous, 1d, 7d). Diff needs stable file IDs on both sides.
+data.incremental_fallback gives the reason for switching to a full scan.
+snapshot.incremental shows base_snapshot_id, changed_records and chain_length
+when the published snapshot was built incrementally.
 snapshot.stale and snapshot.hint tell you how to refresh or check progress.
 ", false),
         "top" => ("Usage: tsa top [path] [-n 20] [--by allocated|reclaimable|files] [--kind dir|file|any].
@@ -91,7 +98,9 @@ Use id, parent and depth to reconstruct the tree across pages.
                 [--ext EXT,EXT] [--name GLOB] [--kind dir|file|any].
 data.items lists matching descendants in allocated size order.
 Size accepts bytes or units such as 1GB. Age accepts 90d or an ISO 8601 date.
-Duration filters compare observed modification times with snapshot time.
+--older-than 90d finds older modifications relative to snapshot time. Access
+time is unused, so this filter does not establish whether data is still used.
+Use tsa top to inspect immediate children and tsa types to see extension mix.
 --name matches the name of a single entry, such as --name *.mp4.
 ", true),
         "types" => ("Usage: tsa types [path] [-n 20].
@@ -104,9 +113,13 @@ data.stat shows allocation, reclaimable bytes, observed timestamps and links.
 data.parent and data.volume show size shares. hardlink_paths and
 outside_hardlinks explain sharing. rules lists patterns and review conditions.
 ", true),
-        "insights" => ("Usage: tsa insights [path] [--category CATEGORY] [--min-size 100MB].
+        "insights" => ("Usage: tsa insights [path] [--category CATEGORY] [--min-size 100MB]
+                    [--only summary|cleanup|review|unexplained].
 Categories: rust, node, python, jvm-dotnet-go, dev-tools, windows, browsers,
 apps, user-files. Read data.summary for totals and unexplained_top paths.
+Summary categories highlight their two largest findings. rule_subtotals combines
+findings split by policy. total_reclaimable includes findings that need review.
+--only combines with --category. summary.sections lists counts and next commands.
 data.findings show risk, evidence, locations, action and loss.
 At small budgets, summary_only indicates that details start at next_cursor.
 details_truncated marks shortened data. Repeat the page with a larger budget
@@ -131,12 +144,19 @@ can show more fields. Earlier changes cannot be reconstructed from retained
 snapshots. NO_BASELINE lists retained IDs, times and ages. UNSTABLE_BASELINE
 means a selected snapshot lacks stable file IDs. Scan twice with --backend mft.
 ", true),
-        "placement" => ("Usage: tsa placement [path] [--min-size 1GB] [--target VOLUME] [--exclude VOLUME ...].
+        "placement" => ("Usage: tsa placement [path] [--min-size 1GB] [--target VOLUME]
+                     [--only summary|cleanup|review|kept|observations] [--exclude VOLUME ...].
 Read data.summary for cleanup savings, SSD retention and the conditional move
-upper bound. work contains plans. kept lists SSD paths. observations group
-related locations. A target is identified by volume_guid. blocked means the
+upper bound. summary.sections lists counts and next commands. cleanup_breakdown
+explains which eligible insights rules and verified subfolders contribute.
+For a review, ask question before using if_yes. A null method means the tool
+has no supported relocation plan. Copy verification and source removal are
+separate decisions. kept.excludes lists separate cleanup IDs and sizes.
+Fill method.bindings in command templates. Choose and verify a null destination.
+A target is identified by volume_guid. blocked means the
 operation is unavailable. At small budgets, summary_only pages continue with
-next_cursor. Repeat a page marked details_truncated with a larger budget before
+next_cursor. pages_left estimates remaining pages. Repeat a page marked
+details_truncated with a larger budget before
 relying on omitted steps. Ask the user each question, resolve requires_review
 and get approval before running any suggested command.
 ", true),
@@ -144,7 +164,7 @@ and get approval before running any suggested command.
 Starts a local read-only server and prints its URL as JSON.
 Port 0 lets the system choose a port. --no-open leaves the browser closed.
 Repeat --exclude for volumes the server should skip.
-Open an evidence_id in the viewer to compare the recorded result with current state.
+Open <evidence_id>#<item id> in the viewer to highlight a recorded item.
 ", false),
         "journal" => ("Usage: tsa journal [--limit N] [--pretty] or tsa journal clear.
 data.items lists recent evidence IDs, timestamps, arguments, exit codes,

@@ -80,12 +80,13 @@ function jsonDetails(title, value) {
   return element("details", "", element("summary", "", title), element("pre", "", JSON.stringify(value, null, 2)));
 }
 
-function table(headers, rows) {
+function table(headers, rows, rowIds = []) {
   const headings = element("tr");
   for (const header of headers) headings.append(element("th", "", header));
   const body = element("tbody");
-  for (const cells of rows) {
+  for (const [index, cells] of rows.entries()) {
     const row = element("tr");
+    if (rowIds[index] != null) row.dataset.itemId = rowIds[index];
     for (const cell of cells) row.append(element("td", "", cell));
     body.append(row);
   }
@@ -233,14 +234,16 @@ function timelineRow(entry) {
 function snapshotFromEntry(entry, answer) {
   return answer?.snapshot ?? (entry.snapshot_id ? { id: entry.snapshot_id } : null);
 }
-async function selectEvidence(id) {
-  if (!/^ev-[0-9a-z]{1,32}$/.test(id)) {
-    $("journal-status").textContent = "ev-로 시작하는 근거 ID를 입력하세요.";
+async function selectEvidence(citation) {
+  const match = /^(ev-[0-9a-z]{1,32})(?:#([0-9a-z-]{1,32}))?$/.exec(citation);
+  if (!match) {
+    $("journal-status").textContent = "근거 ID 또는 근거 ID#항목 ID를 입력하세요.";
     return;
   }
+  const [, id, itemId] = match;
   const request = ++state.evidenceRequest;
   showView("evidence");
-  $("evidence-id").value = id;
+  $("evidence-id").value = citation;
   $("journal-status").textContent = "근거를 불러오는 중";
   try {
     const entry = await readEvidence(id);
@@ -253,6 +256,28 @@ async function selectEvidence(id) {
     }
     $("journal-status").textContent = "";
     renderEvidence();
+    if (itemId) {
+      let item = [...$("evidence-content").querySelectorAll("[data-item-id]")]
+        .find((node) => node.dataset.itemId === itemId);
+      if (!item) {
+        const summary = answer?.data?.summary;
+        const candidates = items(summary?.categories).flatMap((category) => items(category.top_findings));
+        const referenced = [...candidates, ...items(summary?.top_findings), summary?.largest_review, summary?.largest_cleanup]
+          .find((row) => row?.id === itemId);
+        if (referenced) {
+          item = element("article", "card", element("h3", "", "인용한 요약 항목"),
+            fields(Object.entries(referenced)));
+          item.dataset.itemId = itemId;
+          $("evidence-comparison").after(item);
+        }
+      }
+      if (item) {
+        item.classList.add("cited-item");
+        item.scrollIntoView({block: "nearest"});
+      } else {
+        $("journal-status").textContent = "이 기록에 해당 항목이 없습니다. 항목이 나온 페이지의 근거 ID를 확인하세요.";
+      }
+    }
   } catch (error) {
     if (request === state.evidenceRequest) $("journal-status").textContent = error.message;
   }
@@ -266,6 +291,7 @@ function recordedTargets(answer) {
   };
   for (const work of items(data?.work)) {
     add(work.target);
+    add(work.if_yes?.target);
     for (const alternative of items(work.alternatives)) add(alternative.target);
   }
   for (const target of items(data?.target_candidates)) add(target);
@@ -436,7 +462,7 @@ function locationTable(rows) {
     amount(row, "allocated"), amount(row, "reclaimable"), time(row.newest ?? row.modified),
     row.incomplete ? tag("누락", "warn") : "—",
     getVolume(row.path) ? button("현재 값으로 열기", () => openCurrent(row.path), "row-action") : "",
-  ]));
+  ]), rows.map((row) => row.id));
 }
 
 function targetDetails(target) {
@@ -445,6 +471,7 @@ function targetDetails(target) {
     ["여유 공간", amount(target, "free")], ["매체", target.media],
     ["연결 방식", target.bus], ["탈착 가능", target.detachable], ["장치", target.model],
     ["장치 정보 관측 시각", target.device_info_observed_at ? time(target.device_info_observed_at) : undefined],
+    ["용도", target.suitability],
   ]);
 }
 
@@ -482,6 +509,8 @@ function renderFinding(item) {
     fields([["할당량", amount(item, "total_allocated")], ["회수 가능량", amount(item, "total_reclaimable")],
       ["위치", item.count === undefined ? undefined : `${item.count}곳`]]));
   if (item.incomplete) card.append(element("p", "notice", "누락된 범위가 있습니다. 관측된 값입니다."));
+  if (item.id != null) card.dataset.itemId = item.id;
+  if (item.likely_recreated) card.append(tag("최근 소스 변경 · 다시 생성될 가능성"));
   if (item.details_truncated) card.append(element("p", "notice", "응답 예산에 맞춰 일부 상세를 생략했습니다."));
   if (items(item.locations).length) card.append(locationTable(item.locations));
   if (item.action) card.append(actionDetails(item.action));
@@ -501,6 +530,10 @@ function renderWork(item) {
     subject.path && title !== subject.path ? element("p", "path", subject.path) : null,
     fields([["할당량", amount(subject, "allocated")], ["회수 가능량", amount(item, "frees_on_source")]]));
   if (item.reason) card.append(element("p", "secondary", item.reason));
+  if (item.id != null) card.dataset.itemId = item.id;
+  if (item.likely_recreated) card.append(tag("최근 소스 변경 · 다시 생성될 가능성"));
+  if (items(item.excludes).length) card.append(fields([["별도 정리 항목", item.excludes.map((entry) =>
+    `${entry.id} · ${amount(entry, "allocated")}`).join(" / ")]]));
   if (getVolume(subject.path)) card.append(button("현재 값으로 열기", () => openCurrent(subject.path), "row-action"));
   if (item.question) card.append(element("p", "notice", "사용자에게 확인 · ", item.question));
   if (item.blocked_reason) card.append(element("p", "notice", item.blocked_reason));
@@ -508,6 +541,16 @@ function renderWork(item) {
   if (item.details_truncated) card.append(element("p", "notice", "응답 예산에 맞춰 일부 상세를 생략했습니다."));
   if (item.target) card.append(targetDetails(item.target));
   if (item.method) card.append(actionDetails(item.method));
+  if (item.if_yes) {
+    const plan = item.if_yes;
+    card.append(element("div", "",
+      element("h4", "section-title", `‘예’일 때 · ${recommendations[plan.recommendation] ?? "검토"}`),
+      fields([["원본에서 회수", amount(plan, "frees_on_source")], ["대상 필요 공간", amount(plan, "needs_on_target")]]),
+      plan.target ? targetDetails(plan.target) : null,
+      plan.method ? actionDetails(plan.method) : null,
+      plan.method_note ? element("p", "secondary", plan.method_note) : null,
+      plan.blocked_reason ? element("p", "notice", plan.blocked_reason) : null));
+  }
   if (items(item.locations).length) {
     card.append(table(["경로", "할당량", "실행 위치 (cwd)", ""], item.locations.map((location) => [
       element("code", "path", location.path), amount(location, "allocated"), element("code", "path", location.cwd ?? "—"),
@@ -597,7 +640,12 @@ function viewResponse(answer) {
   }
   if (items(data.unexplained).length) content.append(element("h3", "section-title", "미설명 위치"), locationTable(data.unexplained));
   if (items(data.findings).length || items(data.work).length || items(data.kept).length) content.append(renderRecommendationGroups(data));
-  if (items(data.observations).length) content.append(jsonDetails("관찰", data.observations));
+  if (items(data.observations).length) {
+    content.append(element("h3", "section-title", "관찰"),
+      table(["경로", "종류", "할당량", "수정 나이"], data.observations.map((row) => [
+        element("code", "path", row.path), row.kind, amount(row, "allocated"), row.age_days == null ? "—" : `${row.age_days}일`,
+      ]), data.observations.map((row) => row.id)), jsonDetails("관찰 필드", data.observations));
+  }
   if (answer.rest?.count) content.append(element("p", "context secondary", `생략한 행 ${answer.rest.count}개 · ${amount(answer.rest, "allocated")}`));
   if (!content.childNodes.length) content.append(fields(Object.entries(data)));
   return content;

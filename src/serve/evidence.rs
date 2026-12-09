@@ -177,7 +177,8 @@ fn targets(response: &Value) -> impl Iterator<Item = &Value> {
     let data = &response["data"];
     array(&data["work"])
         .flat_map(|item| {
-            std::iter::once(&item["target"])
+            [&item["target"], &item["if_yes"]["target"]]
+                .into_iter()
                 .chain(array(&item["alternatives"]).map(|option| &option["target"]))
         })
         .chain(array(&data["target_candidates"]))

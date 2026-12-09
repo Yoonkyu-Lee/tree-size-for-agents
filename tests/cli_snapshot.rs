@@ -20,7 +20,11 @@ fn with_accounting(
     observed: i64,
     accounting: Option<tsa::index::Accounting>,
 ) -> IndexBuilder {
-    IndexBuilder::new(Meta {
+    IndexBuilder::new(fixture_meta(id, observed, accounting))
+}
+
+fn fixture_meta(id: &str, observed: i64, accounting: Option<tsa::index::Accounting>) -> Meta {
+    Meta {
         snapshot_id: id.to_owned(),
         volume: "C:".to_owned(),
         volume_guid: "c-guid".to_owned(),
@@ -32,10 +36,36 @@ fn with_accounting(
         volume_size: 500_000_000_000,
         volume_free: 400_000_000_000,
         accounting,
+        usn: None,
+        incremental: None,
         gaps: Vec::new(),
-    })
+    }
 }
 
+#[test]
+fn published_incremental_snapshot_exposes_its_provenance() {
+    let mut meta = fixture_meta("incremental", OBSERVED, None);
+    meta.usn = Some(tsa::index::UsnCheckpoint {
+        journal_id: 1,
+        next_usn: 8192,
+    });
+    meta.incremental = Some(tsa::index::IncrementalInfo {
+        base_snapshot_id: "previous".to_owned(),
+        changed_records: 47,
+        chain_length: 3,
+    });
+    let mut index = IndexBuilder::new(meta);
+    push(&mut index, None, "C:", Kind::Dir, 0, 1, 1);
+    let (code, page, _) = query(&index.build().unwrap(), &["top"]);
+    assert_eq!(code, 0, "{page}");
+    assert_eq!(
+        page["snapshot"]["incremental"],
+        serde_json::json!({"base_snapshot_id": "previous", "changed_records": 47, "chain_length": 3})
+    );
+    assert!(page["snapshot"].get("usn").is_none());
+    let (_, full, _) = query(&hardlinks(), &["top"]);
+    assert!(full["snapshot"].get("incremental").is_none());
+}
 #[test]
 fn accounting_residual_does_not_subtract_reserved_free_twice() {
     let mut index = with_accounting(

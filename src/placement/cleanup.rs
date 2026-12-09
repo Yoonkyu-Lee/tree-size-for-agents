@@ -5,9 +5,10 @@ use serde_json::{json, Value};
 
 use crate::index::{flags, Index, NodeId};
 use crate::insights::{self, Location, Risk, Rule};
+use crate::query::is_within;
 use crate::query::presentation::{age_days, human, utc};
 
-use super::{identifier, partition, Allocation};
+use super::{identifier, partition, Allocation, RECENT_SOURCE_DAYS};
 
 pub(super) struct Group {
     rule: &'static Rule,
@@ -20,9 +21,16 @@ pub(super) fn groups(
     scope: NodeId,
     min_size: u64,
     reference: i64,
+    protected_roots: &[(NodeId, &str)],
 ) -> Result<Vec<Group>, String> {
     let mut grouped = BTreeMap::new();
     for (rule, location) in insights::cleanup_locations(index, scope, reference)? {
+        if protected_roots
+            .iter()
+            .any(|(root, _)| is_within(index, location.stat.id, *root))
+        {
+            continue;
+        }
         grouped
             .entry((
                 rule.id.as_str(),
@@ -84,7 +92,7 @@ impl Group {
             .max()
             .unwrap_or(0);
         let age = age_days(source, reference);
-        let recent = age.is_some_and(|days| days <= 30);
+        let recent = age.is_some_and(|days| days <= RECENT_SOURCE_DAYS);
         let incomplete = self
             .locations
             .iter()
@@ -140,11 +148,19 @@ impl Group {
             "subject": {"path": path, "allocated": sum.allocated, "allocated_h": human(sum.allocated), "files": sum.files},
             "frees_on_source": freed, "frees_on_source_h": human(freed),
             "method": method, "locations": locations, "location_count": self.locations.len(),
-            "evidence": {"rule": rule.id, "risk": if partial { Risk::Review } else { rule.risk }, "regenerable": rule.regenerable,
+            "evidence": {"rule": rule.id, "category": rule.category, "risk": if partial { Risk::Review } else { rule.risk },
+                         "regenerable": insights::regenerable(rule, first.policy),
                          "source_last_modified": utc(source), "source_age_days": age,
                          "artifacts_last_written": utc(sum.newest), "artifacts_age_days": age_days(sum.newest, reference)},
+            "profile": {"kind": if rule.workspace.is_some() { "build_tree" } else { "cleanup_candidate" },
+                        "io": "unknown", "io_reason": "Allocation and modification metadata do not measure access patterns.",
+                        "regenerable": insights::regenerable(rule, first.policy),
+                        "needs_always_available": rule.workspace.is_some(),
+                        "availability_reason": if rule.workspace.is_some() { "Build tools expect the configured output directory to be reachable." }
+                            else { "Confirm the owning application is idle before clearing these contents." }},
         });
         if recent && self.workspace.is_some() {
+            row["likely_recreated"] = json!(true);
             row["evidence"]["recent_source_activity"] =
                 json!("Recent source changes suggest that the artifacts may be recreated soon.");
         }

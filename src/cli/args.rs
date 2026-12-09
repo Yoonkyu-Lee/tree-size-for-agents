@@ -3,7 +3,7 @@ use globset::{GlobBuilder, GlobMatcher};
 
 use crate::index::Kind;
 use crate::insights::CATEGORIES;
-use crate::job::Backend;
+use crate::job::{Backend, ScanMode};
 use crate::query::Order;
 
 use super::Error;
@@ -12,6 +12,7 @@ pub enum Command {
     Scan {
         backend: Backend,
         wait: bool,
+        mode: ScanMode,
     },
     Status,
     Top {
@@ -38,11 +39,13 @@ pub enum Command {
     Insights {
         category: Option<String>,
         min_size: u64,
+        only: Option<Section>,
     },
     Drives,
     Placement {
         min_size: u64,
         target: Option<String>,
+        only: Option<Section>,
     },
     Diff {
         from: String,
@@ -50,6 +53,34 @@ pub enum Command {
         min_delta: u64,
         limit: usize,
     },
+}
+
+#[derive(Clone, Copy)]
+pub enum Section {
+    Summary,
+    Cleanup,
+    Review,
+    Kept,
+    Observations,
+    Unexplained,
+}
+
+fn section(input: Option<&str>, placement: bool) -> Result<Option<Section>, Error> {
+    input
+        .map(|name| match name {
+            "summary" => Ok(Section::Summary),
+            "cleanup" => Ok(Section::Cleanup),
+            "review" => Ok(Section::Review),
+            "kept" if placement => Ok(Section::Kept),
+            "observations" if placement => Ok(Section::Observations),
+            "unexplained" if !placement => Ok(Section::Unexplained),
+            _ => Err(Error::bad(if placement {
+                "placement --only expects summary, cleanup, review, kept, or observations."
+            } else {
+                "insights --only expects summary, cleanup, review, or unexplained."
+            })),
+        })
+        .transpose()
 }
 
 pub struct Options {
@@ -98,7 +129,7 @@ pub fn parse(args: &[String]) -> Result<Options, Error> {
                 .split_once('=')
                 .map_or((arg.as_str(), None), |(name, val)| (name, Some(val)));
             match name {
-                "--pretty" | "--wait" => {
+                "--pretty" | "--wait" | "--incremental" | "--full" => {
                     if inline.is_some() || !switches.insert(name) {
                         return Err(Error::bad(format!("Unexpected or repeated option {name}.")));
                     }
@@ -106,7 +137,7 @@ pub fn parse(args: &[String]) -> Result<Options, Error> {
                 "--volume" | "--max-bytes" | "--cursor" | "--backend" | "-n" | "--by"
                 | "--kind" | "--depth" | "--min-size" | "--older-than" | "--newer-than"
                 | "--ext" | "--name" | "--category" | "--exclude" | "--target" | "--from"
-                | "--to" | "--min-delta" => {
+                | "--to" | "--min-delta" | "--only" => {
                     let value = inline
                         .or_else(|| {
                             args.next()
@@ -180,15 +211,28 @@ pub fn parse(args: &[String]) -> Result<Options, Error> {
     let fingerprint = hasher.finish();
 
     let command = match *command_name {
-        "scan" => Command::Scan {
-            backend: match named.remove("--backend").unwrap_or("auto") {
-                "auto" => Backend::Auto,
-                "mft" => Backend::Mft,
-                "dir" => Backend::Dir,
-                _ => return Err(Error::bad("--backend expects auto, mft, or dir.")),
-            },
-            wait: switches.remove("--wait"),
-        },
+        "scan" => {
+            let incremental = switches.remove("--incremental");
+            if switches.remove("--full") && incremental {
+                return Err(Error::bad(
+                    "--full and --incremental are mutually exclusive.",
+                ));
+            }
+            Command::Scan {
+                backend: match named.remove("--backend").unwrap_or("auto") {
+                    "auto" => Backend::Auto,
+                    "mft" => Backend::Mft,
+                    "dir" => Backend::Dir,
+                    _ => return Err(Error::bad("--backend expects auto, mft, or dir.")),
+                },
+                wait: switches.remove("--wait"),
+                mode: if incremental {
+                    ScanMode::Incremental
+                } else {
+                    ScanMode::Full
+                },
+            }
+        }
         "status" => Command::Status,
         "top" => Command::Top {
             limit: limit(named.remove("-n"), 20)?,
@@ -241,6 +285,7 @@ pub fn parse(args: &[String]) -> Result<Options, Error> {
                 })
                 .transpose()?,
             min_size: size(named.remove("--min-size").unwrap_or("100MB"))?,
+            only: section(named.remove("--only"), false)?,
         },
         "drives" => Command::Drives,
         "placement" => {
@@ -251,6 +296,7 @@ pub fn parse(args: &[String]) -> Result<Options, Error> {
             Command::Placement {
                 min_size: size(named.remove("--min-size").unwrap_or("1GB"))?,
                 target: target.map(|target| format!("{target}:")),
+                only: section(named.remove("--only"), true)?,
             }
         }
         "diff" => Command::Diff {
@@ -441,4 +487,26 @@ fn glob(input: &str) -> Result<GlobMatcher, Error> {
         .build()
         .map(|pattern| pattern.compile_matcher())
         .map_err(|error| Error::bad(format!("Invalid --name glob. {error}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_incremental_flag_selects_incremental_mode() {
+        for (flags, expected) in [
+            (&[][..], ScanMode::Full),
+            (&["--full"][..], ScanMode::Full),
+            (&["--incremental"][..], ScanMode::Incremental),
+        ] {
+            let args: Vec<_> = ["scan", "C:"]
+                .into_iter()
+                .chain(flags.iter().copied())
+                .map(str::to_owned)
+                .collect();
+            let options = parse(&args).unwrap();
+            assert!(matches!(options.command, Command::Scan { mode, .. } if mode == expected));
+        }
+    }
 }

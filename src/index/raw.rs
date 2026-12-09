@@ -1,0 +1,180 @@
+use bytemuck::{bytes_of, cast_slice, pod_read_unaligned, try_cast_slice, Pod, Zeroable};
+use std::io;
+use std::mem::size_of;
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub(crate) struct Record {
+    pub reference: u64,
+    pub logical: u64,
+    pub allocated: u64,
+    pub metadata_clusters: u64,
+    pub created: i64,
+    pub modified: i64,
+    pub first_name: u32,
+    pub names: u32,
+    pub first_extension: u32,
+    pub extensions: u32,
+    pub flags: u32,
+    pub links: u32,
+    pub kind: u32,
+    pub reserved: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub(crate) struct Name {
+    pub parent: u64,
+    pub offset: u32,
+    pub bytes: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub(crate) struct Header {
+    full_started_at: i64,
+    slots: u32,
+    records: u32,
+    names: u32,
+    extensions: u32,
+}
+
+pub(crate) struct Image {
+    pub full_started_at: i64,
+    pub slots: u32,
+    pub records: Vec<Record>,
+    pub names: Vec<Name>,
+    pub extensions: Vec<u64>,
+    pub text: String,
+}
+
+impl Image {
+    pub fn header(&self) -> io::Result<Header> {
+        Ok(Header {
+            full_started_at: self.full_started_at,
+            slots: self.slots,
+            records: count(self.records.len())?,
+            names: count(self.names.len())?,
+            extensions: count(self.extensions.len())?,
+        })
+    }
+
+    pub fn sections<'a>(&'a self, header: &'a Header) -> [&'a [u8]; 5] {
+        [
+            bytes_of(header),
+            cast_slice(&self.records),
+            cast_slice(&self.names),
+            cast_slice(&self.extensions),
+            self.text.as_bytes(),
+        ]
+    }
+
+    pub fn view(&self) -> View<'_> {
+        View {
+            full_started_at: self.full_started_at,
+            slots: self.slots,
+            records: &self.records,
+            names: &self.names,
+            extensions: &self.extensions,
+            text: self.text.as_bytes(),
+        }
+    }
+}
+
+pub(crate) struct View<'a> {
+    pub full_started_at: i64,
+    pub slots: u32,
+    pub records: &'a [Record],
+    names: &'a [Name],
+    extensions: &'a [u64],
+    text: &'a [u8],
+}
+
+impl<'a> View<'a> {
+    pub fn decode(bytes: &'a [u8]) -> io::Result<Self> {
+        let (header, bytes) = bytes
+            .split_at_checked(size_of::<Header>())
+            .ok_or_else(|| invalid("truncated raw MFT header"))?;
+        let header: Header = pod_read_unaligned(header);
+        if header.slots < 6 || header.records > header.slots {
+            return Err(invalid("invalid raw MFT record counts"));
+        }
+        let (records, bytes) = array(bytes, header.records)?;
+        let (names, bytes) = array(bytes, header.names)?;
+        let (extensions, text) = array(bytes, header.extensions)?;
+        Ok(Self {
+            full_started_at: header.full_started_at,
+            slots: header.slots,
+            records,
+            names,
+            extensions,
+            text,
+        })
+    }
+
+    pub fn names(&self, record: &Record) -> io::Result<&'a [Name]> {
+        range(self.names, record.first_name, record.names)
+    }
+
+    pub fn name(&self, index: u32) -> io::Result<&'a Name> {
+        self.names
+            .get(index as usize)
+            .ok_or_else(|| invalid("invalid raw MFT name index"))
+    }
+
+    pub fn text(&self, name: &Name) -> io::Result<&'a str> {
+        std::str::from_utf8(range(self.text, name.offset, name.bytes)?)
+            .map_err(|_| invalid("invalid raw MFT name"))
+    }
+
+    pub fn extensions(&self, record: &Record) -> io::Result<&'a [u64]> {
+        range(self.extensions, record.first_extension, record.extensions)
+    }
+
+    pub fn copy_arenas(&self, slots: u32, updates: usize) -> io::Result<Image> {
+        let mut names = Vec::with_capacity(self.names.len().saturating_add(updates));
+        names.extend_from_slice(self.names);
+        let mut text = String::with_capacity(self.text.len().saturating_add(updates * 32));
+        text.push_str(std::str::from_utf8(self.text).map_err(|_| invalid("invalid raw MFT text"))?);
+        let mut extensions = Vec::with_capacity(self.extensions.len());
+        extensions.extend_from_slice(self.extensions);
+        Ok(Image {
+            full_started_at: self.full_started_at,
+            slots,
+            records: Vec::with_capacity(self.records.len().saturating_add(updates)),
+            names,
+            extensions,
+            text,
+        })
+    }
+}
+
+pub(crate) fn count(value: usize) -> io::Result<u32> {
+    u32::try_from(value).map_err(|_| invalid("raw MFT section is too large"))
+}
+
+fn range<T>(slice: &[T], start: u32, count: u32) -> io::Result<&[T]> {
+    let end = start
+        .checked_add(count)
+        .ok_or_else(|| invalid("raw MFT range overflow"))?;
+    slice
+        .get(start as usize..end as usize)
+        .ok_or_else(|| invalid("invalid raw MFT range"))
+}
+
+fn array<T: Pod>(bytes: &[u8], count: u32) -> io::Result<(&[T], &[u8])> {
+    let size = (count as usize)
+        .checked_mul(size_of::<T>())
+        .ok_or_else(|| invalid("raw MFT array overflow"))?;
+    let (section, tail) = bytes
+        .split_at_checked(size)
+        .ok_or_else(|| invalid("truncated raw MFT array"))?;
+    Ok((
+        try_cast_slice(section).map_err(|_| invalid("misaligned raw MFT array"))?,
+        tail,
+    ))
+}
+
+fn invalid(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}

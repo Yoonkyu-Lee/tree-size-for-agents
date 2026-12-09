@@ -7,10 +7,12 @@ pub(crate) mod mft;
 #[cfg(windows)]
 mod ntfs;
 #[cfg(windows)]
+pub(crate) mod usn;
+#[cfg(windows)]
 pub(crate) mod windows;
 
 #[cfg(windows)]
-use crate::index::{Accounting, Entry, Gap};
+use crate::index::{raw, Accounting, Entry, Gap, IncrementalInfo, UsnCheckpoint};
 
 #[cfg(windows)]
 pub(crate) struct Observations {
@@ -18,4 +20,7 @@ pub(crate) struct Observations {
     pub gaps: Vec<Gap>,
     pub accounting: Option<Accounting>,
     pub stable_file_ids: bool,
+    pub raw: Option<raw::Image>,
+    pub usn: Option<UsnCheckpoint>,
+    pub incremental: Option<IncrementalInfo>,
 }

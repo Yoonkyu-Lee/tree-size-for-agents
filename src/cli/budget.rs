@@ -106,26 +106,38 @@ pub(super) fn reduce_frame(frame: &mut Frame<'_>, level: usize) {
 }
 
 fn reduce_summary(summary: &mut Value, level: usize) {
-    remove(
-        summary,
-        &[
-            "largest_location",
-            "largest_file_location",
-            "largest_cleanup",
-            "largest_review",
-            "project_groups",
-        ],
-    );
+    remove(summary, &["project_groups"]);
     if level >= 2 {
         remove_sizes(summary);
         remove(
             summary,
-            &["target_candidates", "top_findings", "unexplained_top"],
+            &[
+                "target_candidates",
+                "top_findings",
+                "unexplained_top",
+                "largest_location",
+                "largest_file_location",
+                "largest_cleanup",
+                "largest_review",
+            ],
         );
         if let Some(categories) = summary.get_mut("categories").and_then(Value::as_array_mut) {
             categories.sort_by_key(|group| std::cmp::Reverse(group["allocated"].as_u64()));
             for category in categories {
                 remove_sizes(category);
+                if let Some(findings) = category
+                    .get_mut("top_findings")
+                    .and_then(Value::as_array_mut)
+                {
+                    for finding in findings {
+                        remove_sizes(finding);
+                    }
+                }
+            }
+        }
+        if let Some(sections) = summary.get_mut("sections").and_then(Value::as_object_mut) {
+            for section in sections.values_mut() {
+                remove(section, &["command"]);
             }
         }
         if let Some(recommendations) = summary
@@ -137,10 +149,11 @@ fn reduce_summary(summary: &mut Value, level: usize) {
             }
         }
     } else {
-        for section in ["top_findings", "unexplained_top"] {
-            if let Some(rows) = summary.get_mut(section).and_then(Value::as_array_mut) {
-                rows.truncate(1);
-            }
+        if let Some(rows) = summary
+            .get_mut("top_findings")
+            .and_then(Value::as_array_mut)
+        {
+            rows.truncate(1);
         }
     }
     if level == 3 {
@@ -208,6 +221,18 @@ pub(super) fn reduce_row(section: &str, row: &mut Value, level: usize) {
                 }
             }
             remove(row, &["alternatives", "profile"]);
+            if let Some(plan) = row.get_mut("if_yes") {
+                if let Some(target) = plan.get_mut("target") {
+                    retain(target, &["letter", "volume_guid", "free"]);
+                }
+                if level >= 2 {
+                    remove_sizes(plan);
+                    if let Some(method) = plan.get_mut("method") {
+                        retain(method, &["id"]);
+                    }
+                    remove(plan, &["blocked_reason"]);
+                }
+            }
         }
         "observations" => remove(row, &["detail"]),
         _ => {}

@@ -132,6 +132,25 @@ do = "Open Docker Desktop Settings > Resources > Advanced and change Disk image 
 verify = "Restart Docker Desktop and check images, containers and named volumes."
 
 [[method]]
+id = "cargo-target-dir"
+product = "Cargo"
+versions = "Cargo releases supporting CARGO_TARGET_DIR"
+backend = "Verified Cargo-generated output with manifests on a continuously available target"
+docs = "https://doc.rust-lang.org/cargo/reference/environment-variables.html#environment-variables-cargo-reads"
+undo = ["Restore the previous CARGO_TARGET_DIR setting in each shell, IDE and build runner."]
+preconditions = ["Use a separate, absolute target directory per workspace on the verified destination.", "Confirm the effective Cargo target dir for each manifest and that the destination can remain connected during builds.", "Verify representative build performance on the intended device."]
+
+[[method.steps]]
+do = "Set CARGO_TARGET_DIR for the workspace's intended build environment."
+
+[[method.steps]]
+do = "Build and test the project with the new setting."
+verify = "Confirm Cargo metadata and build output identify the new target and all build clients use it."
+
+[[method.steps]]
+do = "After verification, get separate approval to clean the previous generated target."
+
+[[method]]
 id = "cargo-home"
 product = "Cargo"
 versions = "Cargo releases supporting CARGO_HOME"

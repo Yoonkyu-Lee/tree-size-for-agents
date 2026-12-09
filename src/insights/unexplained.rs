@@ -15,8 +15,10 @@ pub struct Unexplained {
 
 impl Unexplained {
     pub fn json(&self, index: &dyn Index) -> Value {
+        let path = index.path(self.stat.id);
         let mut value = json!({
-            "path": index.path(self.stat.id),
+            "id": crate::query::presentation::item_id("unexplained", path.to_ascii_lowercase()),
+            "path": path,
             "allocated": self.allocated,
             "allocated_h": human(self.allocated),
             "scope_allocated": self.stat.allocated,

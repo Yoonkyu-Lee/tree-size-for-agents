@@ -117,16 +117,7 @@ impl<'a> Segment<'a> {
 
 fn fixup(bytes: &mut [u8]) -> io::Result<()> {
     const STRIDE: usize = 512;
-    let offset = u16_at(bytes, 4)? as usize;
-    let count = u16_at(bytes, 6)? as usize;
-    if bytes.len() % STRIDE != 0
-        || offset < 8
-        || count != bytes.len() / STRIDE + 1
-        || offset + count * 2 > STRIDE - 2
-    {
-        return Err(invalid("invalid update sequence array"));
-    }
-    let marker = u16_at(bytes, offset)?;
+    let (offset, count, marker) = update_sequence(bytes)?;
     for index in 1..count {
         let tail = index * STRIDE - 2;
         if u16_at(bytes, tail)? != marker {
@@ -137,6 +128,44 @@ fn fixup(bytes: &mut [u8]) -> io::Result<()> {
         let tail = index * STRIDE - 2;
         let replacement = u16_at(bytes, offset + index * 2)?;
         bytes[tail..tail + 2].copy_from_slice(&replacement.to_le_bytes());
+    }
+    Ok(())
+}
+
+fn update_sequence(bytes: &[u8]) -> io::Result<(usize, usize, u16)> {
+    const STRIDE: usize = 512;
+    let offset = u16_at(bytes, 4)? as usize;
+    let count = u16_at(bytes, 6)? as usize;
+    if bytes.len() % STRIDE != 0
+        || offset < 8
+        || count != bytes.len() / STRIDE + 1
+        || offset + count * 2 > STRIDE - 2
+    {
+        return Err(invalid("invalid update sequence array"));
+    }
+    Ok((offset, count, u16_at(bytes, offset)?))
+}
+
+pub(super) fn prepare_kernel_record(bytes: &mut [u8]) -> io::Result<()> {
+    let (offset, count, marker) = update_sequence(bytes)?;
+    let mut marked = true;
+    let mut restored = true;
+    for index in 1..count {
+        let tail = u16_at(bytes, index * 512 - 2)?;
+        marked &= tail == marker;
+        restored &= tail == u16_at(bytes, offset + index * 2)?;
+    }
+    if marked {
+        return Ok(());
+    }
+    if !restored {
+        return Err(invalid("unrecognized kernel update sequence"));
+    }
+    // Restore the markers for the shared parser if the kernel supplied the
+    // sector tails after applying the fixups.
+    for index in 1..count {
+        let tail = index * 512 - 2;
+        bytes[tail..tail + 2].copy_from_slice(&marker.to_le_bytes());
     }
     Ok(())
 }

@@ -37,6 +37,33 @@ pub fn media_name(media: Media) -> &'static str {
     }
 }
 
+pub(super) fn suitability(drive: &Drive) -> String {
+    let media = match drive.media {
+        Media::Ssd => "SSD",
+        Media::Hdd => "HDD",
+        Media::Unknown => "unknown media",
+    };
+    let mut facts = format!(
+        "{} {media}, {}",
+        drive.bus,
+        if drive.detachable {
+            "detachable"
+        } else {
+            "fixed"
+        }
+    );
+    if let Some(rpm) = drive.rotation_rpm.filter(|&rpm| rpm != 0) {
+        facts.push_str(&format!(", {rpm} rpm"));
+    }
+    if drive.media == Media::Hdd {
+        facts.push_str(": suited to cold or sequentially read data; prefer SSD for programs, build trees and active disk images");
+    }
+    if drive.detachable {
+        facts.push_str(". Requires a connection for access");
+    }
+    facts
+}
+
 pub fn target_identity(drives: &[Drive]) -> u64 {
     let mut values: Vec<_> = drives
         .iter()

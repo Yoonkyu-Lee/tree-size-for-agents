@@ -40,6 +40,11 @@ impl IndexBuilder {
         }
     }
 
+    pub(crate) fn reserve(&mut self, nodes: usize, name_bytes: usize) {
+        self.nodes.reserve_exact(nodes);
+        self.names.reserve_exact(name_bytes);
+    }
+
     /// Append a path and return its ID.
     pub fn push(&mut self, entry: Entry) -> Result<NodeId, String> {
         let id = u32::try_from(self.nodes.len()).map_err(|_| "too many nodes")?;
@@ -80,7 +85,25 @@ impl IndexBuilder {
     }
 
     /// Validate the tree, aggregate directory statistics, and freeze the snapshot.
-    pub fn build(mut self) -> Result<MemoryIndex, String> {
+    pub fn build(self) -> Result<MemoryIndex, String> {
+        self.finish(None)
+    }
+
+    /// The MFT scanner emits each path from the corresponding occupied slot.
+    pub(crate) fn build_from_mft(self, slots: u32) -> Result<MemoryIndex, String> {
+        let mut paths = vec![0u8; slots as usize];
+        for node in &self.nodes {
+            if node.kind() == Kind::File {
+                let count = paths
+                    .get_mut(mft_slot(node.file_id))
+                    .ok_or("file ID outside MFT")?;
+                *count = (*count + 1).min(2);
+            }
+        }
+        self.finish(Some(paths))
+    }
+
+    fn finish(mut self, mft_paths: Option<Vec<u8>>) -> Result<MemoryIndex, String> {
         let root = self.link_parents()?;
         let children = self.sorted_children();
         let (order, depth) = traversal(&self.nodes, &children, root)?;
@@ -106,7 +129,7 @@ impl IndexBuilder {
         }
         drop(heavy);
 
-        let groups = self.aggregate(&order, &depth, &heads)?;
+        let groups = self.aggregate(&order, &depth, &heads, mft_paths.as_deref())?;
         self.meta.nodes = self.nodes.len() as u64;
         Ok(MemoryIndex {
             meta: self.meta,
@@ -160,11 +183,24 @@ impl IndexBuilder {
                 parent.child_len += 1;
             }
         }
-        for node in &self.nodes {
-            children[node.children()].sort_unstable_by(|&a, &b| {
-                let a = &self.names[self.nodes[a as usize].names()];
-                let b = &self.names[self.nodes[b as usize].names()];
-                compare_names(a, b).then_with(|| a.cmp(b))
+        let workers = if self.nodes.len() >= 100_000 {
+            std::thread::available_parallelism().map_or(1, |count| count.get().min(4))
+        } else {
+            1
+        };
+        if workers == 1 {
+            sort_children(&mut children, &self.nodes, &self.nodes, &self.names);
+        } else {
+            let nodes = &self.nodes;
+            let names = &self.names;
+            std::thread::scope(|scope| {
+                let mut remaining = children.as_mut_slice();
+                for group in nodes.chunks(nodes.len().div_ceil(workers)) {
+                    let len: usize = group.iter().map(|node| node.child_len as usize).sum();
+                    let (part, rest) = remaining.split_at_mut(len);
+                    remaining = rest;
+                    scope.spawn(move || sort_children(part, group, nodes, names));
+                }
             });
         }
         children
@@ -175,6 +211,7 @@ impl IndexBuilder {
         order: &[NodeId],
         depth: &[u32],
         heads: &[NodeId],
+        mft_paths: Option<&[u8]>,
     ) -> Result<Vec<NodeId>, String> {
         let mut files: HashMap<u64, FileGroup> = HashMap::new();
         let mut duplicates = vec![(0u64, 0u64); self.nodes.len()];
@@ -183,6 +220,12 @@ impl IndexBuilder {
         for &id in order {
             let node = self.nodes[id as usize];
             if node.kind() != Kind::File {
+                continue;
+            }
+            if mft_paths.is_some_and(|paths| paths[mft_slot(node.file_id)] == 1) {
+                if node.links == 1 {
+                    self.nodes[id as usize].reclaimable = node.allocated;
+                }
                 continue;
             }
             let file = files.entry(node.file_id).or_insert(FileGroup {
@@ -275,6 +318,22 @@ impl IndexBuilder {
             }
         }
         Ok(groups)
+    }
+}
+
+fn mft_slot(file_id: u64) -> usize {
+    (file_id & 0x0000_ffff_ffff_ffff) as usize
+}
+
+fn sort_children(children: &mut [NodeId], group: &[Node], nodes: &[Node], names: &str) {
+    let base = group.first().map_or(0, |node| node.child_start as usize);
+    for node in group {
+        let range = node.children();
+        children[range.start - base..range.end - base].sort_unstable_by(|&a, &b| {
+            let a = &names[nodes[a as usize].names()];
+            let b = &names[nodes[b as usize].names()];
+            compare_names(a, b).then_with(|| a.cmp(b))
+        });
     }
 }
 

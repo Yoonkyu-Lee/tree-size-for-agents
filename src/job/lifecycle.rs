@@ -1,7 +1,7 @@
 use super::storage::{valid_id, volume_key, Store};
 use super::worker_process;
-use super::{retention, Backend, JobError, Phase, SnapshotInfo, Status, Ticket};
-use crate::index::{snapshot, Index, IndexBuilder, MemoryIndex, Meta};
+use super::{retention, Backend, JobError, Phase, ScanMode, SnapshotInfo, Status, Ticket};
+use crate::index::{snapshot, IncrementalInfo, Index, IndexBuilder, MemoryIndex, Meta};
 use crate::scan::{dir, mft, windows as win, Observations};
 use serde::{Deserialize, Serialize};
 use std::io;
@@ -37,6 +37,24 @@ struct State {
     elapsed_ms: u64,
     entries_seen: u64,
     progress: Option<f32>,
+    #[serde(default)]
+    mode: ScanMode,
+    #[serde(default)]
+    incremental_fallback: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    incremental_profile: Option<IncrementalProfile>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct IncrementalProfile {
+    base_open_ms: u64,
+    unpack_ms: u64,
+    journal_ms: u64,
+    resolve_ms: u64,
+    assemble_ms: u64,
+    build_ms: u64,
+    publish_ms: u64,
+    slots_read: usize,
 }
 
 impl State {
@@ -45,7 +63,7 @@ impl State {
     }
 }
 
-pub(super) fn start(volume: &str, backend: Backend) -> Result<Ticket, JobError> {
+pub(super) fn start(volume: &str, backend: Backend, mode: ScanMode) -> Result<Ticket, JobError> {
     let key = volume_key(volume)?;
     let volume = format!("{key}:");
     if scan_excluded(&volume).map_err(JobError::Io)? {
@@ -87,6 +105,9 @@ pub(super) fn start(volume: &str, backend: Backend) -> Result<Ticket, JobError> 
                 elapsed_ms: 0,
                 entries_seen: 0,
                 progress: None,
+                mode,
+                incremental_fallback: None,
+                incremental_profile: None,
             },
         )
     })();
@@ -125,6 +146,7 @@ fn status_for(volume: String, key: char, volume_guid: &str) -> Result<Status, Jo
         progress: None,
         latest_snapshot_id: None,
         latest_snapshot_at: None,
+        incremental_fallback: None,
     };
     let store = match Store::open(key, false) {
         Ok(store) => store,
@@ -156,6 +178,7 @@ fn status_for(volume: String, key: char, volume_guid: &str) -> Result<Status, Jo
         result.elapsed_ms = state.elapsed_ms;
         result.entries_seen = state.entries_seen;
         result.progress = state.progress;
+        result.incremental_fallback = state.incremental_fallback;
         if matches!(result.phase, Phase::Building | Phase::Scanning) {
             result.elapsed_ms = result
                 .elapsed_ms
@@ -331,32 +354,61 @@ fn execute(store: &Store, volume: &str, backend: Backend, state: &mut State) -> 
     check_volume(volume, &state.volume_guid)?;
     let start = Instant::now();
     let mut last = start;
-    let (obs, backend, _) = collect(volume, backend, |backend, entries, progress| {
-        state.entries_seen = entries;
-        state.progress = progress;
-        let name = backend_name(backend);
-        if state.backend.as_deref() != Some(name) || last.elapsed() >= Duration::from_millis(500) {
-            last = Instant::now();
-            state.backend = Some(name.into());
-            state.elapsed_ms = start.elapsed().as_millis() as u64;
-            let _ = save_current(store, state);
+    let incremental = if state.mode == ScanMode::Incremental {
+        match try_incremental(store, volume, &state.volume_guid, backend) {
+            Ok((observations, profile)) => {
+                state.incremental_profile = Some(profile);
+                Some(observations)
+            }
+            Err(reason) => {
+                state.incremental_fallback = Some(reason);
+                save_current(store, state)?;
+                None
+            }
         }
-    })?;
+    } else {
+        None
+    };
+    let (mut obs, backend) = if let Some(observations) = incremental {
+        (observations, Backend::Mft)
+    } else {
+        let (obs, backend, _) = collect(volume, backend, |backend, entries, progress| {
+            state.entries_seen = entries;
+            state.progress = progress;
+            let name = backend_name(backend);
+            if state.backend.as_deref() != Some(name)
+                || last.elapsed() >= Duration::from_millis(500)
+            {
+                last = Instant::now();
+                state.backend = Some(name.into());
+                state.elapsed_ms = start.elapsed().as_millis() as u64;
+                let _ = save_current(store, state);
+            }
+        })?;
+        (obs, backend)
+    };
     state.backend = Some(backend_name(backend).into());
     state.phase = Phase::Building;
     state.entries_seen = obs.entries.len() as u64;
     state.elapsed_ms = start.elapsed().as_millis() as u64;
     save_current(store, state)?;
     check_volume(volume, &state.volume_guid)?;
-    let index = build(
+    let build_start = Instant::now();
+    let raw = obs.raw.take();
+    let index = build_index(
         obs,
         volume,
         &state.volume_guid,
         backend,
         &state.id,
         state.started_at,
+        raw.as_ref(),
     )?;
-    let staged = store.stage_snapshot(&index, &state.id)?;
+    if let Some(profile) = &mut state.incremental_profile {
+        profile.build_ms = ms(build_start.elapsed());
+    }
+    let publish_start = Instant::now();
+    let staged = store.stage_snapshot(&index, &state.id, raw.as_ref())?;
     let commit = (|| {
         let _lock = store.lock()?;
         check_current(store, state)?;
@@ -367,8 +419,92 @@ fn execute(store: &Store, volume: &str, backend: Backend, state: &mut State) -> 
         store.discard_staged(staged);
         return Err(error);
     }
+    if let Some(profile) = &mut state.incremental_profile {
+        profile.publish_ms = ms(publish_start.elapsed());
+    }
     state.elapsed_ms = start.elapsed().as_millis() as u64;
     Ok(())
+}
+
+// C: sampled lookups took about 0.34 s for 2048 records and 0.64 s for 4096.
+const INCREMENTAL_RECORD_LIMIT: usize = 2048;
+
+fn try_incremental(
+    store: &Store,
+    volume: &str,
+    guid: &str,
+    backend: Backend,
+) -> Result<(Observations, IncrementalProfile), String> {
+    if backend == Backend::Dir {
+        return Err("backend_not_mft".into());
+    }
+    let base_open = Instant::now();
+    let baseline = store
+        .incremental_base(guid)
+        .map_err(|error| format!("incremental_baseline_open_failed: {error}"))?
+        .ok_or("incremental_baseline_missing")?;
+    let meta = baseline.meta();
+    if !same_guid(&meta.volume_guid, guid)
+        || meta.backend != "mft"
+        || !meta.stable_file_ids
+        || !meta.gaps.is_empty()
+    {
+        return Err("incremental_baseline_incomplete".into());
+    }
+    let image = baseline
+        .raw()
+        .map_err(|error| format!("incremental_baseline_invalid: {error}"))?
+        .ok_or("incremental_baseline_format_unsupported")?;
+    let checkpoint = meta.usn.as_ref().ok_or("incremental_checkpoint_missing")?;
+    let chain = meta
+        .incremental
+        .as_ref()
+        .map_or(0, |info| info.chain_length);
+    if chain >= 24 {
+        return Err("incremental_chain_limit".into());
+    }
+    if !(0..86_400).contains(&now().saturating_sub(image.full_started_at)) {
+        return Err("incremental_full_scan_due".into());
+    }
+    // NTFS internal allocations can change without a normal file
+    // notification. This includes the journal's own sparse data stream.
+    let mut pending: Vec<_> = baseline
+        .resolve(&format!("{volume}\\$Extend"))
+        .into_iter()
+        .collect();
+    let mut metadata_refs = Vec::new();
+    while let Some(id) = pending.pop() {
+        metadata_refs.push(baseline.stat(id).file_id);
+        pending.extend_from_slice(baseline.children(id));
+    }
+    let base_open_ms = ms(base_open.elapsed());
+    let (mut observations, changed_records, stages) = mft::incremental(
+        volume,
+        checkpoint,
+        &image,
+        &metadata_refs,
+        INCREMENTAL_RECORD_LIMIT,
+    )?;
+    observations.incremental = Some(IncrementalInfo {
+        base_snapshot_id: meta.snapshot_id.clone(),
+        changed_records,
+        chain_length: chain + 1,
+    });
+    let profile = IncrementalProfile {
+        base_open_ms,
+        unpack_ms: ms(stages.unpack),
+        journal_ms: ms(stages.journal),
+        resolve_ms: ms(stages.resolve),
+        assemble_ms: ms(stages.assemble),
+        build_ms: 0,
+        publish_ms: 0,
+        slots_read: stages.slots_read,
+    };
+    Ok((observations, profile))
+}
+
+fn ms(value: Duration) -> u64 {
+    value.as_millis() as u64
 }
 
 fn check_volume(volume: &str, expected: &str) -> io::Result<()> {
@@ -418,6 +554,7 @@ fn collect(
     Ok((obs, Backend::Dir, Some(cost)))
 }
 
+#[cfg(test)]
 fn build(
     obs: Observations,
     volume: &str,
@@ -425,6 +562,18 @@ fn build(
     backend: Backend,
     id: &str,
     started_at: i64,
+) -> io::Result<MemoryIndex> {
+    build_index(obs, volume, volume_guid, backend, id, started_at, None)
+}
+
+fn build_index(
+    obs: Observations,
+    volume: &str,
+    volume_guid: &str,
+    backend: Backend,
+    id: &str,
+    started_at: i64,
+    raw: Option<&crate::index::raw::Image>,
 ) -> io::Result<MemoryIndex> {
     let (volume_size, volume_free) = win::volume_usage(volume)?;
     let mut builder = IndexBuilder::new(Meta {
@@ -439,12 +588,20 @@ fn build(
         volume_size,
         volume_free,
         accounting: obs.accounting,
+        usn: obs.usn,
+        incremental: obs.incremental,
         gaps: obs.gaps,
     });
+    builder.reserve(obs.entries.len(), raw.map_or(0, |image| image.text.len()));
     for entry in obs.entries {
         builder.push(entry).map_err(io::Error::other)?;
     }
-    builder.build().map_err(io::Error::other)
+    if let Some(image) = raw {
+        builder.build_from_mft(image.slots)
+    } else {
+        builder.build()
+    }
+    .map_err(io::Error::other)
 }
 
 fn alive(pid: u32, birth: u64) -> bool {
@@ -558,6 +715,8 @@ mod tests {
                 non_data_metadata_bytes: 256,
                 observed_at: 2,
             }),
+            usn: None,
+            incremental: None,
             gaps: Vec::new(),
         });
         for (parent, name, kind, size) in [
@@ -595,6 +754,93 @@ mod tests {
         );
         let latest = select_snapshot(&store, "D:", VOLUME_A, 0).unwrap().unwrap();
         assert_eq!(latest.meta().accounting, index.meta().accounting);
+    }
+
+    #[test]
+    fn stopping_before_rename_preserves_the_published_usn_checkpoint() {
+        use crate::index::{raw, Entry, UsnCheckpoint};
+
+        let store = Store::test_store().unwrap();
+        let _lock = store.lock().unwrap();
+        let make_index = |id: &str, next_usn| {
+            let mut builder = IndexBuilder::new(Meta {
+                snapshot_id: id.into(),
+                volume: "D:".into(),
+                volume_guid: VOLUME_A.into(),
+                backend: "mft".into(),
+                stable_file_ids: true,
+                started_at: 1,
+                finished_at: 2,
+                nodes: 0,
+                volume_size: 2048,
+                volume_free: 1024,
+                accounting: None,
+                gaps: Vec::new(),
+                usn: Some(UsnCheckpoint {
+                    journal_id: 7,
+                    next_usn,
+                }),
+                incremental: None,
+            });
+            builder
+                .push(Entry {
+                    parent: None,
+                    name: "D:".into(),
+                    kind: Kind::Dir,
+                    flags: 0,
+                    logical: 0,
+                    allocated: 0,
+                    created: 0,
+                    modified: 0,
+                    file_id: 5,
+                    links: 1,
+                })
+                .unwrap();
+            builder.build().unwrap()
+        };
+        let raw = raw::Image {
+            full_started_at: 1,
+            slots: 6,
+            records: vec![raw::Record {
+                reference: 5,
+                logical: 0,
+                allocated: 0,
+                metadata_clusters: 0,
+                created: 0,
+                modified: 0,
+                first_name: 0,
+                names: 0,
+                first_extension: 0,
+                extensions: 0,
+                flags: 0,
+                links: 1,
+                kind: 1,
+                reserved: 0,
+            }],
+            names: Vec::new(),
+            extensions: Vec::new(),
+            text: String::new(),
+        };
+        let prior_id = format!("{:032x}", 1);
+        let next_id = format!("{:032x}", 2);
+        let prior = store
+            .stage_snapshot(&make_index(&prior_id, 100), &prior_id, Some(&raw))
+            .unwrap();
+        let prior_path = store.commit_snapshot(&prior, &prior_id).unwrap();
+        drop(prior);
+        let prior_bytes = fs::read(&prior_path).unwrap();
+        let unpublished = store
+            .stage_snapshot(&make_index(&next_id, 200), &next_id, Some(&raw))
+            .unwrap();
+        drop(unpublished);
+
+        let reopened = store.incremental_base(VOLUME_A).unwrap().unwrap();
+        assert_eq!(reopened.meta().snapshot_id, prior_id);
+        assert_eq!(reopened.meta().usn.as_ref().unwrap().next_usn, 100);
+        assert_eq!(reopened.raw().unwrap().unwrap().records[0].reference, 5);
+        assert_eq!(fs::read(&prior_path).unwrap(), prior_bytes);
+        assert_eq!(store.snapshots().unwrap(), vec![prior_path]);
+        fs::remove_file(store.test_path().join(format!("{next_id}.snapshot.tmp"))).unwrap();
     }
 
     #[test]
@@ -771,6 +1017,101 @@ mod tests {
         }
         assert!(checked > 0, "no comparable files on the D: fixtures");
         eprintln!("D: root and {checked} files agree on native directory and MFT IDs");
+    }
+
+    #[test]
+    #[ignore = "measures read-only live C: MFT lookup cost across different batch sizes"]
+    fn profile_incremental_c_lookup() {
+        let volume = "C:";
+        assert!(!scan_excluded(volume).unwrap());
+        let guid = win::volume_guid(volume).unwrap();
+        let store = Store::open('C', false).unwrap();
+        let baseline = store.incremental_base(&guid).unwrap().unwrap();
+        let raw = baseline.raw().unwrap().unwrap();
+        mft::profile_live_records(volume, &raw, &[256, 1024, 2048, 4096]);
+    }
+
+    #[test]
+    #[ignore = "attributes allocation differences from the last incremental/full C: pair to observed USN file references"]
+    fn audit_last_incremental_full_c_pair() {
+        let guid = win::volume_guid("C:").unwrap();
+        let store = Store::open('C', false).unwrap();
+        let snapshots = store.catalog(&guid).unwrap();
+        let open = |path: &std::path::Path| {
+            let marker = store.marker(path);
+            snapshot::Snapshot::open_verified(path, true, marker.as_ref()).unwrap()
+        };
+        let full = open(&snapshots[0].0);
+        let incremental = open(&snapshots[1].0);
+        assert!(full.meta().incremental.is_none() && incremental.meta().incremental.is_some());
+        mft::audit_live_allocation_changes(
+            "C:", &incremental.raw().unwrap().unwrap(), &full.raw().unwrap().unwrap(),
+            incremental.meta().usn.as_ref().unwrap(), full.meta().usn.as_ref().unwrap(),
+        ).unwrap();
+    }
+
+    #[test]
+    #[ignore = "compares fresh cached top queries on retained V2 and V3 C: snapshots"]
+    fn profile_top_before_and_after_raw_section() {
+        let guid = win::volume_guid("C:").unwrap();
+        let store = Store::open('C', false).unwrap();
+        const PROBE_ID: &str = "TSA_W1_TOP_ID";
+        if let Ok(id) = std::env::var(PROBE_ID) {
+            let index = open_id(&store, "C:", &guid, &id).unwrap();
+            let mut rows: Vec<_> = index
+                .children(index.root())
+                .iter()
+                .map(|&id| index.stat(id))
+                .collect();
+            rows.sort_unstable_by_key(|stat| std::cmp::Reverse(stat.allocated));
+            std::hint::black_box(
+                rows.iter()
+                    .take(20)
+                    .map(|row| index.name(row.id))
+                    .collect::<Vec<_>>(),
+            );
+            return;
+        }
+        let mut samples = [None, None];
+        for (path, meta) in store.catalog(&guid).unwrap() {
+            let marker = store.marker(&path);
+            let index = snapshot::Snapshot::open_verified(&path, true, marker.as_ref()).unwrap();
+            if index.meta().backend == "mft" {
+                let kind = usize::from(index.raw().unwrap().is_some());
+                if samples[kind].is_none() {
+                    samples[kind] = Some((meta.id, fs::metadata(&path).unwrap().len()));
+                }
+            }
+        }
+        for (kind, sample) in samples.into_iter().enumerate() {
+            let Some((id, bytes)) = sample else {
+                eprintln!("no retained MFT snapshot with raw={}", kind == 1);
+                continue;
+            };
+            let mut times = Vec::new();
+            for _ in 0..5 {
+                let start = Instant::now();
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "job::lifecycle::tests::profile_top_before_and_after_raw_section",
+                        "--ignored",
+                    ])
+                    .env(PROBE_ID, &id)
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&output.stdout)
+                );
+                times.push(start.elapsed().as_secs_f64() * 1000.0);
+            }
+            eprintln!(
+                "raw={} snapshot_bytes={bytes} fresh_top_ms={times:.2?}",
+                kind == 1
+            );
+        }
     }
 
     #[test]

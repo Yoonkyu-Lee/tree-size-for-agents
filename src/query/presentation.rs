@@ -11,6 +11,12 @@ pub fn now() -> i64 {
         .map_or(0, |elapsed| elapsed.as_secs() as i64)
 }
 
+pub(crate) fn item_id(namespace: &str, key: impl Hash) -> String {
+    let mut hash = xxhash_rust::xxh3::Xxh3::new();
+    (namespace, key).hash(&mut hash);
+    format!("{:016x}", hash.finish())
+}
+
 pub fn utc(seconds: i64) -> Option<String> {
     (seconds != 0)
         .then(|| DateTime::from_timestamp(seconds, 0))
@@ -73,3 +79,4 @@ pub fn stat_json(stat: Stat, reference: i64) -> Value {
     }
     value
 }
+use std::hash::{Hash, Hasher};

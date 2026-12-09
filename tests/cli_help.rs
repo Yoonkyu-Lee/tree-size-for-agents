@@ -16,6 +16,7 @@ fn help_aliases_provide_the_same_small_plain_text_guide() {
         for fragment in [
             "tsa drives",
             "tsa scan",
+            "--full|--incremental",
             "tsa status",
             "tsa insights",
             "tsa placement",
@@ -31,6 +32,11 @@ fn help_aliases_provide_the_same_small_plain_text_guide() {
             "Ask the user each question",
             "deletes nothing",
             "Get user approval",
+            "<evidence_id>#<item id>",
+            "--category",
+            "--only",
+            "--max-bytes 16000",
+            "--older-than 90d",
         ] {
             assert!(guide.contains(fragment), "{fragment}");
         }
@@ -58,6 +64,33 @@ fn help_aliases_provide_the_same_small_plain_text_guide() {
             "{detail}"
         );
         assert!(detail.contains("data."), "{detail}");
+    }
+}
+
+#[test]
+fn scan_mode_flags_are_mutually_exclusive_and_scan_only() {
+    let cases: &[(&[&str], &str)] = &[
+        (
+            &["scan", "C:", "--full", "--incremental"],
+            "mutually exclusive",
+        ),
+        (&["status", "C:", "--incremental"], "unavailable for status"),
+        (&["status", "C:", "--full"], "unavailable for status"),
+    ];
+    for (args, expected) in cases {
+        let output = Command::new(env!("CARGO_BIN_EXE_tsa"))
+            .args(*args)
+            .args(["--exclude", "C:", "--exclude", "E:"])
+            .env("TSA_NO_JOURNAL", "1")
+            .output()
+            .unwrap();
+        let answer: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(output.status.code(), Some(2), "{answer}");
+        assert_eq!(answer["error"]["code"], "BAD_ARGS");
+        assert!(answer["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains(expected));
     }
 }
 

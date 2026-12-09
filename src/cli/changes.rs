@@ -227,6 +227,8 @@ mod tests {
             volume_size: 500 << 30,
             volume_free: (100 << 30) - u64::from(change) * 4096,
             accounting: None,
+            usn: None,
+            incremental: None,
             gaps: Vec::new(),
         });
         let mut push = |parent, name: &str, file_id, kind, allocated| {

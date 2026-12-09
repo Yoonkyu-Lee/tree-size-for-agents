@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 
 use crate::index::{flags, Index, Kind, NodeId, Stat};
 use crate::query::presentation::{age_days, human, utc};
-use crate::query::{children_stats, is_within};
+use crate::query::{children_stats, extension, is_within};
 
 use super::host::{Host, InstalledApp};
 
@@ -60,6 +60,89 @@ pub(super) fn owner<'a>(
     }
 }
 
+pub(super) fn review_context(
+    index: &dyn Index,
+    root: Stat,
+    exclusions: &[NodeId],
+    installed: &BTreeMap<NodeId, Vec<&InstalledApp>>,
+    reference: i64,
+    evidence: &mut Value,
+) -> Option<String> {
+    let mut counts = BTreeMap::<String, u64>::new();
+    let mut oldest = None::<i64>;
+    let mut newest = 0;
+    let mut files = 0;
+    let mut pending = vec![root];
+    while let Some(stat) = pending.pop() {
+        if exclusions.contains(&stat.id) {
+            continue;
+        }
+        if stat.kind == Kind::Dir {
+            pending.extend(children_stats(index, stat.id));
+        } else if stat.kind == Kind::File {
+            *counts
+                .entry(extension(index.name(stat.id)).to_ascii_lowercase())
+                .or_default() += 1;
+            files += 1;
+            if stat.modified != 0 {
+                oldest = Some(oldest.map_or(stat.modified, |old| old.min(stat.modified)));
+                newest = newest.max(stat.modified);
+            }
+        }
+    }
+    let fraction = |count| if files == 0 { 0 } else { count * 100 / files };
+    let archives = counts
+        .iter()
+        .filter(|(ext, _)| {
+            ["tar", "gz", "zip", "rar", "7z", "xz", "tgz", "zst", "bz2"].contains(&ext.as_str())
+        })
+        .map(|(_, &count)| count)
+        .sum::<u64>();
+    let installers = ["msi", "msix", "iso", "cab"]
+        .iter()
+        .filter_map(|ext| counts.get(*ext))
+        .sum::<u64>();
+    let mut ranked: Vec<_> = counts.into_iter().collect();
+    ranked.sort_unstable_by_key(|(name, count)| (std::cmp::Reverse(*count), name.clone()));
+    let extensions = ranked
+        .iter()
+        .filter(|(ext, _)| !ext.is_empty())
+        .take(3)
+        .map(|(ext, _)| ext.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    evidence["file_count"] = json!(files);
+    evidence["top_extensions"] = json!(ranked
+        .iter()
+        .take(3)
+        .map(|(ext, count)| json!({
+            "extension": ext, "files": count, "share_of_files_percent": fraction(*count)
+        }))
+        .collect::<Vec<_>>());
+    evidence["oldest_modified_age_days"] = json!(oldest.and_then(|time| age_days(time, reference)));
+    evidence["newest_modified_age_days"] = json!(age_days(newest, reference));
+    if evidence.get("project_markers").is_none() {
+        evidence["project_markers"] = json!(project_markers(index, root.id));
+    }
+    evidence["installed_products"] = json!(owner(index, installed, root)
+        .map(|(_, apps)| apps.iter().map(|app| &app.name).collect::<Vec<_>>())
+        .unwrap_or_default());
+    if evidence.get("policy").is_some() || evidence.get("registered_known_folder").is_some() {
+        None
+    } else if fraction(archives) >= 50 {
+        Some(format!("Most files are archives. Common extensions: {extensions}. Can they be stored offline after verifying a copy?"))
+    } else if fraction(installers) >= 50 {
+        Some(format!("Most files look like installation packages. Common extensions: {extensions}. Can they be stored offline between installs?"))
+    } else if age_days(newest, reference).is_some_and(|days| days > 90) {
+        Some(
+            "No files here were modified in the last 90 days. Can this data be stored offline?"
+                .to_owned(),
+        )
+    } else {
+        None
+    }
+}
+
 pub(super) fn list(
     index: &dyn Index,
     scope: NodeId,
@@ -81,17 +164,38 @@ pub(super) fn list(
             let name = index.name(stat.id);
             let parent = stat.parent;
             if stat.id != root {
+                if relevant_profiles.contains(&stat.id) {
+                    let mut folders: Vec<_> = children_stats(index, stat.id)
+                        .filter(|child| {
+                            child.kind == Kind::Dir
+                                && child.allocated != 0
+                                && !standard_profile(index.name(child.id))
+                        })
+                        .collect();
+                    folders.sort_unstable_by_key(|child| {
+                        (std::cmp::Reverse(child.allocated), child.id)
+                    });
+                    rows.push(observation(index, stat, reference, "user_profile", json!({
+                        "profile": name, "newest_modified_age_days": age_days(stat.newest, reference),
+                        "largest_nonstandard_folders": folders.iter().take(3).map(|child| json!({
+                            "path": index.path(child.id), "allocated": child.allocated,
+                            "allocated_h": human(child.allocated), "newest_modified_age_days": age_days(child.newest, reference),
+                        })).collect::<Vec<_>>(),
+                    })));
+                }
                 let markers = project_markers(index, stat.id);
                 if !markers.is_empty() {
                     projects.push(stat);
                 }
-                if stat.allocated >= min_size
-                    && ((parent == Some(root) && !standard_root(name))
-                        || (parent.is_some_and(|id| relevant_profiles.contains(&id))
-                            && !standard_profile(name)))
+                if (stat.allocated >= min_size && parent == Some(root) && !standard_root(name))
+                    || (stat.allocated >= min_size.min(100 << 20)
+                        && parent.is_some_and(|id| relevant_profiles.contains(&id))
+                        && !standard_profile(name))
                 {
                     rows.push(observation(index, stat, reference, "nonstandard_folder", json!({
                         "parent_scope": if parent == Some(root) { "drive_root" } else { "user_profile" },
+                        "owner_profile": parent.filter(|id| relevant_profiles.contains(id)).map(|id| index.path(id)),
+                        "newest_modified_age_days": age_days(stat.newest, reference),
                     })));
                 }
             }
@@ -191,6 +295,17 @@ pub(super) fn list(
                 }
             }
         }
+    }
+    for row in &mut rows {
+        row["id"] = json!(crate::query::presentation::item_id(
+            "observation",
+            (
+                row["path"].as_str().map(str::to_ascii_lowercase),
+                row["kind"].as_str(),
+                row["detail"]["name"].as_str(),
+                row["detail"]["version"].as_str()
+            )
+        ));
     }
     rows.sort_unstable_by(|a, b| {
         b["allocated"]

@@ -50,9 +50,10 @@ impl NodeRow {
 
     pub fn json(self, index: &dyn Index, reference: i64) -> Value {
         let stat = index.stat(self.id);
+        let path = index.path(stat.id);
         let mut row = json!({
-            "id": stat.id,
-            "path": index.path(stat.id),
+            "id": presentation::item_id("path", path.to_ascii_lowercase()),
+            "path": path,
             "kind": presentation::kind_name(stat.kind),
             "allocated": stat.allocated,
             "allocated_h": human(stat.allocated),
@@ -63,6 +64,7 @@ impl NodeRow {
             "age_days": age_days(stat.newest, reference),
         });
         if let Some(depth) = self.depth {
+            row["id"] = json!(stat.id);
             row["depth"] = json!(depth);
             row["parent"] = json!(stat.parent);
         }
@@ -155,6 +157,7 @@ pub struct TypeRow {
 impl TypeRow {
     pub fn json(&self) -> Value {
         let mut row = json!({
+            "id": presentation::item_id("type", &self.extension),
             "extension": self.extension,
             "allocated": self.allocated,
             "allocated_h": human(self.allocated),

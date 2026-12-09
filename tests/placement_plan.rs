@@ -24,6 +24,8 @@ fn index_fixture(snapshot: &str, delta: u64, mixed: bool) -> MemoryIndex {
         volume_size: 512 * GIB,
         volume_free: 64 * GIB,
         accounting: None,
+        usn: None,
+        incremental: None,
         gaps: vec![],
     });
     let mut file_id = 0;
@@ -294,6 +296,13 @@ fn old_media_remains_a_question_and_churn_uses_the_previous_snapshot() {
         .find(|item| item["path"] == "C:\\WorkProject")
         .unwrap();
     assert_eq!(project["allocated"], 3 * GIB + 4096);
+    let cleanup = action(&report, "C:\\WorkProject");
+    assert_eq!(project["excludes"][0]["id"], cleanup["id"]);
+    assert_eq!(
+        project["excludes"][0]["allocated"],
+        cleanup["subject"]["allocated"]
+    );
+    assert_eq!(cleanup["likely_recreated"], true);
     assert!(report
         .observations
         .iter()
@@ -306,6 +315,74 @@ fn old_media_remains_a_question_and_churn_uses_the_previous_snapshot() {
         .observations
         .iter()
         .any(|row| row["kind"] == "nonstandard_folder"));
+}
+
+#[test]
+fn root_system_metadata_is_kept_and_archive_review_has_verified_steps() {
+    let seed = index("meta", 0);
+    let mut builder = IndexBuilder::new(seed.meta().clone());
+    let mut id = 0;
+    let mut add = |parent, name: &str, kind, allocated| {
+        id += 1;
+        builder
+            .push(Entry {
+                parent,
+                name: name.into(),
+                kind,
+                flags: 0,
+                logical: allocated,
+                allocated,
+                created: TIME - 40 * 86_400,
+                modified: TIME - 40 * 86_400,
+                file_id: id,
+                links: 1,
+            })
+            .unwrap()
+    };
+    let root = add(None, "C:", Kind::Dir, 0);
+    for name in ["$MFT", "bootmgr.efi"] {
+        add(Some(root), name, Kind::File, 2 * GIB);
+    }
+    for name in ["$WinREAgent", "System Volume Information", "Recovery"] {
+        let dir = add(Some(root), name, Kind::Dir, 0);
+        add(Some(dir), "payload.bin", Kind::File, 2 * GIB);
+    }
+    let archive = add(Some(root), "ArchiveBox", Kind::Dir, 0);
+    add(Some(archive), "old.tar", Kind::File, 2 * GIB);
+    add(Some(archive), "other.gz", Kind::File, 2 * GIB);
+    let project = add(Some(root), "Ancient", Kind::Dir, 0);
+    add(Some(project), "Cargo.toml", Kind::File, 4096);
+    add(Some(project), "source.rs", Kind::File, 2 * GIB);
+    let current = builder.build().unwrap();
+    let drives = [drive("C:", "c-guid", true), drive("D:", "d-guid", false)];
+    let plan = report(&current, None, &drives, Some("D:"));
+    assert_eq!(plan.kept.len(), 5);
+    assert!(plan
+        .kept
+        .iter()
+        .all(|item| ["filesystem", "system"].contains(&item["kind"].as_str().unwrap())));
+    let archive = action(&plan, "C:\\ArchiveBox");
+    assert_eq!(archive["if_yes"]["method"]["id"], "verified-robocopy");
+    assert!(archive["if_yes"]["method"]["steps"]
+        .to_string()
+        .contains("separate explicit decision"));
+    assert!(archive["if_yes"]["method"]["undo"].is_array());
+    assert_eq!(
+        archive["evidence"]["top_extensions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        archive["evidence"]["top_extensions"][0]["share_of_files_percent"],
+        50
+    );
+    assert!(archive["question"].as_str().unwrap().contains("archives"));
+    assert_eq!(archive["evidence"]["oldest_modified_age_days"], 40);
+    let project = action(&plan, "C:\\Ancient");
+    assert_eq!(project["recommendation"], "review");
+    assert_eq!(project["evidence"]["source_age_days"], 40);
 }
 
 #[test]
@@ -357,9 +434,36 @@ fn active_project_cleanup_uses_the_group_threshold_and_counts_each_byte_once() {
         .iter()
         .find(|item| item["subject"]["path"] == "C:\\Users\\test\\Downloads")
         .unwrap();
-    assert_eq!(download["alternatives"][0]["recommendation"], "move");
-    let preconditions = download["alternatives"][0]["method"]["preconditions"].to_string();
+    assert_eq!(download["if_yes"]["recommendation"], "move");
+    assert_eq!(download["if_yes"]["method"]["id"], "windows-known-folder");
+    let preconditions = download["if_yes"]["method"]["preconditions"].to_string();
     assert!(!preconditions.contains("already holds"));
+    assert_eq!(
+        page["data"]["summary"]["cleanup_breakdown"]["frees_on_source"],
+        page["data"]["total_frees"]
+    );
+    assert!(page["data"]["summary"]["sections"]["review"]["command"]
+        .as_str()
+        .unwrap()
+        .contains("--only review"));
+    let mut args = args;
+    args.extend(["--only".to_owned(), "review".to_owned()]);
+    let (code, bytes) = placement_snapshot(&current, &drives, None, &host(), &args);
+    let filtered: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(code, 0, "{filtered}");
+    assert!(filtered["data"].get("summary").is_none());
+    assert_eq!(filtered["data"]["kept"], serde_json::json!([]));
+    assert_eq!(filtered["data"]["observations"], serde_json::json!([]));
+    assert!(filtered["data"]["work"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|item| item["recommendation"] == "review" && item["if_yes"].is_object()));
+    assert!(filtered["data"]["work"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| item["id"] == download["id"]));
 }
 
 #[test]

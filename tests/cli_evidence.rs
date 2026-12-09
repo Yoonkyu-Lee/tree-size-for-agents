@@ -15,6 +15,7 @@ fn readonly(args: &[&str], excluded: &[&str]) -> (i32, Value) {
 fn readonly_api_rejects_mutation_excluded_volumes_and_excessive_output() {
     for (args, excluded, expected_code, expected_error) in [
         (&["scan", "C:"][..], &["E:"][..], 2, "BAD_ARGS"),
+        (&["scan", "C:", "--incremental"], &["E:"], 2, "BAD_ARGS"),
         (&["journal", "clear"], &["E:"], 2, "BAD_ARGS"),
         (&["top", "C:/"], &["C:", "E:"], 1, "VOLUME_EXCLUDED"),
         (

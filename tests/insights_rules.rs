@@ -26,6 +26,8 @@ impl Fixture {
                 volume_size: 0,
                 volume_free: 0,
                 accounting: None,
+                usn: None,
+                incremental: None,
                 gaps: vec![],
             }),
             next_file_id: 1,
@@ -141,16 +143,24 @@ fn rust_workspace_groups_targets_and_uses_observed_timestamps() {
             .unwrap()
             .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
     };
+    assert_eq!(found["locations"][0]["path"], "C:\\dormant\\target");
+    assert_eq!(found["likely_recreated_count"], 2);
+    let child = found["locations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|location| location["cwd"] == "C:\\workspace\\child-crate")
+        .unwrap();
     assert_eq!(
-        found["locations"][1]["source_last_modified"],
+        child["source_last_modified"],
         expected_time(source_modified)
     );
     assert_eq!(
-        found["locations"][1]["artifacts_last_written"],
+        child["artifacts_last_written"],
         expected_time(second_artifact)
     );
-    assert_eq!(found["locations"][1]["cwd"], "C:\\workspace\\child-crate");
-    assert_eq!(found["locations"][1]["project_root"], "C:\\workspace");
+    assert_eq!(child["project_root"], "C:\\workspace");
+    assert_eq!(child["likely_recreated"], true);
     assert!(findings(&index, bare_target).is_empty());
     let unexplained = insights::collect(&index, index.root(), None, 0, OBSERVED)
         .unwrap()

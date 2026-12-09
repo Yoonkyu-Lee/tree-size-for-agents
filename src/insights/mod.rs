@@ -21,6 +21,14 @@ pub use unexplained::Unexplained;
 
 const LOCATION_LIMIT: usize = 3;
 const UNEXPLAINED_LIMIT: usize = 5;
+pub(crate) const RECENT_SOURCE_DAYS: u64 = 30;
+
+fn likely_recreated(rule: &Rule, location: &Location, reference: i64) -> bool {
+    location.policy == Policy::Eligible
+        && matches!(rule.risk, Risk::Safe)
+        && age_days(location.source_modified, reference)
+            .is_some_and(|age| age <= RECENT_SOURCE_DAYS)
+}
 
 pub struct Findings {
     pub findings: Vec<Finding>,
@@ -36,7 +44,7 @@ pub struct Finding {
     pub reclaimable: u64,
     incomplete: bool,
     policy: Policy,
-    summary_allocated: u64,
+    pub(crate) summary_allocated: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -45,6 +53,14 @@ pub(crate) enum Policy {
     MissingEvidence,
     MixedContents,
     OtherProfile,
+}
+
+pub(crate) fn regenerable(rule: &Rule, policy: Policy) -> Value {
+    if matches!(policy, Policy::MissingEvidence | Policy::MixedContents) {
+        json!("unknown")
+    } else {
+        json!(rule.regenerable)
+    }
 }
 
 pub(crate) struct Location {
@@ -60,30 +76,56 @@ pub(crate) struct Location {
 
 impl Findings {
     pub fn summary(&self, index: &dyn Index) -> Value {
-        let mut categories: BTreeMap<&str, (usize, u64, u64)> = BTreeMap::new();
+        let mut categories: BTreeMap<&str, Vec<&Finding>> = BTreeMap::new();
+        let mut rules: BTreeMap<&str, (usize, usize, u64, u64)> = BTreeMap::new();
         for finding in &self.findings {
-            let (count, allocated, reclaimable) =
-                categories.entry(&finding.rule.category).or_default();
+            categories
+                .entry(&finding.rule.category)
+                .or_default()
+                .push(finding);
+            let (count, locations, allocated, reclaimable) =
+                rules.entry(&finding.rule.id).or_default();
             *count += 1;
+            *locations += finding.locations.len();
             *allocated += finding.summary_allocated;
             *reclaimable += finding.reclaimable;
         }
-        let categories: Vec<_> = categories.into_iter().map(|(category, (count, allocated, reclaimable))| json!({
-            "category": category, "count": count, "allocated": allocated, "allocated_h": human(allocated),
-            "reclaimable": reclaimable, "reclaimable_h": human(reclaimable),
-        })).collect();
+        let categories: Vec<_> = categories.into_iter().map(|(category, mut group)| {
+            let allocated: u64 = group.iter().map(|item| item.summary_allocated).sum();
+            let reclaimable: u64 = group.iter().map(|item| item.reclaimable).sum();
+            group.sort_unstable_by_key(|item| (Reverse(item.allocated), item.rule.id.as_str(), item.policy));
+            json!({
+                "category": category, "count": group.len(), "allocated": allocated, "allocated_h": human(allocated),
+                "reclaimable": reclaimable, "reclaimable_h": human(reclaimable),
+                "top_findings": group.iter().take(2).map(|item| json!({
+                    "id": item.id(), "title": item.rule.title, "allocated": item.allocated, "allocated_h": human(item.allocated),
+                    "risk": if item.policy == Policy::Eligible { item.rule.risk } else { Risk::Review },
+                })).collect::<Vec<_>>(),
+            })
+        }).collect();
+        let rule_subtotals: Vec<_> = rules
+            .into_iter()
+            .filter(|(_, (count, _, _, _))| *count > 1)
+            .map(|(rule, (count, locations, allocated, reclaimable))| {
+                json!({
+                    "rule": rule, "findings": count, "locations": locations,
+                    "allocated": allocated, "allocated_h": human(allocated),
+                    "reclaimable": reclaimable, "reclaimable_h": human(reclaimable),
+                })
+            })
+            .collect();
         let top: Vec<_> = self
             .findings
             .iter()
             .take(3)
             .map(|finding| {
                 json!({
-                    "rule": finding.rule.id, "title": finding.rule.title,
+                    "id": finding.id(), "rule": finding.rule.id, "title": finding.rule.title,
                     "reclaimable": finding.reclaimable, "reclaimable_h": human(finding.reclaimable),
                 })
             })
             .collect();
-        let largest = self.findings.iter().flat_map(|finding| finding.locations.first().map(|location| (finding, location)))
+        let largest = self.findings.iter().flat_map(|finding| finding.locations.iter().map(move |location| (finding, location)))
             .max_by_key(|(_, location)| (location.stat.allocated, Reverse(location.stat.id)))
             .map(|(finding, location)| json!({
                 "rule": finding.rule.id, "path": index.path(location.stat.id),
@@ -104,13 +146,19 @@ impl Findings {
         let unexplained_top: Vec<_> = self.unexplained.iter().take(3).map(|row| json!({
             "path": index.path(row.stat.id), "allocated": row.allocated, "allocated_h": human(row.allocated),
         })).collect();
+        let unexplained_listed_allocated: u64 =
+            self.unexplained.iter().map(|row| row.allocated).sum();
         json!({
-            "categories": categories, "top_findings": top,
+            "categories": categories, "top_findings": top, "rule_subtotals": rule_subtotals,
+            "finding_count": self.findings.len(),
             "total_reclaimable": reclaimable, "total_reclaimable_h": human(reclaimable),
             "total_allocated": self.unique_allocated, "total_allocated_h": human(self.unique_allocated),
             "has_unexplained": self.unexplained_allocated != 0, "unexplained_count": self.unexplained.len(),
             "unexplained_total_allocated": self.unexplained_allocated,
             "unexplained_total_allocated_h": human(self.unexplained_allocated),
+            "unexplained_listed_allocated": unexplained_listed_allocated,
+            "unexplained_listed_allocated_h": human(unexplained_listed_allocated),
+            "unexplained_note": "The total includes all unclassified bytes. The list shows the largest selected paths.",
             "unexplained_top": unexplained_top,
             "largest_location": largest, "largest_file_location": max_file,
         })
@@ -118,6 +166,15 @@ impl Findings {
 }
 
 impl Finding {
+    fn id(&self) -> String {
+        crate::query::presentation::item_id("finding", (&self.rule.id, self.policy as u8))
+    }
+
+    pub fn cleanup(&self) -> bool {
+        self.policy == Policy::Eligible
+            && (matches!(self.rule.risk, Risk::Safe) || self.rule.id == "windows-recycle-bin")
+    }
+
     pub fn json(&self, index: &dyn Index, reference: i64, location_limit: usize) -> Value {
         let location_limit = location_limit.min(LOCATION_LIMIT);
         let rule = self.rule;
@@ -192,18 +249,15 @@ impl Finding {
             .iter()
             .filter_map(|location| location.owner_profile.as_deref())
             .collect();
-        let regenerable = if matches!(self.policy, Policy::MissingEvidence | Policy::MixedContents)
-        {
-            json!("unknown")
-        } else {
-            json!(rule.regenerable)
-        };
+        let regenerable = regenerable(rule, self.policy);
         let largest = self
             .locations
-            .first()
+            .iter()
             .map(|location| location.stat.allocated)
+            .max()
             .unwrap_or(0);
         let mut value = json!({
+            "id": self.id(),
             "rule": rule.id,
             "category": rule.category,
             "title": rule.title,
@@ -218,7 +272,13 @@ impl Finding {
             "action": action,
             "loss": if eligible { rule.loss.as_str() } else { "The impact of removal requires review." },
             "evidence": evidence,
-            "locations": sample.iter().map(|location| location.json(index, reference)).collect::<Vec<_>>(),
+            "locations": sample.iter().map(|location| {
+                let mut value = location.json(index, reference);
+                if likely_recreated(rule, location, reference) {
+                    value["likely_recreated"] = json!(true);
+                }
+                value
+            }).collect::<Vec<_>>(),
             "rest": {
                 "count": omitted.len(),
                 "allocated": omitted_allocated,
@@ -231,6 +291,17 @@ impl Finding {
         });
         if self.incomplete {
             value["incomplete"] = json!(true);
+        }
+        let recent = self
+            .locations
+            .iter()
+            .filter(|location| likely_recreated(rule, location, reference))
+            .count();
+        if recent != 0 {
+            value["likely_recreated_count"] = json!(recent);
+            if recent == self.locations.len() {
+                value["likely_recreated"] = json!(true);
+            }
         }
         value
     }
@@ -405,6 +476,7 @@ pub fn collect(
         .map(|((number, policy), mut locations)| {
             locations.sort_unstable_by_key(|location| {
                 (
+                    likely_recreated(&rules.all[number], location, reference),
                     Reverse(location.stat.allocated),
                     Reverse(location.stat.reclaimable),
                     location.stat.id,
@@ -425,8 +497,16 @@ pub fn collect(
             }
         })
         .collect();
-    findings
-        .sort_unstable_by_key(|finding| (Reverse(finding.reclaimable), finding.rule.id.as_str()));
+    findings.sort_unstable_by_key(|finding| {
+        (
+            finding
+                .locations
+                .iter()
+                .all(|location| likely_recreated(finding.rule, location, reference)),
+            Reverse(finding.reclaimable),
+            finding.rule.id.as_str(),
+        )
+    });
     let (unexplained, unexplained_allocated) =
         unexplained::collect(index, scope_stat, &classified, min_size, UNEXPLAINED_LIMIT);
     let unique_allocated = findings

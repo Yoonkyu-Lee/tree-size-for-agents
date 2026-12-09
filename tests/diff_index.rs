@@ -28,6 +28,8 @@ impl Fixture {
             volume_size: 100 * GIB,
             volume_free: free,
             accounting,
+            usn: None,
+            incremental: None,
             gaps: Vec::new(),
         });
         builder
@@ -247,6 +249,8 @@ fn different_volume_guid_is_rejected() {
             volume_size: 0,
             volume_free: 0,
             accounting: None,
+            usn: None,
+            incremental: None,
             gaps: Vec::new(),
         });
         builder

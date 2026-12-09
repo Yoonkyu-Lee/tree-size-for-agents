@@ -22,7 +22,7 @@ use crate::job::{self, JobError, Phase, Status};
 use crate::placement;
 use crate::query::presentation::{age_days, human, now, utc};
 use crate::query::{self, NodeRow, TypeRow};
-use args::{Command, Options};
+use args::{Command, Options, Section};
 use output::{Cursor, Frame, Rows};
 
 pub fn run() -> i32 {
@@ -159,9 +159,13 @@ fn execute(
         evidence_id,
     };
     match options.command {
-        Command::Scan { backend, wait } => {
-            let ticket =
-                job::start(&volume, backend).map_err(|error| job_error(error, &volume, true))?;
+        Command::Scan {
+            backend,
+            wait,
+            mode,
+        } => {
+            let ticket = job::start_with_mode(&volume, backend, mode)
+                .map_err(|error| job_error(error, &volume, true))?;
             let mut data = json!({"volume": volume, "scan_id": ticket.scan_id, "already_running": ticket.already_running});
             if wait {
                 let status = wait_for(&volume, &ticket.scan_id)?;
@@ -311,6 +315,7 @@ fn status_json(status: &Status) -> Value {
         "entries_seen": status.entries_seen,
         "progress": status.progress,
         "failure": failure,
+        "incremental_fallback": status.incremental_fallback,
         "latest_snapshot_id": status.latest_snapshot_id,
         "latest_snapshot_at": status.latest_snapshot_at.and_then(utc),
     })
@@ -350,6 +355,9 @@ fn snapshot_json(index: &dyn Index, is_refreshing: bool) -> Value {
         "volume_used": volume_used,
         "volume_used_h": human(volume_used),
     });
+    if let Some(incremental) = &meta.incremental {
+        snapshot["incremental"] = json!(incremental);
+    }
     if let Some(accounting) = &meta.accounting {
         unobserved = i128::from(accounting.physical_used_bytes)
             - i128::from(allocated)
@@ -577,24 +585,59 @@ fn execute_query(
             }
             (ResultRows::Explain(evidence, rules), usize::MAX)
         }
-        Command::Insights { category, min_size } => {
+        Command::Insights {
+            category,
+            min_size,
+            only,
+        } => {
             data.as_object_mut()
                 .expect("query data is an object")
                 .remove("items");
             data["findings"] = json!([]);
             data["unexplained"] = json!([]);
-            let findings =
+            let mut findings =
                 insights::collect(index, scope, category.as_deref(), *min_size, reference)
                     .map_err(Error::internal)?;
-            if cursor.offset == 0 {
+            if cursor.offset == 0 && matches!(only, None | Some(Section::Summary)) {
+                let cleanup = findings
+                    .findings
+                    .iter()
+                    .filter(|finding| finding.cleanup())
+                    .count();
+                let review = findings.findings.len() - cleanup;
+                let sections = report_sections(
+                    options,
+                    data["path"].as_str().unwrap(),
+                    &[
+                        ("cleanup", cleanup),
+                        ("review", review),
+                        ("unexplained", findings.unexplained.len()),
+                    ],
+                );
                 data["summary"] = findings.summary(index);
+                data["summary"]["min_size"] = json!(min_size);
+                data["summary"]["sections"] = sections;
+            }
+            if let Some(section) = only {
+                findings.findings.retain(|finding| match section {
+                    Section::Cleanup => finding.cleanup(),
+                    Section::Review => !finding.cleanup(),
+                    _ => false,
+                });
+                if !matches!(section, Section::Unexplained) {
+                    findings.unexplained.clear();
+                }
             }
             (ResultRows::Insights(findings), usize::MAX)
         }
-        Command::Placement { min_size, target } => {
+        Command::Placement {
+            min_size,
+            target,
+            only,
+        } => {
             let input = placement
                 .ok_or_else(|| Error::bad("Placement requires connected drive information."))?;
-            let report = placement::plan(
+            let mut report = placement::plan(
                 index,
                 input.drives,
                 placement::Options {
@@ -618,6 +661,7 @@ fn execute_query(
                 "free": candidate["free"], "free_h": candidate["free_h"],
                 "detachable": candidate["detachable"], "model": candidate["model"],
                 "media": candidate["media"], "bus": candidate["bus"], "health": candidate["health"],
+                "rotation_rpm": candidate["rotation_rpm"], "suitability": candidate["suitability"],
                 "blocked_reason": candidate["blocked_reason"],
                 "device_info_observed_at": candidate["device_info_observed_at"],
                 "device_info_age_s": candidate["device_info_age_s"],
@@ -634,8 +678,27 @@ fn execute_query(
             data["target_candidates"] = json!(candidates);
             data["total_frees"] = json!(report.total_frees);
             data["total_frees_h"] = json!(human(report.total_frees));
-            if cursor.offset == 0 {
+            if cursor.offset == 0 && matches!(only, None | Some(Section::Summary)) {
+                let count = |recommendation: &str| {
+                    report
+                        .work
+                        .iter()
+                        .filter(|item| item["recommendation"] == recommendation)
+                        .count()
+                };
+                let sections = report_sections(
+                    options,
+                    data["path"].as_str().unwrap(),
+                    &[
+                        ("cleanup", count("cleanup")),
+                        ("review", count("review")),
+                        ("kept", report.kept.len()),
+                        ("observations", report.observations.len()),
+                    ],
+                );
                 data["summary"] = report.summary.clone();
+                data["summary"]["cleanup_breakdown"]["min_size"] = json!(min_size);
+                data["summary"]["sections"] = sections;
             }
             if let Some(churn) = &report.churn {
                 data["churn"] = churn.clone();
@@ -659,6 +722,19 @@ fn execute_query(
                 }
             }
             data["observation_counts"] = json!(observation_counts);
+            if let Some(section) = only {
+                report.work.retain(|item| match section {
+                    Section::Cleanup => item["recommendation"] == "cleanup",
+                    Section::Review => item["recommendation"] == "review",
+                    _ => false,
+                });
+                if !matches!(section, Section::Kept) {
+                    report.kept.clear();
+                }
+                if !matches!(section, Section::Observations) {
+                    report.observations.clear();
+                }
+            }
             (ResultRows::Placement(report), usize::MAX)
         }
         Command::Scan { .. } | Command::Status | Command::Drives | Command::Diff { .. } => {
@@ -678,6 +754,48 @@ fn execute_query(
         evidence_id,
     }
     .paginate_with_summary(&rows, rows.len().min(limit), cursor, summary_paging)
+}
+
+fn report_sections(options: &Options, path: &str, sections: &[(&str, usize)]) -> Value {
+    let (command, qualifiers, min_size, default_min_size) = match &options.command {
+        Command::Insights {
+            category, min_size, ..
+        } => (
+            "insights",
+            category.as_ref().map(|name| format!(" --category {name}")),
+            *min_size,
+            100 << 20,
+        ),
+        Command::Placement {
+            target, min_size, ..
+        } => (
+            "placement",
+            target.as_ref().map(|name| format!(" --target {name}")),
+            *min_size,
+            1 << 30,
+        ),
+        _ => unreachable!("report sections"),
+    };
+    let mut command = format!("tsa {command} '{}'", path.replace('\'', "''"));
+    if let Some(qualifiers) = qualifiers {
+        command.push_str(&qualifiers);
+    }
+    if min_size != default_min_size {
+        command.push_str(&format!(" --min-size {min_size}"));
+    }
+    for volume in &options.exclude {
+        command.push_str(&format!(" --exclude {volume}"));
+    }
+    let fields = sections
+        .iter()
+        .map(|&(name, count)| {
+            (
+                name,
+                json!({"count": count, "command": format!("{command} --only {name}")}),
+            )
+        })
+        .collect::<std::collections::BTreeMap<_, _>>();
+    json!(fields)
 }
 
 enum ResultRows {
@@ -716,7 +834,7 @@ impl Rows for QueryRows<'_> {
             ResultRows::Explain(_, _) => 0,
             ResultRows::Insights(rows) => rows.findings.get(position).map_or_else(
                 || rows.unexplained[position - rows.findings.len()].allocated,
-                |finding| finding.allocated,
+                |finding| finding.summary_allocated,
             ),
             ResultRows::Placement(report) => {
                 if let Some(item) = report.work.get(position) {
@@ -736,7 +854,10 @@ impl Rows for QueryRows<'_> {
         if let ResultRows::Insights(rows) = &self.rows {
             let findings = &rows.findings[next.min(rows.findings.len())..];
             let unexplained = &rows.unexplained[next.saturating_sub(rows.findings.len())..];
-            let allocated: u64 = findings.iter().map(|finding| finding.allocated).sum();
+            let allocated: u64 = findings
+                .iter()
+                .map(|finding| finding.summary_allocated)
+                .sum();
             let reclaimable: u64 = findings.iter().map(|finding| finding.reclaimable).sum();
             let unexplained_allocated: u64 = unexplained.iter().map(|row| row.allocated).sum();
             rest["reclaimable"] = json!(reclaimable);
@@ -813,9 +934,7 @@ impl Rows for QueryRows<'_> {
                 }
                 let position = position - report.work.len();
                 if let Some(item) = report.kept.get(position) {
-                    let mut item = item.clone();
-                    item.as_object_mut().expect("kept item").remove("allocated");
-                    return ("kept", item);
+                    return ("kept", item.clone());
                 }
                 let position = position - report.kept.len();
                 ("observations", report.observations[position].clone())

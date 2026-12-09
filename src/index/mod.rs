@@ -3,6 +3,7 @@
 
 mod builder;
 mod memory;
+pub(crate) mod raw;
 pub(crate) mod snapshot;
 
 pub use builder::{Entry, IndexBuilder};
@@ -79,6 +80,20 @@ pub struct Accounting {
     pub observed_at: i64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct UsnCheckpoint {
+    pub journal_id: u64,
+    /// 다음 읽기가 시작되는 배타적 경계.
+    pub next_usn: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct IncrementalInfo {
+    pub base_snapshot_id: String,
+    pub changed_records: u64,
+    pub chain_length: u32,
+}
+
 #[derive(Clone, Debug)]
 pub struct Meta {
     pub snapshot_id: String,
@@ -98,6 +113,9 @@ pub struct Meta {
     /// dir 및 이전 스냅샷은 미측정(None). 측정한 항목이 없을 때만 그 바이트 값이 0이다.
     /// 스캔 중 볼륨이 변할 수 있으므로 음수인 미관측 잔차는 0으로 표시한다.
     pub accounting: Option<Accounting>,
+    /// 이 스냅샷과 원자적으로 게시된 USN 경계.
+    pub usn: Option<UsnCheckpoint>,
+    pub incremental: Option<IncrementalInfo>,
     pub gaps: Vec<Gap>,
 }
 

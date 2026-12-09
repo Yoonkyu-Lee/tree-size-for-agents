@@ -2,18 +2,24 @@ use super::ntfs::{
     self, invalid, Attribute, Details, Name, Reference, Run, SavedAttribute, Segment, Streams,
     DATA, LIST, REPARSE,
 };
-use super::{windows as win, Observations};
-use crate::index::{flags, Accounting, Entry, Gap, Kind, NodeId};
-use std::collections::HashMap;
+use super::{usn, windows as win, Observations};
+use crate::index::{flags, raw, Accounting, Entry, Gap, Kind, NodeId, UsnCheckpoint};
+use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::mem::size_of;
 use std::os::windows::io::AsRawHandle;
 use std::ptr::{null, null_mut};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use windows_sys::Win32::System::Ioctl::{FSCTL_GET_NTFS_VOLUME_DATA, NTFS_VOLUME_DATA_BUFFER};
+use windows_sys::Win32::System::Ioctl::{
+    FSCTL_GET_NTFS_FILE_RECORD, FSCTL_GET_NTFS_VOLUME_DATA, NTFS_FILE_RECORD_OUTPUT_BUFFER,
+    NTFS_VOLUME_DATA_BUFFER,
+};
 use windows_sys::Win32::System::IO::DeviceIoControl;
 
+#[cfg(test)]
+#[path = "mft_incremental_tests.rs"]
+mod incremental_tests;
 #[cfg(test)]
 #[path = "mft_overlapped.rs"]
 mod overlapped;
@@ -209,12 +215,13 @@ pub(crate) fn scan_with(
         }
     }
     let assembly_start = Instant::now();
-    let metadata_clusters = records.iter().flatten().try_fold(0u64, |sum, record| {
-        sum.checked_add(record.details.metadata_clusters)
-    });
-    let mut observations = assemble(volume, records, issues)?;
-    observations.accounting =
-        metadata_clusters.and_then(|clusters| read_accounting(&disk.volume, clusters).ok());
+    let checkpoint = disk
+        .journal
+        .as_ref()
+        .ok()
+        .map(|journal| journal.checkpoint());
+    let observations =
+        assemble_snapshot(volume, &disk, records, issues, disk.started_at, checkpoint)?;
     let assemble = assembly_start.elapsed();
     let auxiliary_read = disk.read_elapsed - bulk_disk_elapsed;
     let decode = decode.saturating_sub(decode_reads);
@@ -287,6 +294,7 @@ struct FileRecord {
     details: Details,
     kind: Kind,
     links: u32,
+    extensions: Vec<Reference>,
 }
 
 #[derive(Default)]
@@ -332,6 +340,16 @@ impl Extensions {
         issues: &mut Vec<Issue>,
         use_filename_tag: bool,
     ) {
+        for (&reference, extension) in &self.by_reference {
+            if let Some(base) = records
+                .get_mut(extension.base.index() as usize)
+                .and_then(Option::as_mut)
+            {
+                if base.reference == extension.base && !base.extensions.contains(&reference) {
+                    base.extensions.push(reference);
+                }
+            }
+        }
         for mut pending in self.pending {
             let Some(mut record) = records[pending.index].take() else {
                 continue;
@@ -383,6 +401,8 @@ impl Extensions {
 
 struct Mft {
     volume: File,
+    journal: Result<usn::Journal, String>,
+    started_at: i64,
     cluster: usize,
     total_clusters: u64,
     alignment: usize,
@@ -413,6 +433,8 @@ impl<'a> RecordCache<'a> {
 impl Mft {
     fn open(volume: &str, flags: u32) -> io::Result<Self> {
         let volume = win::volume_handle_with_flags(volume, flags)?;
+        let started_at = unix_now();
+        let journal = usn::query(&volume);
         let data = volume_data(&volume)?;
         let cluster = data.BytesPerCluster as usize;
         let total_clusters =
@@ -435,6 +457,8 @@ impl Mft {
         }
         let mut disk = Self {
             volume,
+            journal,
+            started_at,
             cluster,
             total_clusters,
             alignment,
@@ -547,11 +571,16 @@ impl Mft {
         }
         list.retain(|entry| entry.reference != reference);
         list.sort_unstable_by_key(|entry| entry.reference.0);
+        let references = list
+            .chunk_by(|a, b| a.reference == b.reference)
+            .map(|group| group[0].reference)
+            .collect();
         let mut record = FileRecord {
             reference,
             details,
             kind: Kind::File,
             links: u32::from(segment.links),
+            extensions: references,
         };
         if !list.is_empty() {
             if let Some(extensions) = extensions {
@@ -601,6 +630,108 @@ impl Mft {
             use_filename_tag,
         )?;
         Ok(Some(record))
+    }
+
+    fn live_record(&mut self, slot: u64, output: &mut [u8]) -> io::Result<Update> {
+        for _ in 0..2 {
+            match self.live_record_once(slot, output) {
+                Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                    std::thread::yield_now()
+                }
+                result => return result,
+            }
+        }
+        self.live_record_once(slot, output)
+    }
+
+    fn live_record_once(&mut self, slot: u64, output: &mut [u8]) -> io::Result<Update> {
+        let input = slot as i64;
+        let mut returned = 0;
+        let ok = unsafe {
+            DeviceIoControl(
+                self.volume.as_raw_handle(),
+                FSCTL_GET_NTFS_FILE_RECORD,
+                (&input as *const i64).cast(),
+                size_of::<i64>() as u32,
+                output.as_mut_ptr().cast(),
+                output.len() as u32,
+                &mut returned,
+                null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let bytes = output
+            .get(..returned as usize)
+            .ok_or_else(|| invalid("oversized file record reply"))?;
+        let Some(reply) = file_record_reply(slot, bytes)? else {
+            return Ok(Update::Absent);
+        };
+        let start = std::mem::offset_of!(NTFS_FILE_RECORD_OUTPUT_BUFFER, FileRecordBuffer);
+        let length = u32::from_le_bytes(output[8..12].try_into().unwrap()) as usize;
+        if reply.in_use && length == self.record_size {
+            let body = &mut output[start..start + length];
+            if ntfs::prepare_kernel_record(body).is_ok() {
+                // The mounted filesystem can know about a write or a reuse
+                // before the new record reaches the raw MFT.
+                return self.decode_live_record(slot, reply.reference, reply.owner, body);
+            }
+        }
+        // Fall back to the raw record if the reply's sector tails cannot be
+        // validated. The sequence and base still have to match the lookup.
+        let mut bytes = self.record(slot, Purpose::Recheck, None)?;
+        let record = bytes.bytes();
+        if record.get(..4) == Some(b"FILE")
+            && u16::from_le_bytes(record[16..18].try_into().unwrap())
+                == (reply.reference.0 >> 48) as u16
+            && u64::from_le_bytes(record[32..40].try_into().unwrap()) == reply.owner.0
+            && u16::from_le_bytes(record[22..24].try_into().unwrap()) & 1 == 0
+            && !reply.in_use
+        {
+            // The allocation bitmap can already select this slot while both
+            // complete FILE records still show that it has no live file.
+            if Segment::open(record)?.is_none() {
+                return Ok(Update::Absent);
+            }
+        }
+        if !reply.in_use {
+            return Err(invalid("kernel and raw MFT disagree on file record use"));
+        }
+        self.decode_live_record(slot, reply.reference, reply.owner, record)
+    }
+
+    fn decode_live_record(
+        &mut self,
+        slot: u64,
+        reference: Reference,
+        owner: Reference,
+        record: &mut [u8],
+    ) -> io::Result<Update> {
+        if record.get(..4) != Some(b"FILE") {
+            return Err(invalid("file record signature changed after lookup"));
+        }
+        let sequence = u16::from_le_bytes(record[16..18].try_into().unwrap());
+        let in_use = u16::from_le_bytes(record[22..24].try_into().unwrap()) & 1 != 0;
+        let base = u64::from_le_bytes(record[32..40].try_into().unwrap());
+        if sequence != (reference.0 >> 48) as u16 || !in_use || base != owner.0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "slot {slot} changed after lookup: expected sequence {}, saw {sequence}; in use={in_use}; owner matched={}",
+                    reference.0 >> 48,
+                    base == owner.0
+                ),
+            ));
+        }
+        if owner.0 != 0 {
+            return Ok(Update::Extension(owner));
+        }
+        let record = self
+            .parse(record, slot, None, None, false)?
+            .filter(|record| record.reference == reference)
+            .ok_or_else(|| invalid("file record changed during decode"))?;
+        Ok(Update::Record(record))
     }
 
     fn finish_record(
@@ -879,6 +1010,494 @@ fn read_accounting(volume: &File, metadata_clusters: u64) -> io::Result<Accounti
     })
 }
 
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
+
+fn assemble_snapshot(
+    volume: &str,
+    disk: &Mft,
+    records: Vec<Option<FileRecord>>,
+    issues: Vec<Issue>,
+    full_started_at: i64,
+    checkpoint: Option<UsnCheckpoint>,
+) -> io::Result<Observations> {
+    let metadata_clusters = records.iter().flatten().try_fold(0u64, |sum, record| {
+        sum.checked_add(record.details.metadata_clusters)
+    });
+    let image = issues
+        .is_empty()
+        .then(|| pack(&records, full_started_at))
+        .transpose()?;
+    let mut observed = assemble(volume, records, issues)?;
+    observed.accounting =
+        metadata_clusters.and_then(|clusters| read_accounting(&disk.volume, clusters).ok());
+    if observed.gaps.is_empty() {
+        observed.raw = image;
+    }
+    observed.usn = checkpoint;
+    Ok(observed)
+}
+
+fn pack(records: &[Option<FileRecord>], full_started_at: i64) -> io::Result<raw::Image> {
+    let mut image = raw::Image {
+        full_started_at,
+        slots: raw::count(records.len())?,
+        records: Vec::with_capacity(records.len()),
+        names: Vec::with_capacity(records.len()),
+        extensions: Vec::new(),
+        text: String::new(),
+    };
+    for record in records.iter().flatten() {
+        append_record(&mut image, record)?;
+    }
+    Ok(image)
+}
+
+fn append_record(image: &mut raw::Image, record: &FileRecord) -> io::Result<()> {
+    let first_name = raw::count(image.names.len())?;
+    for name in &record.details.names {
+        image.names.push(raw::Name {
+            parent: name.parent.0,
+            offset: raw::count(image.text.len())?,
+            bytes: raw::count(name.text.len())?,
+        });
+        image.text.push_str(&name.text);
+    }
+    let first_extension = raw::count(image.extensions.len())?;
+    image
+        .extensions
+        .extend(record.extensions.iter().map(|value| value.0));
+    image.records.push(raw::Record {
+        reference: record.reference.0,
+        logical: record.details.logical,
+        allocated: record.details.allocated,
+        metadata_clusters: record.details.metadata_clusters,
+        created: record.details.created,
+        modified: record.details.modified,
+        first_name,
+        names: raw::count(record.details.names.len())?,
+        first_extension,
+        extensions: raw::count(record.extensions.len())?,
+        flags: record.details.flags,
+        links: record.links,
+        kind: match record.kind {
+            Kind::File => 0,
+            Kind::Dir => 1,
+            Kind::Link => 2,
+        },
+        reserved: 0,
+    });
+    Ok(())
+}
+
+fn extension_owners(view: &raw::View<'_>) -> io::Result<HashMap<u64, Reference>> {
+    let mut extensions = HashMap::new();
+    for row in view.records {
+        let reference = Reference(row.reference);
+        for &id in view.extensions(row)? {
+            let extension = Reference(id);
+            if extensions.insert(extension.index(), reference).is_some() {
+                return Err(invalid("duplicate extension in baseline"));
+            }
+        }
+    }
+    Ok(extensions)
+}
+
+fn merge_edits(
+    view: &raw::View<'_>,
+    slots: u32,
+    mut changes: Vec<(u64, Option<FileRecord>)>,
+) -> io::Result<raw::Image> {
+    changes.sort_unstable_by_key(|change| change.0);
+    let mut image = view.copy_arenas(slots, changes.len())?;
+    let mut edits = changes.into_iter().peekable();
+    for old in view.records {
+        let slot = Reference(old.reference).index();
+        while edits.peek().is_some_and(|edit| edit.0 < slot) {
+            if let (_, Some(record)) = edits.next().unwrap() {
+                append_record(&mut image, &record)?;
+            }
+        }
+        if edits.peek().is_some_and(|edit| edit.0 == slot) {
+            if let (_, Some(record)) = edits.next().unwrap() {
+                append_record(&mut image, &record)?;
+            }
+        } else {
+            image.records.push(*old);
+        }
+    }
+    for (_, record) in edits {
+        if let Some(record) = record {
+            append_record(&mut image, &record)?;
+        }
+    }
+    Ok(image)
+}
+
+enum Update {
+    Absent,
+    Extension(Reference),
+    Record(FileRecord),
+}
+
+struct RecordReply {
+    reference: Reference,
+    owner: Reference,
+    in_use: bool,
+}
+
+fn file_record_reply(slot: u64, bytes: &[u8]) -> io::Result<Option<RecordReply>> {
+    let at = std::mem::offset_of!(NTFS_FILE_RECORD_OUTPUT_BUFFER, FileRecordBuffer);
+    let (header, body) = bytes
+        .split_at_checked(at)
+        .ok_or_else(|| invalid("short file record reply"))?;
+    let reply = Reference(u64::from_le_bytes(header[..8].try_into().unwrap()));
+    let length = u32::from_le_bytes(header[8..12].try_into().unwrap()) as usize;
+    let body = body
+        .get(..length)
+        .filter(|body| body.len() >= 48 && &body[..4] == b"FILE")
+        .ok_or_else(|| invalid("invalid file record reply"))?;
+    if reply.index() < slot {
+        return Ok(None);
+    }
+    if reply.index() != slot {
+        return Err(invalid("file record reply returned a higher slot"));
+    }
+    let sequence = u16::from_le_bytes(body[16..18].try_into().unwrap());
+    let reference = Reference::of(slot, sequence);
+    if reply.0 >> 48 != 0 && reply != reference {
+        return Err(invalid("file record reply sequence mismatch"));
+    }
+    let owner = Reference(u64::from_le_bytes(body[32..40].try_into().unwrap()));
+    let in_use = u16::from_le_bytes(body[22..24].try_into().unwrap()) & 1 != 0;
+    Ok(Some(RecordReply {
+        reference,
+        owner,
+        in_use,
+    }))
+}
+
+fn apply_changes(
+    slots: u32,
+    extension_owners: &HashMap<u64, Reference>,
+    mut pending: BTreeSet<u64>,
+    limit: usize,
+    mut read: impl FnMut(u64) -> io::Result<Update>,
+) -> Result<Vec<(u64, Option<FileRecord>)>, String> {
+    let mut done = BTreeSet::new();
+    let mut changes = Vec::new();
+    while let Some(slot) = pending.pop_first() {
+        if !done.insert(slot) {
+            continue;
+        }
+        if done.len() > limit {
+            return Err("too_many_changed_records".into());
+        }
+        if let Some(owner) = extension_owners.get(&slot) {
+            pending.insert(owner.index());
+        }
+        if slot >= u64::from(slots) {
+            return Err("changed_file_outside_mft".into());
+        }
+        let update = read(slot).map_err(|error| format!("file_record_read_failed: {error}"))?;
+        let replacement = match update {
+            Update::Absent => None,
+            Update::Extension(owner) => {
+                if owner.index() == slot {
+                    return Err("invalid_extension_owner".into());
+                }
+                pending.insert(owner.index());
+                None
+            }
+            // Replace the prior sequence, names and streams as one record.
+            Update::Record(record) => {
+                if record.details.corrupt_allocation {
+                    return Err("changed_record_allocation_corrupt".into());
+                }
+                Some(record)
+            }
+        };
+        changes.push((slot, replacement));
+    }
+    Ok(changes)
+}
+
+fn assemble_packed(volume: &str, image: &raw::Image) -> io::Result<Vec<Entry>> {
+    struct PackedEdge {
+        slot: u32,
+        name: u32,
+        next: u32,
+    }
+    let view = image.view();
+    let mut records = vec![None; image.slots as usize];
+    for row in view.records {
+        let slot = Reference(row.reference).index() as usize;
+        let index = records
+            .get_mut(slot)
+            .ok_or_else(|| invalid("packed record outside MFT"))?;
+        if index.replace(row).is_some() || row.kind > 2 {
+            return Err(invalid("invalid packed MFT record"));
+        }
+    }
+    let root = records[ROOT]
+        .filter(|row| row.kind == 1)
+        .ok_or_else(|| invalid("missing packed NTFS root"))?;
+    let mut heads = vec![NodeId::MAX; records.len()];
+    let mut edges = Vec::with_capacity(image.names.len());
+    for row in view.records {
+        let slot = Reference(row.reference).index() as usize;
+        if slot == ROOT || reserved(slot, row.names) {
+            continue;
+        }
+        for (offset, name) in view.names(row)?.iter().enumerate() {
+            let parent = Reference(name.parent).index() as usize;
+            let valid_parent = records
+                .get(parent)
+                .and_then(|row| *row)
+                .is_some_and(|row| row.reference == name.parent && row.kind != 0);
+            if !valid_parent || parent == slot {
+                return Err(invalid("orphan in incremental MFT"));
+            }
+            let id = raw::count(edges.len())?;
+            edges.push(PackedEdge {
+                slot: slot as u32,
+                name: row.first_name + offset as u32,
+                next: heads[parent],
+            });
+            heads[parent] = id;
+        }
+    }
+    let mut entries = Vec::with_capacity(edges.len() + 1);
+    entries.push(packed_entry(root, None, volume.to_owned()));
+    let mut seen = vec![false; records.len()];
+    seen[ROOT] = true;
+    let mut pending = vec![(ROOT, 0)];
+    while let Some((slot, parent)) = pending.pop() {
+        let mut edge_id = heads[slot];
+        while edge_id != NodeId::MAX {
+            let edge = &edges[edge_id as usize];
+            let slot = edge.slot as usize;
+            let record = records[slot].ok_or_else(|| invalid("missing packed MFT child"))?;
+            if record.kind == 1 && seen[slot] {
+                return Err(invalid("directory cycle in incremental MFT"));
+            }
+            let name = view.text(view.name(edge.name)?)?;
+            if name.is_empty() || name.contains(['\\', '/', '\0']) {
+                return Err(invalid("invalid name in incremental MFT"));
+            }
+            let node = raw::count(entries.len())?;
+            entries.push(packed_entry(record, Some(parent), name.to_owned()));
+            seen[slot] = true;
+            if record.kind == 1 {
+                pending.push((slot, node));
+            }
+            edge_id = edge.next;
+        }
+    }
+    if view.records.iter().any(|row| {
+        let slot = Reference(row.reference).index() as usize;
+        !seen[slot] && !reserved(slot, row.names)
+    }) {
+        return Err(invalid("unreachable record in incremental MFT"));
+    }
+    Ok(entries)
+}
+
+fn reserved(slot: usize, names: u32) -> bool {
+    (12..=15).contains(&slot) && names == 0
+}
+
+fn packed_entry(record: &raw::Record, parent: Option<NodeId>, name: String) -> Entry {
+    Entry {
+        parent,
+        name,
+        kind: match record.kind {
+            0 => Kind::File,
+            1 => Kind::Dir,
+            _ => Kind::Link,
+        },
+        flags: win::stat_flags(record.flags),
+        logical: record.logical,
+        allocated: record.allocated,
+        created: win::unix_seconds(record.created),
+        modified: win::unix_seconds(record.modified),
+        file_id: record.reference,
+        links: record.links,
+    }
+}
+
+#[derive(Debug)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct IncrementalTiming {
+    pub unpack: Duration,
+    pub journal: Duration,
+    pub resolve: Duration,
+    pub assemble: Duration,
+    pub slots_read: usize,
+}
+
+pub(crate) fn incremental(
+    volume: &str,
+    base: &UsnCheckpoint,
+    image: &raw::View<'_>,
+    metadata_refs: &[u64],
+    limit: usize,
+) -> Result<(Observations, u64, IncrementalTiming), String> {
+    let journal_start = Instant::now();
+    let mut disk = Mft::open(volume, 0).map_err(|error| format!("mft_open_failed: {error}"))?;
+    let high = *disk.journal.as_ref().map_err(Clone::clone)?;
+    let changes = usn::changes(&disk.volume, base, high, limit)?;
+    let journal_time = journal_start.elapsed();
+    let unpack_start = Instant::now();
+    let slots = raw::count((disk.valid / disk.record_size as u64) as usize)
+        .map_err(|error| format!("mft_geometry_changed: {error}"))?;
+    if slots < image.slots {
+        return Err("mft_shrank".into());
+    }
+    let owners = extension_owners(image)
+        .map_err(|error| format!("invalid_incremental_baseline: {error}"))?;
+    let unpack = unpack_start.elapsed();
+    let resolve_start = Instant::now();
+    let mut pending: BTreeSet<_> = changes.iter().map(|reference| reference.index()).collect();
+    // NTFS can update these fixed metadata files without a normal file operation.
+    pending.extend(0..12);
+    pending.extend(metadata_refs.iter().map(|&id| Reference(id).index()));
+    let mut response = vec![0; disk.record_size + size_of::<NTFS_FILE_RECORD_OUTPUT_BUFFER>()];
+    let budget = limit.saturating_add(12).saturating_add(metadata_refs.len());
+    let edits = apply_changes(slots, &owners, pending, budget, |slot| {
+        disk.live_record(slot, &mut response)
+    })?;
+    let resolve = resolve_start.elapsed();
+    let current = usn::query(&disk.volume)?;
+    if current.id != high.id || current.first > high.next || current.next < high.next {
+        return Err("journal_changed_during_read".into());
+    }
+    let slots_read = edits.len();
+    let merge_start = Instant::now();
+    let image = merge_edits(image, slots, edits)
+        .map_err(|error| format!("incremental_edit_failed: {error}"))?;
+    let unpack = unpack + merge_start.elapsed();
+    let assemble_start = Instant::now();
+    let entries = assemble_packed(volume, &image)
+        .map_err(|error| format!("incremental_assembly_failed: {error}"))?;
+    let clusters = image
+        .records
+        .iter()
+        .try_fold(0u64, |sum, row| sum.checked_add(row.metadata_clusters));
+    let accounting = clusters.and_then(|clusters| read_accounting(&disk.volume, clusters).ok());
+    let observations = Observations {
+        entries,
+        gaps: Vec::new(),
+        accounting,
+        stable_file_ids: true,
+        raw: Some(image),
+        usn: Some(high.checkpoint()),
+        incremental: None,
+    };
+    let timings = IncrementalTiming {
+        unpack,
+        journal: journal_time,
+        resolve,
+        assemble: assemble_start.elapsed(),
+        slots_read,
+    };
+    Ok((observations, changes.len() as u64, timings))
+}
+
+#[cfg(test)]
+pub(crate) fn profile_live_records(volume: &str, raw: &raw::View<'_>, samples: &[usize]) {
+    let slots: Vec<_> = raw
+        .records
+        .iter()
+        .filter(|record| record.kind == 0 && record.allocated != 0)
+        .map(|record| Reference(record.reference).index())
+        .collect();
+    for &sample in samples {
+        assert!(slots.len() >= sample);
+        let mut disk = Mft::open(volume, 0).unwrap();
+        let mut buffer = vec![0; disk.record_size + size_of::<NTFS_FILE_RECORD_OUTPUT_BUFFER>()];
+        let start = Instant::now();
+        let failed = (0..sample)
+            .filter(|index| {
+                let slot = slots[index * slots.len() / sample];
+                disk.live_record(slot, &mut buffer).is_err()
+            })
+            .count();
+        eprintln!(
+            "{volume} record_queries={sample} elapsed={:?} errors={failed}",
+            start.elapsed()
+        );
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn audit_live_allocation_changes(
+    volume: &str,
+    before: &raw::View<'_>,
+    after: &raw::View<'_>,
+    incremental: &UsnCheckpoint,
+    full: &UsnCheckpoint,
+) -> Result<(), String> {
+    let handle = win::volume_handle(volume).map_err(|error| error.to_string())?;
+    let later = usn::query(&handle)?;
+    if full.journal_id != later.id {
+        return Err("the journal changed after the full comparison".into());
+    }
+    let full_start = usn::Journal { next: full.next_usn, ..later };
+    let read = |base, high| {
+        usn::changes(&handle, base, high, 100_000)
+            .map(|ids| ids.into_iter().collect::<std::collections::HashSet<_>>())
+    };
+    let before_full = read(incremental, full_start)?;
+    let after_full_started = read(full, later)?;
+    let mut groups = [(0usize, 0u64, 0u64); 3];
+    let includes = |changed: &std::collections::HashSet<Reference>, old: Option<&raw::Record>, new: Option<&raw::Record>| {
+        [(before, old), (after, new)].into_iter().any(|(image, row)| {
+            row.is_some_and(|row| {
+                changed.contains(&Reference(row.reference)) || image.extensions(row).is_ok_and(|extensions| {
+                    extensions.iter().any(|&id| changed.contains(&Reference(id)))
+                })
+            })
+        })
+    };
+    let allocated = |row: Option<&raw::Record>| row.filter(|row| row.kind == 0 && row.names != 0)
+        .map_or(0, |row| row.allocated);
+    let mut left = before.records.iter().peekable();
+    let mut right = after.records.iter().peekable();
+    loop {
+        let (old, new) = match (left.peek(), right.peek()) {
+            (None, None) => break,
+            (Some(_), None) => (left.next(), None),
+            (None, Some(_)) => (None, right.next()),
+            (Some(a), Some(b)) => match Reference(a.reference).index().cmp(&Reference(b.reference).index()) {
+                std::cmp::Ordering::Less => (left.next(), None),
+                std::cmp::Ordering::Equal => (left.next(), right.next()),
+                std::cmp::Ordering::Greater => (None, right.next()),
+            },
+        };
+        let (previous, current) = (allocated(old), allocated(new));
+        if previous == current {
+            continue;
+        }
+        let group = if includes(&before_full, old, new) { 0 }
+            else if includes(&after_full_started, old, new) { 1 } else { 2 };
+        groups[group].0 += 1;
+        groups[group].1 += current.saturating_sub(previous);
+        groups[group].2 += previous.saturating_sub(current);
+    }
+    for (label, (records, added, removed)) in
+        ["before_full_start", "after_full_start", "no_matching_usn"].into_iter().zip(groups)
+    {
+        eprintln!("{label} slots={records} added={added} removed={removed} net={}", i128::from(added) - i128::from(removed));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 pub(crate) fn ntfs_space(volume: &str) -> io::Result<(u64, u64)> {
     let accounting = read_accounting(&win::volume_handle(volume)?, 0)?;
@@ -1070,6 +1689,9 @@ fn assemble(
         gaps,
         accounting: None,
         stable_file_ids: true,
+        raw: None,
+        usn: None,
+        incremental: None,
     })
 }
 
@@ -1258,6 +1880,7 @@ mod tests {
             reference: Reference::of(id as u64, 1),
             kind: Kind::Dir,
             links: 1,
+            extensions: Vec::new(),
             details: Details {
                 names: vec![Name {
                     parent: Reference::of(parent as u64, 1),
@@ -1315,6 +1938,8 @@ mod tests {
             volume_size: 0,
             volume_free: 0,
             accounting: obs.accounting,
+            usn: None,
+            incremental: None,
             gaps: obs.gaps,
         });
         for entry in obs.entries {
@@ -1340,6 +1965,7 @@ mod tests {
                 reference: Reference::of(id as u64, 1),
                 kind: Kind::File,
                 links: 0,
+                extensions: Vec::new(),
                 details: Details::default(),
             });
         }

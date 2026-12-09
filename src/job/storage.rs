@@ -1,5 +1,5 @@
 use super::{retention::Retention, JobError, SnapshotInfo};
-use crate::index::{snapshot, Index, MemoryIndex, Meta};
+use crate::index::{raw, snapshot, Index, MemoryIndex, Meta};
 use serde::{de::DeserializeOwned, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -117,9 +117,12 @@ impl Store {
         &self,
         index: &MemoryIndex,
         id: &str,
+        raw: Option<&raw::Image>,
     ) -> io::Result<StagedSnapshot> {
         let temp = self.output(id, ".snapshot.tmp")?;
-        match snapshot::write(index, &temp).and_then(|()| snapshot::Snapshot::open(&temp, true)) {
+        match snapshot::write(index, &temp, raw)
+            .and_then(|()| snapshot::Snapshot::open(&temp, true))
+        {
             Ok(checked) => Ok(StagedSnapshot {
                 path: temp,
                 checked,
@@ -219,7 +222,7 @@ impl Store {
 
     #[cfg(test)]
     pub(super) fn publish(&self, index: &MemoryIndex, id: &str) -> io::Result<PathBuf> {
-        let staged = self.stage_snapshot(index, id)?;
+        let staged = self.stage_snapshot(index, id, None)?;
         self.commit_snapshot(&staged, id)
     }
 
@@ -333,6 +336,17 @@ impl Store {
             }
         }
         last_error.map_or(Ok(None), Err)
+    }
+
+    pub(super) fn incremental_base(
+        &self,
+        volume_guid: &str,
+    ) -> io::Result<Option<snapshot::Snapshot>> {
+        let Some((path, _)) = self.catalog(volume_guid)?.into_iter().next() else {
+            return Ok(None);
+        };
+        let marker = self.marker(&path);
+        snapshot::Snapshot::open_verified(&path, true, marker.as_ref()).map(Some)
     }
 
     fn output(&self, id: &str, suffix: &str) -> io::Result<PathBuf> {

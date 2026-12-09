@@ -1,5 +1,5 @@
 use super::memory::{Arrays, Node};
-use super::{Accounting, Gap, MemoryIndex, Meta, NodeId};
+use super::{raw, Accounting, Gap, IncrementalInfo, MemoryIndex, Meta, NodeId, UsnCheckpoint};
 use bytemuck::{cast_slice, try_cast_slice, Pod, Zeroable};
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
@@ -9,7 +9,7 @@ use std::path::Path;
 use xxhash_rust::xxh3::{xxh3_128, Xxh3};
 
 const MAGIC: [u8; 8] = *b"TSAINDEX";
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 const CHECKSUM_BYTES: usize = size_of::<u128>();
 
 // All integers are little-endian. The header and arrays are naturally aligned.
@@ -33,6 +33,7 @@ struct Layout {
     groups: Range<usize>,
     names: Range<usize>,
     meta: Range<usize>,
+    raw: Option<Range<usize>>,
     checksum: Option<Range<usize>>,
 }
 
@@ -40,7 +41,7 @@ impl Layout {
     fn new(header: Header, len: u64) -> io::Result<Self> {
         if !cfg!(target_endian = "little")
             || header.magic != MAGIC
-            || !matches!(header.version, 1 | VERSION)
+            || !(1..=VERSION).contains(&header.version)
             || header.root >= header.nodes
             || header.children != header.nodes - 1
             || header.groups > header.nodes
@@ -54,14 +55,28 @@ impl Layout {
             Some(start..position)
         };
         let layout = (|| {
+            let nodes = section(u64::from(header.nodes) * size_of::<Node>() as u64)?;
+            let children = section(u64::from(header.children) * 4)?;
+            let groups = section(u64::from(header.groups) * 4)?;
+            let names = section(u64::from(header.names))?;
+            let meta = section(header.meta_len)?;
+            let raw = if header.version == VERSION {
+                let padding = section(pad8(meta.end) as u64)?;
+                let end = usize::try_from(len).ok()?.checked_sub(CHECKSUM_BYTES)?;
+                let range = section(end.checked_sub(padding.end)? as u64)?;
+                (!range.is_empty()).then_some(range)
+            } else {
+                None
+            };
             Some(Self {
                 root: header.root,
-                nodes: section(u64::from(header.nodes) * size_of::<Node>() as u64)?,
-                children: section(u64::from(header.children) * 4)?,
-                groups: section(u64::from(header.groups) * 4)?,
-                names: section(u64::from(header.names))?,
-                meta: section(header.meta_len)?,
-                checksum: if header.version == VERSION {
+                nodes,
+                children,
+                groups,
+                names,
+                meta,
+                raw,
+                checksum: if header.version >= 2 {
                     Some(section(CHECKSUM_BYTES as u64)?)
                 } else {
                     None
@@ -71,6 +86,10 @@ impl Layout {
         .filter(|layout| layout.checksum.as_ref().unwrap_or(&layout.meta).end as u64 == len);
         layout.ok_or_else(|| invalid("invalid snapshot length"))
     }
+}
+
+fn pad8(offset: usize) -> usize {
+    (8 - offset % 8) % 8
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -97,6 +116,10 @@ struct DiskMeta {
     volume_free: u64,
     #[serde(default)]
     accounting: Option<Accounting>,
+    #[serde(default)]
+    usn: Option<UsnCheckpoint>,
+    #[serde(default)]
+    incremental: Option<IncrementalInfo>,
     #[serde(with = "gap_vec")]
     gaps: Vec<Gap>,
 }
@@ -128,7 +151,7 @@ struct MetaValue {
     stable_file_ids: Option<bool>,
 }
 
-pub(crate) fn write(index: &MemoryIndex, path: &Path) -> io::Result<()> {
+pub(crate) fn write(index: &MemoryIndex, path: &Path, raw: Option<&raw::Image>) -> io::Result<()> {
     if !cfg!(target_endian = "little") {
         return Err(invalid("snapshot format requires little-endian byte order"));
     }
@@ -149,14 +172,26 @@ pub(crate) fn write(index: &MemoryIndex, path: &Path) -> io::Result<()> {
     let file = OpenOptions::new().write(true).create_new(true).open(path)?;
     let mut writer = BufWriter::new(file);
     let mut hash = Xxh3::new();
-    for bytes in [
+    let prefix = [
         bytemuck::bytes_of(&header),
         cast_slice(&index.nodes),
         cast_slice(&index.children),
         cast_slice(&index.groups),
         index.names.as_bytes(),
         &meta,
-    ] {
+    ];
+    let padding = [0; 8];
+    let raw_header = raw.map(raw::Image::header).transpose()?;
+    let raw_sections = raw
+        .zip(raw_header.as_ref())
+        .into_iter()
+        .flat_map(|(image, header)| image.sections(header));
+    let length = prefix.iter().map(|section| section.len()).sum();
+    for bytes in prefix
+        .into_iter()
+        .chain([&padding[..pad8(length)]])
+        .chain(raw_sections)
+    {
         hash.update(bytes);
         writer.write_all(bytes)?;
     }
@@ -270,6 +305,14 @@ impl Data {
 }
 
 impl Snapshot {
+    pub(crate) fn raw(&self) -> io::Result<Option<raw::View<'_>>> {
+        self.layout
+            .raw
+            .clone()
+            .map(|span| raw::View::decode(&self.data.bytes()[span]))
+            .transpose()
+    }
+
     pub(crate) fn open(path: &Path, mmap: bool) -> io::Result<Self> {
         Self::open_verified(path, mmap, None)
     }

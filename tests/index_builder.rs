@@ -35,6 +35,8 @@ fn builder() -> IndexBuilder {
         volume_size: 0,
         volume_free: 0,
         accounting: None,
+        usn: None,
+        incremental: None,
         gaps: Vec::new(),
     })
 }

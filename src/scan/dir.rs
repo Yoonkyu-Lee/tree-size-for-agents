@@ -232,6 +232,9 @@ pub(crate) fn scan(
             gaps,
             accounting: None,
             stable_file_ids,
+            raw: None,
+            usn: None,
+            incremental: None,
         },
         cost,
     ))
