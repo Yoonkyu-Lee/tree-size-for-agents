@@ -1,6 +1,8 @@
 //! 명령줄 해석과 JSON 출력 봉투. 계약은 work/contract.md. (W2)
 
 mod args;
+mod evidence;
+mod exclusion;
 mod help;
 mod output;
 
@@ -35,12 +37,18 @@ pub fn run() -> i32 {
         if args.first().is_some_and(|arg| arg == "__scan") {
             return job::run_worker(&args[1..]);
         }
+        if args.first().is_some_and(|arg| arg == "serve") {
+            return crate::serve::run(&args[1..]);
+        }
         let pretty = args.iter().any(|arg| arg == "--pretty");
+        if args.first().is_some_and(|arg| arg == "journal") {
+            return emit(evidence::command(&args[1..]), pretty);
+        }
         match help::text(&args) {
             Ok(Some(help)) => {
                 i32::from(std::io::stdout().lock().write_all(help.as_bytes()).is_err())
             }
-            Ok(None) => emit(args::parse(&args).and_then(execute), pretty),
+            Ok(None) => evidence::run(&args, pretty),
             Err(error) => emit(Err(error), pretty),
         }
     })) {
@@ -83,19 +91,27 @@ impl Error {
 }
 
 fn emit(result: Result<Vec<u8>, Error>, pretty: bool) -> i32 {
-    let (code, bytes) = response(result, pretty);
-    if std::io::stdout().lock().write_all(&bytes).is_err() {
+    let (code, bytes) = response(result, pretty, None);
+    if !write_stdout(&bytes) {
         1
     } else {
         code
     }
 }
 
-fn response(result: Result<Vec<u8>, Error>, pretty: bool) -> (i32, Vec<u8>) {
+fn write_stdout(bytes: &[u8]) -> bool {
+    std::io::stdout().lock().write_all(bytes).is_ok()
+}
+
+fn response(
+    result: Result<Vec<u8>, Error>,
+    pretty: bool,
+    evidence_id: Option<&str>,
+) -> (i32, Vec<u8>) {
     match result {
         Ok(bytes) => (0, bytes),
         Err(error) => {
-            let value = json!({"ok": false, "error": {
+            let value = json!({"ok": false, "evidence_id": evidence_id, "error": {
                 "code": error.code, "message": error.message, "hint": error.hint,
             }});
             let code = if error.code == "BAD_ARGS" { 2 } else { 1 };
@@ -107,13 +123,38 @@ fn response(result: Result<Vec<u8>, Error>, pretty: bool) -> (i32, Vec<u8>) {
     }
 }
 
-fn execute(options: Options) -> Result<Vec<u8>, Error> {
+pub fn run_readonly(args: &[String], exclude: &[String]) -> (i32, Vec<u8>) {
+    let result = panic::catch_unwind(AssertUnwindSafe(|| {
+        let options = args::parse(args)?;
+        if matches!(options.command, Command::Scan { .. }) {
+            return Err(Error::bad(
+                "The read-only API accepts only drives, status and snapshot queries.",
+            ));
+        }
+        if options.max_bytes > 256 * 1024 {
+            return Err(Error::bad(
+                "--max-bytes must not exceed 262144 for the read-only API.",
+            ));
+        }
+        execute(options, None, exclude)
+    }))
+    .unwrap_or_else(|_| Err(Error::internal("The read-only query panicked.")));
+    response(result, args.iter().any(|arg| arg == "--pretty"), None)
+}
+
+fn execute(
+    mut options: Options,
+    evidence_id: Option<&str>,
+    additional_exclusions: &[String],
+) -> Result<Vec<u8>, Error> {
+    exclusion::apply(&mut options, additional_exclusions)?;
     let volume = format!("{}:", options.volume);
     let frame = |snapshot, data| Frame {
         snapshot,
         data,
         max_bytes: options.max_bytes,
         pretty: options.pretty,
+        evidence_id,
     };
     match options.command {
         Command::Scan { backend, wait } => {
@@ -129,6 +170,11 @@ fn execute(options: Options) -> Result<Vec<u8>, Error> {
         Command::Status => {
             let status = job::status(&volume).map_err(|error| job_error(error, &volume, true))?;
             let snapshot = status.latest_snapshot_id.as_ref().map(|id| {
+                if let Ok(index) = job::open_latest(&volume) {
+                    if index.meta().snapshot_id == *id {
+                        return snapshot_json(index.as_ref(), refreshing(&status.phase));
+                    }
+                }
                 let mut snapshot = json!({"id": id, "volume": volume});
                 set_freshness(
                     &mut snapshot,
@@ -144,6 +190,7 @@ fn execute(options: Options) -> Result<Vec<u8>, Error> {
             return drive_page(
                 &options,
                 drives::list_excluding(&options.exclude).map_err(Error::internal)?,
+                evidence_id,
             );
         }
         _ => {}
@@ -165,9 +212,16 @@ fn execute(options: Options) -> Result<Vec<u8>, Error> {
             &options,
             refreshing(&status.phase),
             Some(input),
+            evidence_id,
         )
     } else {
-        execute_query(index.as_ref(), &options, refreshing(&status.phase), None)
+        execute_query(
+            index.as_ref(),
+            &options,
+            refreshing(&status.phase),
+            None,
+            evidence_id,
+        )
     }
 }
 
@@ -185,7 +239,11 @@ impl Rows for DriveRows {
     }
 }
 
-fn drive_page(options: &Options, mut drives: Vec<Drive>) -> Result<Vec<u8>, Error> {
+fn drive_page(
+    options: &Options,
+    mut drives: Vec<Drive>,
+    evidence_id: Option<&str>,
+) -> Result<Vec<u8>, Error> {
     drives.sort_unstable_by(|a, b| a.letter.cmp(&b.letter));
     let generation = format!("drives-{:016x}", placement::target_identity(&drives));
     let cursor = query_cursor(options, &generation)?;
@@ -195,6 +253,7 @@ fn drive_page(options: &Options, mut drives: Vec<Drive>) -> Result<Vec<u8>, Erro
         data: json!({"items": [], "drive_count": rows.len()}),
         max_bytes: options.max_bytes,
         pretty: options.pretty,
+        evidence_id,
     }
     .paginate(&rows, rows.len(), cursor)
 }
@@ -269,6 +328,54 @@ fn set_freshness(snapshot: &mut Value, observed_at: Option<i64>, volume: &str, r
     }
 }
 
+fn snapshot_json(index: &dyn Index, is_refreshing: bool) -> Value {
+    let meta = index.meta();
+    let volume_used = meta.volume_size.saturating_sub(meta.volume_free);
+    let allocated = index.stat(index.root()).allocated;
+    let mut unobserved = i128::from(volume_used) - i128::from(allocated);
+    let mut snapshot = json!({
+        "id": meta.snapshot_id,
+        "volume": meta.volume,
+        "volume_guid": meta.volume_guid,
+        "backend": meta.backend,
+        "gaps": {
+            "count": meta.gaps.len(),
+            "sample": meta.gaps.iter().take(3).map(|gap| json!({"path": gap.path, "reason": gap.reason})).collect::<Vec<_>>(),
+        },
+        "volume_used": volume_used,
+        "volume_used_h": human(volume_used),
+    });
+    if let Some(accounting) = &meta.accounting {
+        unobserved = i128::from(accounting.physical_used_bytes)
+            - i128::from(allocated)
+            - i128::from(accounting.non_data_metadata_bytes);
+        for (field, bytes) in [
+            ("physical_used", accounting.physical_used_bytes),
+            ("reserved_free", accounting.reserved_free_bytes),
+            ("filesystem_metadata", accounting.non_data_metadata_bytes),
+        ] {
+            snapshot[field] = json!(bytes);
+            snapshot[format!("{field}_h")] = json!(human(bytes));
+        }
+        snapshot["accounting_observed_at"] = json!(utc(accounting.observed_at));
+    }
+    let unobserved = unobserved.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
+    snapshot["unobserved"] = json!(unobserved);
+    let size = human(unobserved.unsigned_abs());
+    snapshot["unobserved_h"] = json!(if unobserved < 0 {
+        format!("-{size}")
+    } else {
+        size
+    });
+    set_freshness(
+        &mut snapshot,
+        Some(meta.finished_at),
+        &meta.volume,
+        is_refreshing,
+    );
+    snapshot
+}
+
 fn job_error(error: JobError, volume: &str, scan: bool) -> Error {
     match error {
         JobError::NotElevated => Error::new(
@@ -281,6 +388,7 @@ fn job_error(error: JobError, volume: &str, scan: bool) -> Error {
             message,
             "Check that the requested volume is mounted.",
         ),
+        JobError::VolumeExcluded(volume) => exclusion::blocked(&volume),
         JobError::NoSnapshot(_) => Error::new(
             "NO_SNAPSHOT",
             format!("No published snapshot for {volume}."),
@@ -296,8 +404,10 @@ fn job_error(error: JobError, volume: &str, scan: bool) -> Error {
 /// Run a query against a supplied snapshot using the same parser and output as the executable.
 pub fn query_snapshot(index: &dyn Index, args: &[String], refreshing: bool) -> (i32, Vec<u8>) {
     response(
-        args::parse(args).and_then(|options| execute_query(index, &options, refreshing, None)),
+        args::parse(args)
+            .and_then(|options| execute_query(index, &options, refreshing, None, None)),
         false,
+        None,
     )
 }
 
@@ -314,8 +424,10 @@ pub fn placement_snapshot(
         host,
     };
     response(
-        args::parse(args).and_then(|options| execute_query(index, &options, false, Some(input))),
+        args::parse(args)
+            .and_then(|options| execute_query(index, &options, false, Some(input), None)),
         false,
+        None,
     )
 }
 
@@ -355,6 +467,7 @@ fn execute_query(
     options: &Options,
     is_refreshing: bool,
     placement: Option<PlacementInput<'_>>,
+    evidence_id: Option<&str>,
 ) -> Result<Vec<u8>, Error> {
     let meta = index.meta();
     let snapshot_id = &meta.snapshot_id;
@@ -390,30 +503,7 @@ fn execute_query(
     } else {
         meta.finished_at
     };
-    let volume_used = meta.volume_size.saturating_sub(meta.volume_free);
-    let allocated = index.stat(index.root()).allocated;
-    let unobserved = i128::from(volume_used) - i128::from(allocated);
-    let unobserved = unobserved.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
-    let mut snapshot = json!({
-        "id": snapshot_id,
-        "volume": meta.volume,
-        "volume_guid": meta.volume_guid,
-        "backend": meta.backend,
-        "gaps": {
-            "count": meta.gaps.len(),
-            "sample": meta.gaps.iter().take(3).map(|gap| json!({"path": gap.path, "reason": gap.reason})).collect::<Vec<_>>(),
-        },
-        "volume_used": volume_used,
-        "volume_used_h": human(volume_used),
-        "unobserved": unobserved,
-        "unobserved_h": if unobserved < 0 { format!("-{}", human(unobserved.unsigned_abs())) } else { human(unobserved as u64) },
-    });
-    set_freshness(
-        &mut snapshot,
-        Some(meta.finished_at),
-        &meta.volume,
-        is_refreshing,
-    );
+    let snapshot = snapshot_json(index, is_refreshing);
     let stat = index.stat(scope);
     let mut data = json!({
         "path": index.path(scope),
@@ -513,7 +603,20 @@ fn execute_query(
             data["work"] = json!([]);
             data["kept"] = json!([]);
             data["observations"] = json!([]);
-            data["target_candidates"] = json!([]);
+            let mut candidates: Vec<_> = report.candidates.iter().map(|candidate| json!({
+                "letter": candidate["letter"], "volume_guid": candidate["volume_guid"],
+                "free": candidate["free"], "free_h": candidate["free_h"],
+                "detachable": candidate["detachable"], "model": candidate["model"],
+                "media": candidate["media"], "bus": candidate["bus"], "health": candidate["health"],
+                "blocked_reason": candidate["blocked_reason"],
+            })).collect();
+            if candidates.is_empty() {
+                if let Some(target) = target {
+                    candidates.push(json!({"letter": target, "volume_guid": null, "free": null}));
+                }
+            }
+            data["target_candidate_count"] = json!(candidates.len());
+            data["target_candidates"] = json!(candidates);
             data["total_frees"] = json!(report.total_frees);
             data["total_frees_h"] = json!(human(report.total_frees));
             if cursor.offset == 0 {
@@ -524,7 +627,6 @@ fn execute_query(
             }
             data["work_count"] = json!(report.work.len());
             data["observation_count"] = json!(report.observations.len());
-            data["target_candidate_count"] = json!(report.candidates.len());
             let mut recommendations = std::collections::BTreeMap::new();
             for item in &report.work {
                 if let Some(kind) = item["recommendation"].as_str() {
@@ -558,6 +660,7 @@ fn execute_query(
         data,
         max_bytes: options.max_bytes,
         pretty: options.pretty,
+        evidence_id,
     }
     .paginate(&rows, rows.len().min(limit), cursor)
 }
@@ -586,10 +689,7 @@ impl Rows for QueryRows<'_> {
             }
             ResultRows::Insights(rows) => rows.findings.len() + rows.unexplained.len(),
             ResultRows::Placement(report) => {
-                report.work.len()
-                    + report.kept.len()
-                    + report.observations.len()
-                    + report.candidates.len()
+                report.work.len() + report.kept.len() + report.observations.len()
             }
         }
     }
@@ -635,7 +735,6 @@ impl Rows for QueryRows<'_> {
             let kept = &report.kept[next.min(report.kept.len())..];
             let next = next.saturating_sub(report.kept.len());
             let observations = &report.observations[next.min(report.observations.len())..];
-            let targets = &report.candidates[next.saturating_sub(report.observations.len())..];
             let work_allocated: u64 = work
                 .iter()
                 .map(|row| row["subject"]["allocated"].as_u64().unwrap_or(0))
@@ -651,7 +750,6 @@ impl Rows for QueryRows<'_> {
             rest["work"] = json!({"count": work.len() + kept.len(), "allocated": work_allocated + kept_allocated,
                                  "allocated_h": human(work_allocated + kept_allocated), "kept_count": kept.len()});
             rest["observations"] = json!({"count": observations.len(), "observed_allocated": observed, "observed_allocated_h": human(observed)});
-            rest["target_candidates"] = json!({"count": targets.len()});
         }
     }
 
@@ -699,13 +797,7 @@ impl Rows for QueryRows<'_> {
                     return ("kept", item);
                 }
                 let position = position - report.kept.len();
-                if let Some(observation) = report.observations.get(position) {
-                    return ("observations", observation.clone());
-                }
-                (
-                    "target_candidates",
-                    report.candidates[position - report.observations.len()].clone(),
-                )
+                ("observations", report.observations[position].clone())
             }
         }
     }

@@ -22,6 +22,7 @@ fn index_fixture(snapshot: &str, delta: u64, mixed: bool) -> MemoryIndex {
         nodes: 0,
         volume_size: 512 * GIB,
         volume_free: 64 * GIB,
+        accounting: None,
         gaps: vec![],
     });
     let mut file_id = 0;

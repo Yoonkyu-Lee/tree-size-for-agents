@@ -5,7 +5,7 @@ use crate::index::Index;
 #[cfg(windows)]
 mod lifecycle;
 #[cfg(windows)]
-mod storage;
+pub(crate) mod storage;
 #[cfg(windows)]
 mod worker_process;
 
@@ -53,6 +53,7 @@ pub struct Status {
 pub enum JobError {
     NotElevated,
     VolumeNotFound(String),
+    VolumeExcluded(String),
     NoSnapshot(String),
     Io(String),
 }

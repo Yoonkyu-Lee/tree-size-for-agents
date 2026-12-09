@@ -48,6 +48,9 @@ impl State {
 pub(super) fn start(volume: &str, backend: Backend) -> Result<Ticket, JobError> {
     let key = volume_key(volume)?;
     let volume = format!("{key}:");
+    if scan_excluded(&volume).map_err(JobError::Io)? {
+        return Err(JobError::VolumeExcluded(volume));
+    }
     let volume_guid = win::volume_guid(&volume).map_err(|error| volume_error(&volume, error))?;
     let store = Store::open(key, true).map_err(job_io)?;
     let _lock = store.lock().map_err(job_io)?;
@@ -95,6 +98,12 @@ pub(super) fn start(volume: &str, backend: Backend) -> Result<Ticket, JobError> 
         scan_id: id,
         already_running: false,
     })
+}
+
+fn scan_excluded(volume: &str) -> Result<bool, String> {
+    Ok(crate::drives::read_excluded()?
+        .iter()
+        .any(|excluded| excluded == volume))
 }
 
 pub(super) fn status(volume: &str) -> Result<Status, JobError> {
@@ -262,6 +271,12 @@ pub(super) fn run_worker(args: &[String]) -> i32 {
 }
 
 fn execute(store: &Store, volume: &str, backend: Backend, state: &mut State) -> io::Result<()> {
+    if scan_excluded(volume).map_err(io::Error::other)? {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{volume} is excluded from scanning"),
+        ));
+    }
     check_volume(volume, &state.volume_guid)?;
     let start = Instant::now();
     let mut last = start;
@@ -371,6 +386,7 @@ fn build(
         nodes: 0,
         volume_size,
         volume_free,
+        accounting: obs.accounting,
         gaps: obs.gaps,
     });
     for entry in obs.entries {
@@ -460,14 +476,7 @@ mod tests {
         for input in ["C", "c:", "C:/", "C:\\"] {
             assert_eq!(volume_key(input).unwrap(), 'C');
         }
-        for input in [
-            "E:",
-            "../C",
-            "C:\\Windows",
-            "C::file",
-            "\\\\?\\C:",
-            "C:/../D",
-        ] {
+        for input in ["../C", "C:\\Windows", "C::file", "\\\\?\\C:", "C:/../D"] {
             assert!(matches!(
                 volume_key(input),
                 Err(JobError::VolumeNotFound(_))
@@ -490,6 +499,12 @@ mod tests {
             nodes: 0,
             volume_size: 1024,
             volume_free: 512,
+            accounting: Some(crate::index::Accounting {
+                physical_used_bytes: 768,
+                reserved_free_bytes: 128,
+                non_data_metadata_bytes: 256,
+                observed_at: 2,
+            }),
             gaps: Vec::new(),
         });
         for (parent, name, kind, size) in [
@@ -513,6 +528,20 @@ mod tests {
                 .unwrap();
         }
         builder.build().unwrap()
+    }
+
+    #[test]
+    fn optional_accounting_round_trips_snapshot() {
+        let store = Store::test_store().unwrap();
+        let id = format!("{:032x}", 1);
+        let index = fixture_index(&id, VOLUME_A, 1);
+        let path = store.publish(&index, &id).unwrap();
+        assert_eq!(
+            crate::index::snapshot::read_meta(&path).unwrap().accounting,
+            index.meta().accounting
+        );
+        let latest = select_snapshot(&store, "D:", VOLUME_A, 0).unwrap().unwrap();
+        assert_eq!(latest.meta().accounting, index.meta().accounting);
     }
 
     #[test]

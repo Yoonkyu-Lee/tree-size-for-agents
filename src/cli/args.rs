@@ -158,23 +158,18 @@ pub fn parse(args: &[String]) -> Result<Options, Error> {
             ));
         }
     }
-    let volume = positional_volume
-        .or(explicit_volume)
-        .unwrap_or_else(|| "C".to_owned());
-    if *command_name == "placement" {
-        exclude.insert("E:".to_owned());
-        if exclude.contains(&format!("{volume}:")) {
-            return Err(Error::bad("The source volume is excluded from placement."));
-        }
-    } else if *command_name != "drives" && !exclude.is_empty() {
-        return Err(Error::bad("--exclude applies to drives and placement."));
-    }
+    let volume = if *command_name == "drives" {
+        String::new()
+    } else {
+        positional_volume
+            .or(explicit_volume)
+            .map_or_else(default_volume, Ok)?
+    };
     let mut hasher = DefaultHasher::new();
     command_name.hash(&mut hasher);
     volume.hash(&mut hasher);
     path.hash(&mut hasher);
     named.hash(&mut hasher);
-    exclude.hash(&mut hasher);
     let fingerprint = hasher.finish();
 
     let command = match *command_name {
@@ -243,13 +238,8 @@ pub fn parse(args: &[String]) -> Result<Options, Error> {
         "drives" => Command::Drives,
         "placement" => {
             let target = named.remove("--target").map(volume_key).transpose()?;
-            if target
-                .as_ref()
-                .is_some_and(|target| target == &volume || exclude.contains(&format!("{target}:")))
-            {
-                return Err(Error::bad(
-                    "The target must differ from the source and cannot be excluded.",
-                ));
+            if target.as_ref() == Some(&volume) {
+                return Err(Error::bad("The target must differ from the source."));
             }
             Command::Placement {
                 min_size: size(named.remove("--min-size").unwrap_or("1GB"))?,
@@ -283,6 +273,17 @@ pub fn parse(args: &[String]) -> Result<Options, Error> {
         fingerprint,
         exclude: exclude.into_iter().collect(),
     })
+}
+
+fn default_volume() -> Result<String, Error> {
+    if let Some(volume) = std::env::var("SystemDrive")
+        .ok()
+        .and_then(|value| volume_key(&value).ok())
+    {
+        return Ok(volume);
+    }
+    let working_dir = absolute_query_path(".")?;
+    volume_key(&working_dir[..2])
 }
 
 fn absolute_query_path(path: &str) -> Result<String, Error> {

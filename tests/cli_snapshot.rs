@@ -12,6 +12,14 @@ fn fixture(id: &str) -> IndexBuilder {
 }
 
 fn fixture_at(id: &str, observed: i64) -> IndexBuilder {
+    with_accounting(id, observed, None)
+}
+
+fn with_accounting(
+    id: &str,
+    observed: i64,
+    accounting: Option<tsa::index::Accounting>,
+) -> IndexBuilder {
     IndexBuilder::new(Meta {
         snapshot_id: id.to_owned(),
         volume: "C:".to_owned(),
@@ -22,8 +30,43 @@ fn fixture_at(id: &str, observed: i64) -> IndexBuilder {
         nodes: 0,
         volume_size: 500_000_000_000,
         volume_free: 400_000_000_000,
+        accounting,
         gaps: Vec::new(),
     })
+}
+
+#[test]
+fn accounting_residual_does_not_subtract_reserved_free_twice() {
+    let mut index = with_accounting(
+        "accounting",
+        OBSERVED,
+        Some(tsa::index::Accounting {
+            physical_used_bytes: 90_000_000_000,
+            reserved_free_bytes: 10_000_000_000,
+            non_data_metadata_bytes: 2_000_000_000,
+            observed_at: OBSERVED - 10,
+        }),
+    );
+    let root = push(&mut index, None, "C:", Kind::Dir, 0, 1, 1);
+    push(
+        &mut index,
+        Some(root),
+        "data.bin",
+        Kind::File,
+        85_000_000_000,
+        2,
+        1,
+    );
+    let (_, value, _) = query(&index.build().unwrap(), &["top"]);
+    let snapshot = &value["snapshot"];
+    assert_eq!(snapshot["volume_used"], 100_000_000_000_u64);
+    assert_eq!(snapshot["physical_used"], 90_000_000_000_u64);
+    assert_eq!(snapshot["reserved_free"], 10_000_000_000_u64);
+    assert_eq!(snapshot["filesystem_metadata"], 2_000_000_000_u64);
+    assert_eq!(snapshot["unobserved"], 3_000_000_000_u64);
+    let (_, value, _) = query(&hardlinks(), &["top"]);
+    assert!(value["snapshot"].get("reserved_free").is_none());
+    assert!(value["snapshot"].get("filesystem_metadata").is_none());
 }
 
 fn push(

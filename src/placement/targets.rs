@@ -46,9 +46,7 @@ pub fn target_identity(drives: &[Drive]) -> u64 {
 }
 
 pub(super) fn excluded(letter: &str, exclude: &[String]) -> bool {
-    // E: is outside the placement experiment even when omitted from --exclude.
-    letter.eq_ignore_ascii_case("E:")
-        || exclude.iter().any(|item| letter.eq_ignore_ascii_case(item))
+    exclude.iter().any(|item| letter.eq_ignore_ascii_case(item))
 }
 
 pub(super) fn candidates<'a>(

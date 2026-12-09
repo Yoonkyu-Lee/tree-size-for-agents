@@ -24,6 +24,7 @@ impl Fixture {
                 nodes: 0,
                 volume_size: 0,
                 volume_free: 0,
+                accounting: None,
                 gaps: vec![],
             }),
             next_file_id: 1,

@@ -47,7 +47,7 @@ pub(crate) fn volume_guid(volume: &str) -> io::Result<String> {
 }
 
 pub(crate) fn local_volume(volume: &str) -> io::Result<()> {
-    if !matches!(volume, "C:" | "D:") {
+    if !matches!(volume.as_bytes(), [b'A'..=b'Z', b':']) {
         return Err(io::Error::from_raw_os_error(15));
     }
     let name = wide(volume);

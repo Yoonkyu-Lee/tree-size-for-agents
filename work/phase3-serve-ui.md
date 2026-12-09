@@ -33,6 +33,12 @@ GET /api/journal?after=<id>&limit=100               근거 기록(새 항목만)
 GET /api/evidence/<id>                              한 항목 전체(당시 response 포함) + "now": 그 스냅샷이 아직 열리는지, 현재 최신 snapshot_id, 볼륨이 연결돼 있는지
 GET /                                                ui/ 의 정적 파일
 ```
+### API 응답 형태 (W1 확정, 2026-12-09)
+- `GET /api/journal` → `{"ok":true,"data":{"entries":[{id, at, args, exit_code, snapshot_id, volume_guid}]}}`
+- `GET /api/evidence/<id>` → `{"ok":true,"data":{id, at, args, exit_code, snapshot_id, volume_guid, "response":<당시 응답 JSON 객체>, "now":{snapshot_available, latest_snapshot_id, volume_connected}}}`. 스냅샷이나 볼륨과 무관한 근거는 now의 해당 값이 null, 열 수 없거나 분리됐으면 false.
+- `tsa serve` 시작 출력: `{"ok":true,"url":"http://127.0.0.1:<port>/#<token>"}`
+- 오류는 CLI와 같은 오류 봉투와 알맞은 HTTP 상태 코드(401 토큰, 403 Host/Origin, 404 없는 ID, 405 GET 외).
+
 `/api/run`은 cli의 조회 실행 함수를 그대로 부른다(같은 인자 해석, 같은 출력). 필요한 공개 함수는 W2가 cli에 둔다: `pub fn run_readonly(args: &[String], exclude: &[String]) -> (i32, Vec<u8>)`(기록하지 않음, 허용 명령 밖이면 BAD_ARGS). UI용으로 `--max-bytes` 상한은 256 KiB까지 허용한다.
 
 ## 화면 (W2, 한국어 UI, JSON 필드와 규칙 ID는 그대로 표시)

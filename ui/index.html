@@ -1,4 +1,79 @@
 <!doctype html>
-<meta charset="utf-8">
-<title>tsa</title>
-<!-- W2: 화면. 빌드 도구 없이 index.html, app.js, style.css 세 파일. -->
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>tsa · 디스크 근거</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <header class="page-header">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
+      <div><div class="product">tsa</div><h1>디스크 근거</h1></div>
+    </div>
+    <p id="connection" class="connection" role="status">서버 연결 확인 중</p>
+  </header>
+  <main class="page">
+    <section aria-labelledby="devices-title" class="device-section">
+      <h2 id="devices-title">드라이브와 스냅샷</h2>
+      <div id="devices" class="device-grid"></div>
+    </section>
+    <nav class="tabs" aria-label="화면 선택">
+      <button type="button" data-view="evidence" aria-current="page">근거 기록</button>
+      <button type="button" data-view="explore">탐색</button>
+      <button type="button" data-view="recommend">권고</button>
+    </nav>
+    <div id="refresh-note" class="refresh-note" hidden>
+      <span id="refresh-message"></span>
+      <button id="refresh-view" type="button" class="primary">최신 결과 보기</button>
+    </div>
+    <section id="evidence" class="evidence-layout" aria-label="근거 기록">
+      <aside class="panel timeline">
+        <div class="panel-heading"><h2>근거 기록</h2><span id="entry-count" class="secondary"></span></div>
+        <form id="evidence-search" class="search">
+          <label for="evidence-id">근거 ID</label>
+          <div class="form-line">
+            <input id="evidence-id" name="evidence" placeholder="ev-…" type="search" autocomplete="off" maxlength="64">
+            <button class="primary" type="submit">열기</button>
+          </div>
+        </form>
+        <p id="journal-status" class="local-status" role="status"></p>
+        <ul id="timeline" class="timeline-items"></ul>
+      </aside>
+      <article class="panel evidence-detail">
+        <div id="evidence-content" class="content">
+          <div class="empty"><h2>근거를 선택하세요</h2><p>기록에서 응답을 선택하거나 에이전트가 인용한 근거 ID를 입력하세요.</p></div>
+        </div>
+      </article>
+    </section>
+    <section id="explore" class="panel explorer" aria-labelledby="explore-title" hidden>
+      <div class="panel-heading"><h2 id="explore-title">경로 탐색</h2><button id="explore-up" type="button">상위 폴더</button></div>
+      <form id="explore-form" class="controls">
+        <div class="field field-grow"><label for="explore-path">경로</label><input id="explore-path" autocomplete="off"></div>
+        <div class="field"><label for="explore-order">정렬 기준</label><select id="explore-order">
+          <option value="allocated">할당량</option><option value="reclaimable">회수 가능량</option><option value="files">파일 수</option>
+        </select></div>
+        <button class="primary" type="submit">이동</button>
+      </form>
+      <nav id="breadcrumbs" class="breadcrumbs" aria-label="현재 폴더 경로"></nav>
+      <div id="explore-note" class="local-status" role="status"></div>
+      <div id="explore-content" class="content"></div>
+      <div id="current-inspect" class="content inspect" hidden></div>
+    </section>
+    <section id="recommend" class="panel recommendations" aria-labelledby="recommend-title" hidden>
+      <div class="panel-heading"><h2 id="recommend-title">권고</h2></div>
+      <form id="recommend-form" class="controls">
+        <div class="field field-grow"><label for="recommend-path">범위</label><input id="recommend-path" autocomplete="off"></div>
+        <div class="field"><label for="recommend-kind">분석</label><select id="recommend-kind">
+          <option value="insights">용량 패턴 · insights</option><option value="placement">디스크 배치 · placement</option>
+        </select></div>
+        <button class="primary" type="submit">조회</button>
+      </form>
+      <p id="recommend-note" class="local-status" role="status"></p>
+      <div id="recommend-content" class="content"></div>
+    </section>
+  </main>
+</body>
+</html>

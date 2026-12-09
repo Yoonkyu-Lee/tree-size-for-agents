@@ -3,14 +3,14 @@ use super::ntfs::{
     DATA, LIST, REPARSE,
 };
 use super::{windows as win, Observations};
-use crate::index::{flags, Entry, Gap, Kind, NodeId};
+use crate::index::{flags, Accounting, Entry, Gap, Kind, NodeId};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::mem::size_of;
 use std::os::windows::io::AsRawHandle;
 use std::ptr::{null, null_mut};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows_sys::Win32::System::Ioctl::{FSCTL_GET_NTFS_VOLUME_DATA, NTFS_VOLUME_DATA_BUFFER};
 use windows_sys::Win32::System::IO::DeviceIoControl;
 
@@ -209,7 +209,12 @@ pub(crate) fn scan_with(
         }
     }
     let assembly_start = Instant::now();
-    let observations = assemble(volume, records, issues)?;
+    let metadata_clusters = records.iter().flatten().try_fold(0u64, |sum, record| {
+        sum.checked_add(record.details.metadata_clusters)
+    });
+    let mut observations = assemble(volume, records, issues)?;
+    observations.accounting =
+        metadata_clusters.and_then(|clusters| read_accounting(&disk.volume, clusters).ok());
     let assemble = assembly_start.elapsed();
     let auxiliary_read = disk.read_elapsed - bulk_disk_elapsed;
     let decode = decode.saturating_sub(decode_reads);
@@ -379,6 +384,7 @@ impl Extensions {
 struct Mft {
     volume: File,
     cluster: usize,
+    total_clusters: u64,
     alignment: usize,
     sector: usize,
     record_size: usize,
@@ -409,6 +415,8 @@ impl Mft {
         let volume = win::volume_handle_with_flags(volume, flags)?;
         let data = volume_data(&volume)?;
         let cluster = data.BytesPerCluster as usize;
+        let total_clusters =
+            u64::try_from(data.TotalClusters).map_err(|_| invalid("invalid NTFS cluster count"))?;
         let alignment = (data.BytesPerSector as usize).max(4096);
         let record_size = data.BytesPerFileRecordSegment as usize;
         let valid =
@@ -428,6 +436,7 @@ impl Mft {
         let mut disk = Self {
             volume,
             cluster,
+            total_clusters,
             alignment,
             sector: data.BytesPerSector as usize,
             record_size,
@@ -531,10 +540,9 @@ impl Mft {
         let mut list = Vec::new();
         for attr in segment.attributes() {
             let attr = attr?;
+            self.read_details(&mut details, &mut streams, &mut reparse_lcn, &attr)?;
             if attr.kind == LIST {
                 list = self.list(&attr)?;
-            } else {
-                self.read_details(&mut details, &mut streams, &mut reparse_lcn, &attr)?;
             }
         }
         list.retain(|entry| entry.reference != reference);
@@ -631,6 +639,30 @@ impl Mft {
         Ok(())
     }
 
+    fn read_metadata_allocation(&self, details: &mut Details, attr: &Attribute<'_>) {
+        if attr.kind == DATA || !attr.nonresident {
+            return;
+        }
+        let count = attr.runs().and_then(|mut runs| {
+            runs.try_fold(0u64, |count, run| {
+                let run = run?;
+                let Some(lcn) = run.lcn else { return Ok(count) };
+                if lcn
+                    .checked_add(run.clusters)
+                    .is_none_or(|end| end > self.total_clusters)
+                {
+                    return Err(invalid("metadata run outside NTFS volume"));
+                }
+                count
+                    .checked_add(run.clusters)
+                    .ok_or_else(|| invalid("metadata run overflow"))
+            })
+        });
+        if let Ok(count) = count {
+            details.metadata_clusters += count;
+        }
+    }
+
     fn read_details(
         &mut self,
         details: &mut Details,
@@ -641,6 +673,7 @@ impl Mft {
         if attr.kind == DATA {
             return streams.read(details, attr);
         }
+        self.read_metadata_allocation(details, attr);
         if attr.kind != REPARSE || !attr.nonresident {
             return details.read(attr);
         }
@@ -820,14 +853,39 @@ fn volume_data(volume: &File) -> io::Result<NTFS_VOLUME_DATA_BUFFER> {
     Ok(data)
 }
 
+fn read_accounting(volume: &File, metadata_clusters: u64) -> io::Result<Accounting> {
+    let data = volume_data(volume)?;
+    let unit = u64::from(data.BytesPerCluster);
+    let bytes = |clusters| {
+        u64::try_from(clusters)
+            .ok()
+            .and_then(|count| count.checked_mul(unit))
+            .ok_or_else(|| invalid("invalid NTFS cluster count"))
+    };
+    let used = data
+        .TotalClusters
+        .checked_sub(data.FreeClusters)
+        .ok_or_else(|| invalid("invalid NTFS free cluster count"))?;
+    Ok(Accounting {
+        physical_used_bytes: bytes(used)?,
+        reserved_free_bytes: bytes(data.TotalReserved)?,
+        non_data_metadata_bytes: metadata_clusters
+            .checked_mul(unit)
+            .ok_or_else(|| invalid("NTFS metadata allocation overflow"))?,
+        observed_at: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(io::Error::other)?
+            .as_secs() as i64,
+    })
+}
+
 #[cfg(test)]
 pub(crate) fn ntfs_space(volume: &str) -> io::Result<(u64, u64)> {
-    let data = volume_data(&win::volume_handle(volume)?)?;
-    let unit = u64::from(data.BytesPerCluster);
-    let reserved = u64::try_from(data.TotalReserved).map_err(io::Error::other)? * unit;
-    let used =
-        u64::try_from(data.TotalClusters - data.FreeClusters).map_err(io::Error::other)? * unit;
-    Ok((used, reserved))
+    let accounting = read_accounting(&win::volume_handle(volume)?, 0)?;
+    Ok((
+        accounting.physical_used_bytes,
+        accounting.reserved_free_bytes,
+    ))
 }
 
 #[cfg(test)]
@@ -1007,7 +1065,11 @@ fn assemble(
             reason: "corrupt_record".into(),
         });
     }
-    Ok(Observations { entries, gaps })
+    Ok(Observations {
+        entries,
+        gaps,
+        accounting: None,
+    })
 }
 
 fn entry(record: &FileRecord, parent: Option<NodeId>, name: String) -> Entry {
@@ -1250,6 +1312,7 @@ mod tests {
             nodes: 0,
             volume_size: 0,
             volume_free: 0,
+            accounting: obs.accounting,
             gaps: obs.gaps,
         });
         for entry in obs.entries {

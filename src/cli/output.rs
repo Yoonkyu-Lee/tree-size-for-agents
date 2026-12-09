@@ -40,11 +40,12 @@ impl Cursor {
     }
 }
 
-pub struct Frame {
+pub struct Frame<'a> {
     pub snapshot: Value,
     pub data: Value,
     pub max_bytes: usize,
     pub pretty: bool,
+    pub evidence_id: Option<&'a str>,
 }
 
 pub trait Rows {
@@ -55,7 +56,7 @@ pub trait Rows {
 }
 
 struct Page<'a> {
-    frame: Frame,
+    frame: Frame<'a>,
     rows: &'a dyn Rows,
     cached: Vec<(&'static str, Value, u64)>,
     start: usize,
@@ -65,12 +66,13 @@ struct Page<'a> {
     compact: bool,
 }
 
-impl Frame {
+impl Frame<'_> {
     pub fn encode(&self) -> Result<Vec<u8>, Error> {
         let value = json!({
             "ok": true,
             "snapshot": self.snapshot,
             "data": self.data,
+            "evidence_id": self.evidence_id,
         });
         let bytes = serialize(&value, false)?;
         if bytes.len() > self.max_bytes {
@@ -136,6 +138,7 @@ impl Page<'_> {
             "data": data,
             "rest": rest,
             "truncated": next < self.end,
+            "evidence_id": self.frame.evidence_id,
         });
         if next < self.end {
             self.cursor.offset = next;

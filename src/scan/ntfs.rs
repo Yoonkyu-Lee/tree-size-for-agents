@@ -271,7 +271,8 @@ impl<'a> Attribute<'a> {
                 name: self.name.to_vec(),
                 id: self.id,
             },
-            bytes: matches!(self.kind, STANDARD | NAME | DATA | REPARSE).then(|| self.bytes.into()),
+            bytes: (self.nonresident || matches!(self.kind, STANDARD | NAME | DATA | REPARSE))
+                .then(|| self.bytes.into()),
         })
     }
 }
@@ -399,6 +400,7 @@ pub(super) struct Details {
     pub names: Vec<Name>,
     pub logical: u64,
     pub allocated: u64,
+    pub metadata_clusters: u64,
     pub corrupt_allocation: bool,
     pub nonresident_reparse: bool,
 }

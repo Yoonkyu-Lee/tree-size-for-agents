@@ -1,0 +1,416 @@
+{
+  "status": {
+    "ok": true,
+    "snapshot": {
+      "id": "fixture-snapshot",
+      "volume": "C:",
+      "volume_guid": "fixture-c-guid",
+      "observed_at": "2026-12-09T01:00:00Z",
+      "age_s": 120,
+      "backend": "mft",
+      "refreshing": false,
+      "gaps": {
+        "count": 3,
+        "sample": [
+          {
+            "path": "C:\\Work\\Restricted",
+            "reason": "access_denied"
+          }
+        ]
+      },
+      "volume_used": 459323666432,
+      "unobserved": 2102870016,
+      "unobserved_h": "2.0 GB",
+      "reserved_free": 268435456,
+      "reserved_free_h": "256.0 MB",
+      "filesystem_metadata": 1073741824,
+      "filesystem_metadata_h": "1.0 GB"
+    },
+    "data": {
+      "volume": "C:",
+      "phase": "done",
+      "entries_seen": 1550000,
+      "latest_snapshot_id": "fixture-snapshot",
+      "progress": 1
+    },
+    "evidence_id": null
+  },
+  "drives": {
+    "ok": true,
+    "snapshot": null,
+    "data": {
+      "items": [
+        {
+          "letter": "C:",
+          "system": true,
+          "media": "ssd",
+          "bus": "NVMe",
+          "filesystem": "NTFS",
+          "free_h": "36.5 GB",
+          "volume_guid": "fixture-c-guid",
+          "model": "Fixture SSD",
+          "detachable": false,
+          "health": {
+            "ok": true
+          }
+        },
+        {
+          "letter": "D:",
+          "volume_guid": "fixture-d-guid",
+          "free": 7000000000000,
+          "free_h": "6.4 TB",
+          "detachable": true,
+          "media": "hdd",
+          "bus": "USB",
+          "model": "Fixture HDD",
+          "health": {
+            "ok": true
+          }
+        }
+      ]
+    },
+    "evidence_id": null
+  },
+  "tree": {
+    "ok": true,
+    "snapshot": {
+      "id": "fixture-snapshot",
+      "volume": "C:",
+      "volume_guid": "fixture-c-guid",
+      "observed_at": "2026-12-09T01:00:00Z",
+      "age_s": 120,
+      "backend": "mft",
+      "refreshing": false,
+      "gaps": {
+        "count": 3,
+        "sample": [
+          {
+            "path": "C:\\Work\\Restricted",
+            "reason": "access_denied"
+          }
+        ]
+      },
+      "volume_used": 459323666432,
+      "unobserved": 2102870016,
+      "unobserved_h": "2.0 GB",
+      "reserved_free": 268435456,
+      "reserved_free_h": "256.0 MB",
+      "filesystem_metadata": 1073741824,
+      "filesystem_metadata_h": "1.0 GB"
+    },
+    "data": {
+      "path": "C:\\",
+      "scope_allocated": 457220796416,
+      "shared_by_hardlinks": true,
+      "items": [
+        {
+          "id": 1,
+          "kind": "dir",
+          "path": "C:\\Work\\<script>",
+          "allocated": 326271418368,
+          "allocated_h": "303.9 GB",
+          "reclaimable": 326270947328,
+          "reclaimable_h": "303.9 GB",
+          "files": 100,
+          "newest": "2026-12-09T00:45:00Z",
+          "incomplete": false
+        },
+        {
+          "id": 2,
+          "kind": "dir",
+          "path": "C:\\Work\\Restricted",
+          "allocated": 41938423808,
+          "allocated_h": "39.1 GB",
+          "reclaimable": 40338350080,
+          "reclaimable_h": "37.6 GB",
+          "files": 101,
+          "newest": "2026-12-09T00:45:00Z",
+          "incomplete": true
+        },
+        {
+          "id": 3,
+          "kind": "file",
+          "path": "C:\\setup.exe",
+          "allocated": 19705131008,
+          "allocated_h": "18.4 GB",
+          "reclaimable": 19705131008,
+          "reclaimable_h": "18.4 GB",
+          "files": 102,
+          "newest": "2026-12-09T00:45:00Z",
+          "incomplete": false
+        }
+      ]
+    },
+    "rest": {
+      "count": 0,
+      "allocated": 0
+    },
+    "evidence_id": null
+  },
+  "explain": {
+    "ok": true,
+    "snapshot": {
+      "id": "fixture-snapshot",
+      "volume": "C:",
+      "volume_guid": "fixture-c-guid",
+      "observed_at": "2026-12-09T01:00:00Z",
+      "age_s": 120,
+      "backend": "mft",
+      "refreshing": false,
+      "gaps": {
+        "count": 3,
+        "sample": [
+          {
+            "path": "C:\\Work\\Restricted",
+            "reason": "access_denied"
+          }
+        ]
+      },
+      "volume_used": 459323666432,
+      "unobserved": 2102870016,
+      "unobserved_h": "2.0 GB",
+      "reserved_free": 268435456,
+      "reserved_free_h": "256.0 MB",
+      "filesystem_metadata": 1073741824,
+      "filesystem_metadata_h": "1.0 GB"
+    },
+    "data": {
+      "path": "C:\\Work\\<script>",
+      "stat": {
+        "allocated_h": "20.0 GB",
+        "logical_h": "20.2 GB",
+        "reclaimable_h": "18.1 GB",
+        "files": 1100,
+        "links": 1,
+        "newest": "2026-12-09T00:45:00Z"
+      },
+      "rules": [
+        {
+          "rule": "rust-target",
+          "risk": "review",
+          "matched_path": "C:\\Work\\<script>"
+        }
+      ],
+      "hardlink_paths": []
+    },
+    "evidence_id": null
+  },
+  "evidence": [
+    {
+      "id": "ev-fixtureinsights",
+      "at": 1796778000,
+      "args": [
+        "insights",
+        "C:/"
+      ],
+      "exit_code": 0,
+      "snapshot_id": "fixture-snapshot",
+      "volume_guid": "fixture-c-guid",
+      "response": {
+        "ok": true,
+        "snapshot": {
+          "id": "fixture-snapshot",
+          "volume": "C:",
+          "volume_guid": "fixture-c-guid",
+          "observed_at": "2026-12-09T01:00:00Z",
+          "age_s": 120,
+          "backend": "mft",
+          "refreshing": false,
+          "gaps": {
+            "count": 3,
+            "sample": [
+              {
+                "path": "C:\\Work\\Restricted",
+                "reason": "access_denied"
+              }
+            ]
+          },
+          "volume_used": 459323666432,
+          "unobserved": 2102870016,
+          "unobserved_h": "2.0 GB",
+          "reserved_free": 268435456,
+          "reserved_free_h": "256.0 MB",
+          "filesystem_metadata": 1073741824,
+          "filesystem_metadata_h": "1.0 GB"
+        },
+        "data": {
+          "path": "C:\\",
+          "summary": {
+            "total_reclaimable": 218002296832,
+            "total_reclaimable_h": "203.0 GB",
+            "unexplained_top": [
+              {
+                "path": "C:\\Work\\<script>",
+                "allocated_h": "20.0 GB"
+              }
+            ]
+          },
+          "findings": [
+            {
+              "rule": "rust-target",
+              "title": "Rust build artifacts",
+              "risk": "safe",
+              "total_reclaimable": 69370363904,
+              "total_reclaimable_h": "64.6 GB",
+              "total_allocated_h": "64.6 GB",
+              "count": 1,
+              "evidence": {
+                "source_age_days": 40,
+                "artifacts_age_days": 8
+              },
+              "locations": [
+                {
+                  "path": "C:\\Work\\<script>",
+                  "allocated_h": "27.6 GB",
+                  "reclaimable_h": "27.6 GB",
+                  "incomplete": true
+                }
+              ],
+              "action": {
+                "command": "cargo clean",
+                "cwd": [
+                  "C:\\Work\\<script>"
+                ]
+              },
+              "loss": "The next build recompiles its artifacts."
+            }
+          ]
+        },
+        "rest": {
+          "count": 0,
+          "allocated": 0
+        },
+        "truncated": false,
+        "evidence_id": "ev-fixtureinsights"
+      },
+      "now": {
+        "snapshot_available": true,
+        "latest_snapshot_id": "fixture-snapshot",
+        "volume_connected": true
+      }
+    },
+    {
+      "id": "ev-fixtureplacement",
+      "at": 1796778010,
+      "args": [
+        "placement",
+        "C:/",
+        "--target",
+        "D:",
+        "--exclude",
+        "E:"
+      ],
+      "exit_code": 0,
+      "snapshot_id": "fixture-snapshot",
+      "volume_guid": "fixture-c-guid",
+      "response": {
+        "ok": true,
+        "snapshot": {
+          "id": "fixture-snapshot",
+          "volume": "C:",
+          "volume_guid": "fixture-c-guid",
+          "observed_at": "2026-12-09T01:00:00Z",
+          "age_s": 120,
+          "backend": "mft",
+          "refreshing": false,
+          "gaps": {
+            "count": 3,
+            "sample": [
+              {
+                "path": "C:\\Work\\Restricted",
+                "reason": "access_denied"
+              }
+            ]
+          },
+          "volume_used": 459323666432,
+          "unobserved": 2102870016,
+          "unobserved_h": "2.0 GB",
+          "reserved_free": 268435456,
+          "reserved_free_h": "256.0 MB",
+          "filesystem_metadata": 1073741824,
+          "filesystem_metadata_h": "1.0 GB"
+        },
+        "data": {
+          "path": "C:\\",
+          "total_frees": 108468936704,
+          "total_frees_h": "101.0 GB",
+          "summary": {
+            "source_free_before_h": "36.5 GB",
+            "source_free_after_cleanup_h": "137.5 GB",
+            "review_max_possible_move_h": "27.4 GB"
+          },
+          "target_candidates": [
+            {
+              "letter": "D:",
+              "volume_guid": "fixture-d-guid",
+              "free": 7000000000000,
+              "free_h": "6.4 TB",
+              "detachable": true,
+              "media": "hdd",
+              "bus": "USB",
+              "model": "Fixture HDD",
+              "health": {
+                "ok": true
+              }
+            }
+          ],
+          "work": [
+            {
+              "id": "fixture-work",
+              "recommendation": "review",
+              "requires_review": true,
+              "subject": {
+                "path": "C:\\Work\\Downloads",
+                "allocated_h": "27.4 GB"
+              },
+              "target": {
+                "letter": "D:",
+                "volume_guid": "fixture-d-guid",
+                "free": 7000000000000,
+                "free_h": "6.4 TB",
+                "detachable": true,
+                "media": "hdd",
+                "bus": "USB",
+                "model": "Fixture HDD",
+                "health": {
+                  "ok": true
+                }
+              },
+              "question": "Can this folder be unavailable while the external drive is disconnected?",
+              "evidence": {
+                "matched_rule": "old-installers"
+              },
+              "method": {
+                "steps": [
+                  {
+                    "do": "Verify destination GUID and free space",
+                    "verify": "Confirm the same destination volume."
+                  }
+                ]
+              }
+            }
+          ],
+          "kept": [
+            {
+              "path": "C:\\Windows",
+              "allocated_h": "22.0 GB",
+              "kind": "operating_system",
+              "reason": "Windows depends on this path."
+            }
+          ]
+        },
+        "rest": {
+          "count": 0,
+          "allocated": 0
+        },
+        "truncated": false,
+        "evidence_id": "ev-fixtureplacement"
+      },
+      "now": {
+        "snapshot_available": true,
+        "latest_snapshot_id": "fixture-snapshot",
+        "volume_connected": true
+      }
+    }
+  ]
+}

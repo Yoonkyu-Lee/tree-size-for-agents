@@ -2,6 +2,8 @@
 //! 시그니처를 바꾸려면 총괄에게 먼저 알린다.
 
 #[cfg(windows)]
+mod config;
+#[cfg(windows)]
 mod hardware;
 #[cfg(windows)]
 mod smart;
@@ -72,10 +74,64 @@ pub fn list() -> Result<Vec<Drive>, String> {
 /// 항목은 `"E:"`처럼 드라이브 문자로 지정하며 대소문자를 구분하지 않는다.
 pub fn list_excluding(excluded: &[String]) -> Result<Vec<Drive>, String> {
     #[cfg(windows)]
-    return windows::list(excluded);
+    return windows::list(&effective_exclusions(excluded)?);
     #[cfg(not(windows))]
     {
         let _ = excluded;
         Err("drive enumeration requires Windows".into())
     }
+}
+
+/// 사용자 프로필의 영구 제외 목록. 설정이 없거나 읽을 수 없으면 빈 목록이다.
+pub fn excluded() -> Vec<String> {
+    read_excluded().unwrap_or_default()
+}
+
+/// 드라이브 문자를 검증하고 영구 제외 목록을 원자적으로 교체한다.
+pub fn set_excluded(values: &[String]) -> Result<(), String> {
+    let exclude = normalize_exclusions(values)?;
+    #[cfg(windows)]
+    return config::write(exclude).map_err(|error| error.to_string());
+    #[cfg(not(windows))]
+    {
+        let _ = exclude;
+        Err("drive exclusions require Windows".into())
+    }
+}
+
+pub(crate) fn effective_exclusions(extra: &[String]) -> Result<Vec<String>, String> {
+    let mut exclude = read_excluded()?;
+    exclude.extend(normalize_exclusions(extra)?);
+    exclude.sort_unstable();
+    exclude.dedup();
+    Ok(exclude)
+}
+
+pub(crate) fn read_excluded() -> Result<Vec<String>, String> {
+    #[cfg(windows)]
+    return config::read();
+    #[cfg(not(windows))]
+    Ok(Vec::new())
+}
+
+pub(crate) fn volume_key(volume: &str) -> Option<char> {
+    let key = match volume.as_bytes() {
+        [key] | [key, b':'] | [key, b':', b'/' | b'\\'] => key.to_ascii_uppercase(),
+        _ => return None,
+    };
+    key.is_ascii_uppercase().then_some(char::from(key))
+}
+
+fn normalize_exclusions(values: &[String]) -> Result<Vec<String>, String> {
+    let mut keys = values
+        .iter()
+        .map(|value| {
+            volume_key(value)
+                .map(|key| format!("{key}:"))
+                .ok_or_else(|| format!("invalid excluded drive: {value}"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    keys.sort_unstable();
+    keys.dedup();
+    Ok(keys)
 }

@@ -10,10 +10,11 @@ mod ntfs;
 pub(crate) mod windows;
 
 #[cfg(windows)]
-use crate::index::{Entry, Gap};
+use crate::index::{Accounting, Entry, Gap};
 
 #[cfg(windows)]
 pub(crate) struct Observations {
     pub entries: Vec<Entry>,
     pub gaps: Vec<Gap>,
+    pub accounting: Option<Accounting>,
 }

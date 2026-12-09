@@ -73,6 +73,7 @@ fn a_missing_snapshot_returns_the_exact_scan_command_for_the_path_volume() {
         let output = Command::new(env!("CARGO_BIN_EXE_tsa"))
             .args(["top", path])
             .env("LOCALAPPDATA", &isolated)
+            .env("TSA_NO_JOURNAL", "1")
             .output()
             .unwrap();
         assert_eq!(output.status.code(), Some(1));

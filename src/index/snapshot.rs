@@ -1,5 +1,5 @@
 use super::memory::{Arrays, Node};
-use super::{Gap, MemoryIndex, Meta, NodeId};
+use super::{Accounting, Gap, MemoryIndex, Meta, NodeId};
 use bytemuck::{cast_slice, try_cast_slice, Pod, Zeroable};
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
@@ -93,6 +93,8 @@ struct DiskMeta {
     nodes: u64,
     volume_size: u64,
     volume_free: u64,
+    #[serde(default)]
+    accounting: Option<Accounting>,
     #[serde(with = "gap_vec")]
     gaps: Vec<Gap>,
 }
@@ -183,6 +185,15 @@ fn decode_meta(metadata: &[u8], nodes: u32) -> io::Result<Meta> {
         return Err(invalid("snapshot node count differs from metadata"));
     }
     Ok(meta)
+}
+
+#[cfg(test)]
+#[test]
+fn older_snapshot_metadata_has_no_accounting() {
+    let data = br#"{"snapshot_id":"before-accounting","volume":"C:","volume_guid":"sample",
+        "backend":"dir","started_at":1,"finished_at":2,"nodes":1,"volume_size":9,"volume_free":8,
+        "gaps":[]}"#;
+    assert!(decode_meta(data, 1).unwrap().accounting.is_none());
 }
 
 pub(crate) struct Snapshot {

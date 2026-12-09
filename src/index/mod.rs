@@ -67,6 +67,18 @@ pub struct Gap {
     pub reason: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Accounting {
+    /// NTFS에 실제로 할당된 클러스터 바이트. 예약된 여유 공간은 제외한다.
+    pub physical_used_bytes: u64,
+    /// NTFS가 예약한 미할당 클러스터 바이트.
+    pub reserved_free_bytes: u64,
+    /// 관측한 비상주 비-$DATA 속성의 할당 바이트. 읽지 못한 속성은 포함하지 않는다.
+    pub non_data_metadata_bytes: u64,
+    /// 볼륨 클러스터 카운터를 읽은 시각(유닉스 초 UTC).
+    pub observed_at: i64,
+}
+
 #[derive(Clone, Debug)]
 pub struct Meta {
     pub snapshot_id: String,
@@ -81,6 +93,8 @@ pub struct Meta {
     pub nodes: u64,
     pub volume_size: u64,
     pub volume_free: u64,
+    /// dir 및 이전 스냅샷은 미측정(None). 측정한 항목이 없을 때만 그 바이트 값이 0이다.
+    pub accounting: Option<Accounting>,
     pub gaps: Vec<Gap>,
 }
 

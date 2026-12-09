@@ -203,7 +203,14 @@ pub(crate) fn scan(
             entry.flags |= flags & flags::INCOMPLETE;
         }
     }
-    Ok((Observations { entries, gaps }, cost))
+    Ok((
+        Observations {
+            entries,
+            gaps,
+            accounting: None,
+        },
+        cost,
+    ))
 }
 
 fn append(directory: &str, name: &str) -> String {

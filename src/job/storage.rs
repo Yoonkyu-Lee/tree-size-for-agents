@@ -21,14 +21,7 @@ pub(super) struct StagedSnapshot {
 }
 
 pub(super) fn volume_key(volume: &str) -> Result<char, JobError> {
-    let letter = match volume.as_bytes() {
-        [letter] | [letter, b':'] | [letter, b':', b'\\' | b'/'] => letter.to_ascii_uppercase(),
-        _ => 0,
-    };
-    match letter {
-        b'C' | b'D' => Ok(letter as char),
-        _ => Err(JobError::VolumeNotFound(volume.into())),
-    }
+    crate::drives::volume_key(volume).ok_or_else(|| JobError::VolumeNotFound(volume.into()))
 }
 
 impl Store {
@@ -60,22 +53,12 @@ impl Store {
     }
 
     pub(super) fn open(key: char, create: bool) -> io::Result<Self> {
-        if !matches!(key, 'C' | 'D') {
+        if !key.is_ascii_uppercase() {
             return Err(io::Error::other("invalid volume key"));
         }
-        let local = PathBuf::from(
-            std::env::var_os("LOCALAPPDATA")
-                .ok_or_else(|| io::Error::other("LOCALAPPDATA is missing"))?,
-        );
-        if !local.is_absolute() || !is_allowed_drive(&local) {
-            return Err(io::Error::other("LOCALAPPDATA must be on C: or D:"));
-        }
-        let (local, mut directories) = pin_local_path(&local)?;
-        let base = directory(&local, "tsa", create)?;
-        let volume = directory(&base.0, &key.to_string(), create)?;
-        directories.extend([base.1, volume.1]);
+        let (path, directories) = app_folder(&key.to_string(), create)?;
         Ok(Self {
-            path: volume.0,
+            path,
             _directories: directories,
         })
     }
@@ -305,6 +288,24 @@ impl Store {
     }
 }
 
+pub(crate) fn app_folder(name: &str, create: bool) -> io::Result<(PathBuf, Vec<File>)> {
+    let (base, mut directories) = app_root(create)?;
+    let (folder, handle) = directory(&base, name, create)?;
+    directories.push(handle);
+    Ok((folder, directories))
+}
+
+pub(crate) fn app_root(create: bool) -> io::Result<(PathBuf, Vec<File>)> {
+    let local = PathBuf::from(
+        std::env::var_os("LOCALAPPDATA")
+            .ok_or_else(|| io::Error::other("LOCALAPPDATA is missing"))?,
+    );
+    let (local, mut directories) = pin_local_path(&local)?;
+    let (base, base_handle) = directory(&local, "tsa", create)?;
+    directories.push(base_handle);
+    Ok((base, directories))
+}
+
 #[cfg(test)]
 fn test_target(repo: &Path) -> io::Result<(PathBuf, Vec<File>)> {
     let (repo, mut handles) = pin_local_path(repo)?;
@@ -326,7 +327,7 @@ fn publication_sequence(name: &str) -> Option<u64> {
     sequence.parse().ok()
 }
 
-fn directory(parent: &Path, name: &str, create: bool) -> io::Result<(PathBuf, File)> {
+pub(crate) fn directory(parent: &Path, name: &str, create: bool) -> io::Result<(PathBuf, File)> {
     use std::path::Component;
     let mut parts = Path::new(name).components();
     if !matches!(parts.next(), Some(Component::Normal(component)) if component == name)
@@ -362,18 +363,15 @@ fn pin(path: &Path) -> io::Result<(PathBuf, File)> {
         return Err(io::Error::other("storage must be a regular directory"));
     }
     let canonical = path.canonicalize()?;
-    if !is_allowed_drive(&canonical) {
-        return Err(io::Error::other("storage resolved outside C: and D:"));
-    }
     Ok((canonical, file))
 }
 
-fn pin_local_path(path: &Path) -> io::Result<(PathBuf, Vec<File>)> {
+pub(crate) fn pin_local_path(path: &Path) -> io::Result<(PathBuf, Vec<File>)> {
     use std::path::{Component, Prefix};
     let mut parts = path.components();
     let drive = match parts.next() {
         Some(Component::Prefix(prefix)) => match prefix.kind() {
-            Prefix::Disk(drive @ (b'C' | b'D')) | Prefix::VerbatimDisk(drive @ (b'C' | b'D')) => {
+            Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) if drive.is_ascii_uppercase() => {
                 drive
             }
             _ => return Err(io::Error::other("invalid storage drive")),
@@ -385,6 +383,9 @@ fn pin_local_path(path: &Path) -> io::Result<(PathBuf, Vec<File>)> {
     }
     crate::scan::windows::local_volume(&format!("{}:", char::from(drive)))?;
     let (mut path, root) = pin(Path::new(&format!("{}:\\", char::from(drive))))?;
+    if path != Path::new(&format!("\\\\?\\{}:\\", char::from(drive))) {
+        return Err(io::Error::other("storage drive resolved outside its root"));
+    }
     let mut handles = vec![root];
     for component in parts {
         let Component::Normal(name) = component else {
@@ -398,15 +399,6 @@ fn pin_local_path(path: &Path) -> io::Result<(PathBuf, Vec<File>)> {
         handles.push(handle);
     }
     Ok((path, handles))
-}
-
-fn is_allowed_drive(path: &Path) -> bool {
-    use std::path::{Component, Prefix};
-    matches!(
-        path.components().next(),
-        Some(Component::Prefix(prefix))
-            if matches!(prefix.kind(), Prefix::Disk(b'C' | b'D') | Prefix::VerbatimDisk(b'C' | b'D'))
-    )
 }
 
 fn regular(path: &Path) -> io::Result<()> {
