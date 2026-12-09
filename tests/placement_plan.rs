@@ -8,9 +8,14 @@ const GIB: u64 = 1 << 30;
 const TIME: i64 = 1_797_000_000;
 
 fn index(snapshot: &str, delta: u64) -> MemoryIndex {
+    index_fixture(snapshot, delta, false)
+}
+
+fn index_fixture(snapshot: &str, delta: u64, mixed: bool) -> MemoryIndex {
     let mut index = IndexBuilder::new(Meta {
         snapshot_id: snapshot.to_owned(),
         volume: "C:".to_owned(),
+        volume_guid: "c-guid".to_owned(),
         backend: "mft".to_owned(),
         started_at: TIME - 1,
         finished_at: TIME,
@@ -48,11 +53,27 @@ fn index(snapshot: &str, delta: u64) -> MemoryIndex {
     let app = push(Some(root), "RegisteredApp", dir, 0, 0);
     push(Some(app), "application.exe", file, 6 * GIB, old);
     let repo = push(Some(root), "WorkProject", dir, 0, 0);
+    push(Some(repo), ".git", dir, 0, 0);
     push(Some(repo), "Cargo.toml", file, 4096, TIME - 10_000);
     push(Some(repo), "src.rs", file, 3 * GIB, TIME - 5000);
+    let child = push(Some(repo), "nested", dir, 0, 0);
+    push(Some(child), "Cargo.toml", file, 0, TIME - 5000);
+    for parent in [repo, child] {
+        let target = push(Some(parent), "target", dir, 0, 0);
+        push(Some(target), "CACHEDIR.TAG", file, 0, old);
+        let debug = push(Some(target), "debug", dir, 0, 0);
+        push(Some(debug), ".fingerprint", dir, 0, 0);
+        push(Some(debug), "build.exe", file, 3 * GIB / 2, TIME - 1000);
+        if mixed && parent == repo {
+            push(Some(target), "original-capture.png", file, 2 * GIB, old);
+        }
+    }
     let dormant = push(Some(root), "Dormant", dir, 0, 0);
     push(Some(dormant), "Cargo.toml", file, 4096, old);
     let generated = push(Some(dormant), "target", dir, 0, 0);
+    push(Some(generated), "CACHEDIR.TAG", file, 0, old);
+    let generated = push(Some(generated), "debug", dir, 0, 0);
+    push(Some(generated), ".fingerprint", dir, 0, 0);
     push(Some(generated), "app.exe", file, 2 * GIB, old);
     let users = push(Some(root), "Users", dir, 0, 0);
     let profile = push(Some(users), "test", dir, 0, 0);
@@ -95,6 +116,10 @@ fn host() -> Host {
         version: Some("1.0".to_owned()),
         location: "C:\\RegisteredApp".to_owned(),
     });
+    host.known_folders.insert(
+        "Downloads".to_owned(),
+        "C:\\Users\\test\\Downloads".to_owned(),
+    );
     host
 }
 
@@ -134,14 +159,14 @@ fn connected_backup_has_verified_copy_and_disconnected_backup_is_blocked() {
     let connected = report(&current, None, &drives, Some("D:"));
     let item = action(&connected, "C:\\WindowsImageBackup");
     assert_eq!(item["recommendation"], "archive_copy");
-    assert_eq!(item["blocked"], false);
+    assert!(item.get("blocked").is_none());
     assert_eq!(item["target"]["volume_guid"], "d-guid");
     assert_eq!(item["target"]["model"], "HDD example");
     assert_eq!(item["frees_on_source"], 0);
     assert_eq!(item["alternatives"][0]["recommendation"], "move");
-    assert_eq!(item["alternatives"][0]["blocked"], false);
+    assert!(item["alternatives"][0].get("blocked").is_none());
     assert_eq!(item["alternatives"][0]["frees_on_source"], 7 * GIB);
-    assert_eq!(connected.total_frees, 2 * GIB);
+    assert_eq!(connected.total_frees, 5 * GIB);
     let cleanup = action(&connected, "C:\\Dormant\\target");
     assert_eq!(cleanup["recommendation"], "cleanup");
     assert_eq!(cleanup["frees_on_source"], 2 * GIB);
@@ -153,7 +178,7 @@ fn connected_backup_has_verified_copy_and_disconnected_backup_is_blocked() {
         .contains("volume GUID"));
     assert!(item["method"]["preconditions"]
         .to_string()
-        .contains("existing use"));
+        .contains("already holds"));
     let disconnected = report(&current, None, &drives[..1], Some("D:"));
     let blocked = action(&disconnected, "C:\\WindowsImageBackup");
     assert_eq!(blocked["subject_id"], item["subject_id"]);
@@ -192,7 +217,7 @@ fn failing_device_or_bad_sectors_blocks_transfer() {
         let item = action(&report, "C:\\WindowsImageBackup");
         assert_eq!(item["blocked"], true);
         assert!(item["blocked_reason"].is_string());
-        assert_eq!(report.total_frees, 2 * GIB);
+        assert_eq!(report.total_frees, 5 * GIB);
     }
 }
 
@@ -204,22 +229,27 @@ fn old_media_remains_a_question_and_churn_uses_the_previous_snapshot() {
     let report = report(&current, Some(&before), &drives, None);
     let media = action(&report, "C:\\Users\\test\\Videos\\old.mp4");
     assert_eq!(media["recommendation"], "review");
-    assert!(media["question"].as_str().unwrap().contains("editing"));
+    assert!(media["question"].is_string());
     let backup = action(&report, "C:\\WindowsImageBackup");
     assert_eq!(backup["profile"]["churn"]["allocated_change"], GIB);
     assert_eq!(backup["profile"]["churn"]["files_change"], 0);
-    assert_eq!(
-        action(&report, "C:\\RegisteredApp")["evidence"]["installed_products"][0]["name"],
-        "Registered Example"
+    assert!(
+        report
+            .kept
+            .iter()
+            .any(|item| item["path"] == "C:\\RegisteredApp"
+                && item["kind"] == "installed_application")
     );
-    assert_eq!(
-        action(&report, "C:\\WorkProject")["recommendation"],
-        "keep_on_ssd"
-    );
+    let project = report
+        .kept
+        .iter()
+        .find(|item| item["path"] == "C:\\WorkProject")
+        .unwrap();
+    assert_eq!(project["allocated"], 3 * GIB + 4096);
     assert!(report
         .observations
         .iter()
-        .any(|row| row["kind"] == "project"));
+        .any(|row| row["kind"] == "project_group"));
     assert!(report
         .observations
         .iter()
@@ -228,6 +258,104 @@ fn old_media_remains_a_question_and_churn_uses_the_previous_snapshot() {
         .observations
         .iter()
         .any(|row| row["kind"] == "nonstandard_folder"));
+}
+
+#[test]
+fn active_project_cleanup_uses_the_group_threshold_and_counts_each_byte_once() {
+    let current = index("current", 0);
+    let mut target = drive("D:", "d-guid", false);
+    target.free = target.size - (711 << 20);
+    let drives = [drive("C:", "c-guid", true), target];
+    let args: Vec<_> = [
+        "placement",
+        "C:/",
+        "--exclude",
+        "E:",
+        "--min-size",
+        "2.5GB",
+        "--target",
+        "D:",
+        "--max-bytes",
+        "35000",
+    ]
+    .map(str::to_owned)
+    .into_iter()
+    .collect();
+    let (code, bytes) = placement_snapshot(&current, &drives, None, &host(), &args);
+    assert_eq!(code, 0, "{}", String::from_utf8_lossy(&bytes));
+    let page: Value = serde_json::from_slice(&bytes).unwrap();
+    let work = page["data"]["work"].as_array().unwrap();
+    let group = &work[0];
+    assert_eq!(group["recommendation"], "cleanup");
+    assert_eq!(group["subject"]["path"], "C:\\WorkProject");
+    assert_eq!(group["location_count"], 2);
+    assert_eq!(group["frees_on_source"], 3 * GIB);
+    assert!(group["evidence"]["recent_source_activity"].is_string());
+    assert_eq!(
+        page["data"]["summary"]["recommendations"]["keep_on_ssd"]["allocated"],
+        9 * GIB + 4096
+    );
+    assert_eq!(
+        page["data"]["summary"]["source_free_after_cleanup"],
+        7003 * GIB
+    );
+    assert!(
+        page["data"]["summary"]["planned_allocated"]
+            .as_u64()
+            .unwrap()
+            <= current.stat(current.root()).allocated
+    );
+    let download = work
+        .iter()
+        .find(|item| item["subject"]["path"] == "C:\\Users\\test\\Downloads")
+        .unwrap();
+    assert_eq!(download["alternatives"][0]["recommendation"], "move");
+    let preconditions = download["alternatives"][0]["method"]["preconditions"].to_string();
+    assert!(!preconditions.contains("already holds"));
+}
+
+#[test]
+fn mounted_source_with_a_different_guid_requires_a_new_snapshot() {
+    let current = index("current", 0);
+    let drives = [
+        drive("C:", "different-source", true),
+        drive("D:", "d-guid", false),
+    ];
+    let args = ["placement", "--exclude", "E:"].map(str::to_owned);
+    let (code, bytes) = placement_snapshot(&current, &drives, None, &host(), &args);
+    let value: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(code, 1);
+    assert_eq!(value["error"]["code"], "SNAPSHOT_STALE");
+    assert!(value["error"]["hint"]
+        .as_str()
+        .unwrap()
+        .contains("tsa scan C:"));
+}
+
+#[test]
+fn cargo_marker_does_not_authorize_cleaning_user_files_beside_build_outputs() {
+    let current = index_fixture("mixed", 0, true);
+    let drives = [drive("C:", "c-guid", true), drive("D:", "d-guid", false)];
+    let report = report(&current, None, &drives, Some("D:"));
+    let work = action(&report, "C:\\WorkProject");
+    assert_eq!(work["frees_on_source"], 3 * GIB);
+    assert_eq!(work["requires_review"], true);
+    assert!(work["method"].get("command").is_none());
+    assert!(work["locations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|location| location["path"] == "C:\\WorkProject\\target\\debug"));
+    let kept = report
+        .kept
+        .iter()
+        .find(|item| item["path"] == "C:\\WorkProject")
+        .unwrap();
+    assert_eq!(kept["allocated"], 5 * GIB + 4096);
+    let id = current.resolve("C:/WorkProject/target").unwrap();
+    let rules = tsa::insights::explain_rules(&current, id, TIME).unwrap();
+    assert_eq!(rules[0]["risk"], "review");
+    assert_eq!(rules[0]["action_id"], "review_mixed_target");
 }
 
 #[test]

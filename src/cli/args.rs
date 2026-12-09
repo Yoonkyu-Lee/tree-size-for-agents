@@ -138,14 +138,24 @@ pub fn parse(args: &[String]) -> Result<Options, Error> {
             "drives accepts --exclude to restrict the volume list.",
         ));
     }
+    let path = if matches!(*command_name, "scan" | "status" | "drives") {
+        None
+    } else {
+        positional.map(absolute_query_path).transpose()?
+    };
     let positional_volume = match (*command_name, positional) {
         ("scan", None) => return Err(Error::bad("scan requires a volume such as C:.")),
         ("scan" | "status", Some(volume)) => Some(volume_key(volume)?),
-        _ => None,
+        _ => path
+            .as_deref()
+            .map(|path| volume_key(&path[..2]))
+            .transpose()?,
     };
     if let (Some(explicit), Some(positional)) = (&explicit_volume, &positional_volume) {
         if explicit != positional {
-            return Err(Error::bad("The positional volume and --volume must agree."));
+            return Err(Error::bad(
+                "The path or positional volume conflicts with --volume.",
+            ));
         }
     }
     let volume = positional_volume
@@ -159,11 +169,6 @@ pub fn parse(args: &[String]) -> Result<Options, Error> {
     } else if *command_name != "drives" && !exclude.is_empty() {
         return Err(Error::bad("--exclude applies to drives and placement."));
     }
-    let path = (!matches!(*command_name, "scan" | "status"))
-        .then_some(positional)
-        .flatten()
-        .map(str::to_owned);
-
     let mut hasher = DefaultHasher::new();
     command_name.hash(&mut hasher);
     volume.hash(&mut hasher);
@@ -278,6 +283,19 @@ pub fn parse(args: &[String]) -> Result<Options, Error> {
         fingerprint,
         exclude: exclude.into_iter().collect(),
     })
+}
+
+fn absolute_query_path(path: &str) -> Result<String, Error> {
+    let invalid = || Error::bad("The path must resolve to a local drive, such as C:\\Users.");
+    let drive_path = path.strip_prefix(r"\\?\").unwrap_or(path);
+    let local = |path: &str| matches!(path.as_bytes(), [letter, b':', b'\\' | b'/', ..] if letter.is_ascii_alphabetic());
+    if local(drive_path) {
+        return Ok(drive_path.to_owned());
+    }
+    let path = std::path::absolute(path).map_err(|_| invalid())?;
+    let path = path.to_str().ok_or_else(invalid)?;
+    let path = path.strip_prefix(r"\\?\").unwrap_or(path);
+    local(path).then(|| path.to_owned()).ok_or_else(invalid)
 }
 
 pub fn volume_key(input: &str) -> Result<String, Error> {

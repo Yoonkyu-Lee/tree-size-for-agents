@@ -26,6 +26,7 @@ fn builder() -> IndexBuilder {
     IndexBuilder::new(Meta {
         snapshot_id: "fixture".into(),
         volume: "R:".into(),
+        volume_guid: String::new(),
         backend: "dir".into(),
         started_at: 0,
         finished_at: 1,
@@ -98,4 +99,24 @@ fn reclaimable_requires_confirmed_link_count() {
     assert_eq!(index.stat(dir).allocated, 3 * 4096);
     assert_eq!(index.stat(dir).reclaimable, 4096);
     assert_eq!(index.stat(root).flags, flags::INCOMPLETE);
+}
+
+#[test]
+fn repeated_observations_do_not_account_for_an_unseen_hardlink() {
+    for (links, reclaimable) in [(2, 0), (1, 4096)] {
+        let mut builder = builder();
+        let root = builder.push(entry(None, "R:", Kind::Dir, 0, 0, 1)).unwrap();
+        let first = builder
+            .push(entry(Some(root), "same.bin", Kind::File, 42, 4096, links))
+            .unwrap();
+        let repeated = builder
+            .push(entry(Some(root), "same.bin", Kind::File, 42, 4096, links))
+            .unwrap();
+        let index = builder.build().unwrap();
+        assert_eq!(index.stat(root).allocated, 4096);
+        assert_eq!(index.stat(root).files, 1);
+        for id in [root, first, repeated] {
+            assert_eq!(index.stat(id).reclaimable, reclaimable);
+        }
+    }
 }

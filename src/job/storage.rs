@@ -27,6 +27,33 @@ pub(super) fn volume_key(volume: &str) -> Result<char, JobError> {
 }
 
 impl Store {
+    #[cfg(test)]
+    pub(super) fn test_store() -> io::Result<Self> {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let name = format!("tsa-test-{}-{stamp}", std::process::id());
+        Self::test_folder(&name)
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_folder(name: &str) -> io::Result<Self> {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let (target, mut directories) = test_target(repo)?;
+        let (path, folder) = directory(&target, name, true)?;
+        directories.push(folder);
+        Ok(Self {
+            path,
+            _directories: directories,
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_path(&self) -> &Path {
+        &self.path
+    }
+
     pub(super) fn open(key: char, create: bool) -> io::Result<Self> {
         if !matches!(key, 'C' | 'D') {
             return Err(io::Error::other("invalid volume key"));
@@ -98,21 +125,48 @@ impl Store {
         result
     }
 
-    pub(super) fn publish(&self, index: &MemoryIndex, id: &str) -> io::Result<PathBuf> {
+    pub(super) fn stage_snapshot(&self, index: &MemoryIndex, id: &str) -> io::Result<PathBuf> {
         let temp = self.output(id, ".snapshot.tmp")?;
-        let output = self.output(id, ".tsa")?;
-        let result = (|| {
-            snapshot::write(index, &temp)?;
-            self.replace(&temp, &output)
-        })();
-        if let Err(error) = result {
+        if let Err(error) = snapshot::write(index, &temp) {
             let _ = self.remove(&temp);
             return Err(error);
         }
+        Ok(temp)
+    }
+
+    // Callers hold the short volume lock across sequence allocation and rename.
+    pub(super) fn commit_snapshot(&self, temp: &Path, id: &str) -> io::Result<PathBuf> {
+        if !valid_id(id) {
+            return Err(io::Error::other("invalid scan ID"));
+        }
+        let next = self
+            .snapshots()?
+            .first()
+            .and_then(|path| path.file_name()?.to_str().and_then(publication_sequence))
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("publication sequence exhausted"))?;
+        let output = self.path.join(format!("{next:020}-{id}.tsa"));
+        self.replace(temp, &output)?;
         for old in self.snapshots()?.into_iter().skip(2) {
-            self.remove(&old)?;
+            if let Err(error) = self.remove(&old) {
+                // A reader may still hold an older mapped snapshot.
+                if !matches!(error.raw_os_error(), Some(32 | 1224)) {
+                    return Err(error);
+                }
+            }
         }
         Ok(output)
+    }
+
+    #[cfg(test)]
+    pub(super) fn publish(&self, index: &MemoryIndex, id: &str) -> io::Result<PathBuf> {
+        let staged = self.stage_snapshot(index, id)?;
+        self.commit_snapshot(&staged, id)
+    }
+
+    pub(super) fn discard_staged(&self, path: &Path) {
+        let _ = self.remove(path);
     }
 
     pub(super) fn snapshots(&self) -> io::Result<Vec<PathBuf>> {
@@ -122,22 +176,33 @@ impl Store {
             if entry
                 .file_name()
                 .to_str()
-                .and_then(|name| name.strip_suffix(".tsa"))
-                .is_some_and(valid_id)
+                .and_then(publication_sequence)
+                .is_some()
                 && regular(&entry.path()).is_ok()
             {
                 snapshots.push(entry.path());
             }
         }
-        snapshots.sort_unstable_by(|a, b| b.cmp(a));
+        snapshots.sort_unstable_by(|a, b| {
+            let sequence = |path: &Path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .and_then(publication_sequence)
+                    .unwrap_or(0)
+            };
+            sequence(b).cmp(&sequence(a)).then_with(|| b.cmp(a))
+        });
         Ok(snapshots)
     }
 
-    pub(super) fn latest_meta(&self) -> io::Result<Option<Meta>> {
+    pub(super) fn latest_meta(&self, volume_guid: &str) -> io::Result<Option<Meta>> {
         let mut last_error = None;
         for path in self.snapshots()? {
             match snapshot::read_meta(&path) {
-                Ok(meta) => return Ok(Some(meta)),
+                Ok(meta) if meta.volume_guid.eq_ignore_ascii_case(volume_guid) => {
+                    return Ok(Some(meta))
+                }
+                Ok(_) => (),
                 Err(error) => last_error = Some(error),
             }
         }
@@ -180,7 +245,35 @@ impl Store {
     }
 }
 
+#[cfg(test)]
+fn test_target(repo: &Path) -> io::Result<(PathBuf, Vec<File>)> {
+    let (repo, mut handles) = pin_local_path(repo)?;
+    let (target, handle) = directory(&repo, "target", true)?;
+    handles.push(handle);
+    Ok((target, handles))
+}
+
+fn publication_sequence(name: &str) -> Option<u64> {
+    let stem = name.strip_suffix(".tsa")?;
+    if valid_id(stem) {
+        return Some(0);
+    }
+    let (sequence, id) = stem.split_once('-')?;
+    if sequence.len() != 20 || !sequence.bytes().all(|byte| byte.is_ascii_digit()) || !valid_id(id)
+    {
+        return None;
+    }
+    sequence.parse().ok()
+}
+
 fn directory(parent: &Path, name: &str, create: bool) -> io::Result<(PathBuf, File)> {
+    use std::path::Component;
+    let mut parts = Path::new(name).components();
+    if !matches!(parts.next(), Some(Component::Normal(component)) if component == name)
+        || parts.next().is_some()
+    {
+        return Err(io::Error::other("invalid storage directory name"));
+    }
     let path = parent.join(name);
     if create {
         match fs::create_dir(&path) {
@@ -269,4 +362,20 @@ pub(super) fn valid_id(id: &str) -> bool {
         && id
             .bytes()
             .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn benchmark_target_rejects_redirected_directory() {
+        let store = Store::test_store().unwrap();
+        let target = store.test_path().join("target");
+        let elsewhere = store.test_path().join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        std::os::windows::fs::symlink_dir(&elsewhere, &target).unwrap();
+        assert!(test_target(store.test_path()).is_err());
+        assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
+    }
 }

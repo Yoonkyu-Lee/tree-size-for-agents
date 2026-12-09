@@ -179,6 +179,7 @@ impl IndexBuilder {
         let mut files: HashMap<u64, FileGroup> = HashMap::new();
         let mut duplicates = vec![(0u64, 0u64); self.nodes.len()];
         let mut previous = vec![NONE; self.nodes.len()];
+        let mut repeated_paths = vec![NONE; self.nodes.len()];
         for &id in order {
             let node = self.nodes[id as usize];
             if node.kind() != Kind::File {
@@ -188,8 +189,10 @@ impl IndexBuilder {
                 last: NONE,
                 ancestor: id,
                 count: 0,
+                paths: 0,
                 confirmed: node.links,
             });
+            let mut distinct = true;
             if file.last != NONE {
                 let last = self.nodes[file.last as usize];
                 if (node.logical, node.allocated) != (last.logical, last.allocated) {
@@ -200,7 +203,15 @@ impl IndexBuilder {
                 let shared = lca(&self.nodes, depth, heads, id, file.last) as usize;
                 add(&mut duplicates[shared].0, node.logical)?;
                 add(&mut duplicates[shared].1, node.allocated)?;
-                if depth[shared] < depth[file.ancestor as usize] {
+                // Identical sibling names are consecutive in the DFS order.
+                // Repeated observations of one path cannot account for a missing link.
+                distinct = node.parent != last.parent
+                    || self.names[node.names()] != self.names[last.names()];
+                if !distinct {
+                    let first = repeated_paths[file.last as usize];
+                    repeated_paths[id as usize] = if first == NONE { file.last } else { first };
+                }
+                if distinct && depth[shared] < depth[file.ancestor as usize] {
                     file.ancestor = shared as NodeId;
                 }
                 previous[id as usize] = file.last;
@@ -210,11 +221,12 @@ impl IndexBuilder {
             }
             file.last = id;
             file.count += 1;
+            file.paths += u32::from(distinct);
         }
 
         let mut groups = Vec::new();
         for file in files.into_values() {
-            if file.count == file.confirmed {
+            if file.paths == file.confirmed {
                 let allocated = self.nodes[file.last as usize].allocated;
                 add(
                     &mut self.nodes[file.ancestor as usize].reclaimable,
@@ -228,7 +240,7 @@ impl IndexBuilder {
                     let node = &mut self.nodes[id as usize];
                     node.group_start = start;
                     node.group_len = file.count;
-                    if node.links == 1 {
+                    if node.links == 1 && file.paths > 1 {
                         // A single confirmed link is incompatible with multiple observed paths.
                         node.links = 0;
                     }
@@ -249,12 +261,18 @@ impl IndexBuilder {
             add(&mut parent.logical, node.logical)?;
             add(&mut parent.allocated, node.allocated)?;
             add(&mut parent.reclaimable, node.reclaimable)?;
-            parent.files += node.files + u64::from(node.kind() == Kind::File);
+            parent.files += node.files
+                + u64::from(node.kind() == Kind::File && repeated_paths[id as usize] == NONE);
             parent.dirs += node.dirs + u64::from(node.kind() == Kind::Dir);
             if node.newest != 0 && (parent.newest == 0 || node.newest > parent.newest) {
                 parent.newest = node.newest;
             }
             parent.flags |= node.flags & flags::INCOMPLETE;
+        }
+        for (id, original) in repeated_paths.into_iter().enumerate() {
+            if original != NONE {
+                self.nodes[id].reclaimable = self.nodes[original as usize].reclaimable;
+            }
         }
         Ok(groups)
     }
@@ -264,6 +282,7 @@ struct FileGroup {
     last: NodeId,
     ancestor: NodeId,
     count: u32,
+    paths: u32,
     confirmed: u32,
 }
 

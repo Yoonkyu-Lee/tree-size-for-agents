@@ -72,6 +72,8 @@ pub struct Meta {
     pub snapshot_id: String,
     /// 예: "C:"
     pub volume: String,
+    /// 볼륨 GUID 경로. 다른 볼륨에 같은 문자가 연결됐을 때 스냅샷을 구분한다.
+    pub volume_guid: String,
     /// "mft" 또는 "dir"
     pub backend: String,
     pub started_at: i64,

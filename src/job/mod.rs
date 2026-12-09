@@ -6,6 +6,8 @@ use crate::index::Index;
 mod lifecycle;
 #[cfg(windows)]
 mod storage;
+#[cfg(windows)]
+mod worker_process;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backend {

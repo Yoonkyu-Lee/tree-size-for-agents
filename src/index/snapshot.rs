@@ -6,9 +6,11 @@ use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::mem::size_of;
 use std::ops::Range;
 use std::path::Path;
+use xxhash_rust::xxh3::{xxh3_128, Xxh3};
 
 const MAGIC: [u8; 8] = *b"TSAINDEX";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
+const CHECKSUM_BYTES: usize = size_of::<u128>();
 
 // All integers are little-endian. The header and arrays are naturally aligned.
 #[repr(C)]
@@ -31,13 +33,14 @@ struct Layout {
     groups: Range<usize>,
     names: Range<usize>,
     meta: Range<usize>,
+    checksum: Option<Range<usize>>,
 }
 
 impl Layout {
     fn new(header: Header, len: u64) -> io::Result<Self> {
         if !cfg!(target_endian = "little")
             || header.magic != MAGIC
-            || header.version != VERSION
+            || !matches!(header.version, 1 | VERSION)
             || header.root >= header.nodes
             || header.children != header.nodes - 1
             || header.groups > header.nodes
@@ -58,9 +61,14 @@ impl Layout {
                 groups: section(u64::from(header.groups) * 4)?,
                 names: section(u64::from(header.names))?,
                 meta: section(header.meta_len)?,
+                checksum: if header.version == VERSION {
+                    Some(section(CHECKSUM_BYTES as u64)?)
+                } else {
+                    None
+                },
             })
         })()
-        .filter(|layout| layout.meta.end as u64 == len);
+        .filter(|layout| layout.checksum.as_ref().unwrap_or(&layout.meta).end as u64 == len);
         layout.ok_or_else(|| invalid("invalid snapshot length"))
     }
 }
@@ -77,6 +85,8 @@ struct DiskGap {
 struct DiskMeta {
     snapshot_id: String,
     volume: String,
+    #[serde(default)]
+    volume_guid: String,
     backend: String,
     started_at: i64,
     finished_at: i64,
@@ -126,12 +136,19 @@ pub(crate) fn write(index: &MemoryIndex, path: &Path) -> io::Result<()> {
     };
     let file = OpenOptions::new().write(true).create_new(true).open(path)?;
     let mut writer = BufWriter::new(file);
-    writer.write_all(bytemuck::bytes_of(&header))?;
-    writer.write_all(cast_slice(&index.nodes))?;
-    writer.write_all(cast_slice(&index.children))?;
-    writer.write_all(cast_slice(&index.groups))?;
-    writer.write_all(index.names.as_bytes())?;
-    writer.write_all(&meta)?;
+    let mut hash = Xxh3::new();
+    for bytes in [
+        bytemuck::bytes_of(&header),
+        cast_slice(&index.nodes),
+        cast_slice(&index.children),
+        cast_slice(&index.groups),
+        index.names.as_bytes(),
+        &meta,
+    ] {
+        hash.update(bytes);
+        writer.write_all(bytes)?;
+    }
+    writer.write_all(&hash.digest128().to_le_bytes())?;
     writer.flush()?;
     writer.get_ref().sync_all()
 }
@@ -221,6 +238,14 @@ impl Snapshot {
         let bytes = &data.bytes()[..length];
         let header = bytemuck::pod_read_unaligned(&bytes[..size_of::<Header>()]);
         let layout = Layout::new(header, len)?;
+        let checksum = layout
+            .checksum
+            .as_ref()
+            .ok_or_else(|| invalid("snapshot predates checksum and volume GUID"))?;
+        let actual = xxh3_128(&bytes[..checksum.start]);
+        if actual.to_le_bytes() != bytes[checksum.clone()] {
+            return Err(invalid("snapshot checksum mismatch"));
+        }
         let meta = decode_meta(&bytes[layout.meta.clone()], header.nodes)?;
         let snapshot = Self { data, layout, meta };
         snapshot.validate()?;
@@ -266,4 +291,17 @@ impl Arrays for Snapshot {
 
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+#[cfg(test)]
+pub(crate) fn overwrite_first_child_for_test(path: &Path) -> io::Result<()> {
+    let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+    let mut header = Header::zeroed();
+    file.read_exact(bytemuck::bytes_of_mut(&mut header))?;
+    let layout = Layout::new(header, file.metadata()?.len())?;
+    if layout.children.is_empty() {
+        return Err(invalid("test snapshot has no children"));
+    }
+    file.seek(SeekFrom::Start(layout.children.start as u64))?;
+    file.write_all(&NodeId::MAX.to_le_bytes())
 }

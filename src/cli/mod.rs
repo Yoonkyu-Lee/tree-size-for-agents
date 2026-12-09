@@ -335,6 +335,15 @@ fn execute_query(
 ) -> Result<Vec<u8>, Error> {
     let meta = index.meta();
     let snapshot_id = &meta.snapshot_id;
+    if let Some(input) = &placement {
+        if !placement::source_matches(index, input.drives) {
+            return Err(Error::new(
+                "SNAPSHOT_STALE",
+                "The source snapshot does not match the mounted volume GUID.",
+                format!("Run tsa scan {} and wait for a new snapshot.", meta.volume),
+            ));
+        }
+    }
     let generation = placement.as_ref().map_or_else(
         || snapshot_id.clone(),
         |input| {
@@ -365,6 +374,7 @@ fn execute_query(
     let snapshot = json!({
         "id": snapshot_id,
         "volume": meta.volume,
+        "volume_guid": meta.volume_guid,
         "observed_at": utc(meta.finished_at),
         "age_s": (meta.finished_at != 0).then(|| now().saturating_sub(meta.finished_at).max(0)),
         "backend": meta.backend,
@@ -450,7 +460,9 @@ fn execute_query(
             let findings =
                 insights::collect(index, scope, category.as_deref(), *min_size, reference)
                     .map_err(Error::internal)?;
-            data["summary"] = findings.summary(index);
+            if cursor.offset == 0 {
+                data["summary"] = findings.summary(index);
+            }
             (ResultRows::Insights(findings), usize::MAX)
         }
         Command::Placement { min_size, target } => {
@@ -473,10 +485,17 @@ fn execute_query(
                 .expect("query data is an object")
                 .remove("items");
             data["work"] = json!([]);
+            data["kept"] = json!([]);
             data["observations"] = json!([]);
             data["target_candidates"] = json!([]);
             data["total_frees"] = json!(report.total_frees);
             data["total_frees_h"] = json!(human(report.total_frees));
+            if cursor.offset == 0 {
+                data["summary"] = report.summary.clone();
+            }
+            if let Some(churn) = &report.churn {
+                data["churn"] = churn.clone();
+            }
             data["work_count"] = json!(report.work.len());
             data["observation_count"] = json!(report.observations.len());
             data["target_candidate_count"] = json!(report.candidates.len());
@@ -485,6 +504,9 @@ fn execute_query(
                 if let Some(kind) = item["recommendation"].as_str() {
                     *recommendations.entry(kind).or_insert(0) += 1;
                 }
+            }
+            if !report.kept.is_empty() {
+                recommendations.insert("keep_on_ssd", report.kept.len());
             }
             data["recommendation_counts"] = json!(recommendations);
             let mut observation_counts = std::collections::BTreeMap::new();
@@ -538,7 +560,10 @@ impl Rows for QueryRows<'_> {
             }
             ResultRows::Insights(rows) => rows.findings.len() + rows.unexplained.len(),
             ResultRows::Placement(report) => {
-                report.work.len() + report.observations.len() + report.candidates.len()
+                report.work.len()
+                    + report.kept.len()
+                    + report.observations.len()
+                    + report.candidates.len()
             }
         }
     }
@@ -553,14 +578,13 @@ impl Rows for QueryRows<'_> {
                 |finding| finding.allocated,
             ),
             ResultRows::Placement(report) => {
-                let Some(position) = position.checked_sub(report.candidates.len()) else {
-                    return 0;
-                };
                 if let Some(item) = report.work.get(position) {
                     item["subject"]["allocated"].as_u64().unwrap_or(0)
                 } else {
-                    report.observations[position - report.work.len()]["allocated"]
-                        .as_u64()
+                    report
+                        .kept
+                        .get(position - report.work.len())
+                        .and_then(|item| item["allocated"].as_u64())
                         .unwrap_or(0)
                 }
             }
@@ -578,6 +602,30 @@ impl Rows for QueryRows<'_> {
             rest["reclaimable_h"] = json!(human(reclaimable));
             rest["findings"] = json!({"count": findings.len(), "allocated": allocated, "allocated_h": human(allocated)});
             rest["unexplained"] = json!({"count": unexplained.len(), "allocated": unexplained_allocated, "allocated_h": human(unexplained_allocated)});
+        }
+        if let ResultRows::Placement(report) = &self.rows {
+            let work = &report.work[next.min(report.work.len())..];
+            let next = next.saturating_sub(report.work.len());
+            let kept = &report.kept[next.min(report.kept.len())..];
+            let next = next.saturating_sub(report.kept.len());
+            let observations = &report.observations[next.min(report.observations.len())..];
+            let targets = &report.candidates[next.saturating_sub(report.observations.len())..];
+            let work_allocated: u64 = work
+                .iter()
+                .map(|row| row["subject"]["allocated"].as_u64().unwrap_or(0))
+                .sum();
+            let kept_allocated: u64 = kept
+                .iter()
+                .map(|row| row["allocated"].as_u64().unwrap_or(0))
+                .sum();
+            let observed: u64 = observations
+                .iter()
+                .map(|row| row["allocated"].as_u64().unwrap_or(0))
+                .sum();
+            rest["work"] = json!({"count": work.len() + kept.len(), "allocated": work_allocated + kept_allocated,
+                                 "allocated_h": human(work_allocated + kept_allocated), "kept_count": kept.len()});
+            rest["observations"] = json!({"count": observations.len(), "observed_allocated": observed, "observed_allocated_h": human(observed)});
+            rest["target_candidates"] = json!({"count": targets.len()});
         }
     }
 
@@ -609,16 +657,28 @@ impl Rows for QueryRows<'_> {
                 )
             }
             ResultRows::Placement(report) => {
-                if let Some(candidate) = report.candidates.get(position) {
-                    return ("target_candidates", candidate.clone());
-                }
-                let position = position - report.candidates.len();
                 if let Some(item) = report.work.get(position) {
-                    return ("work", item.clone());
+                    let mut item = item.clone();
+                    if compact {
+                        if let Some(locations) = item["locations"].as_array_mut() {
+                            locations.truncate(1);
+                        }
+                    }
+                    return ("work", item);
+                }
+                let position = position - report.work.len();
+                if let Some(item) = report.kept.get(position) {
+                    let mut item = item.clone();
+                    item.as_object_mut().expect("kept item").remove("allocated");
+                    return ("kept", item);
+                }
+                let position = position - report.kept.len();
+                if let Some(observation) = report.observations.get(position) {
+                    return ("observations", observation.clone());
                 }
                 (
-                    "observations",
-                    report.observations[position - report.work.len()].clone(),
+                    "target_candidates",
+                    report.candidates[position - report.observations.len()].clone(),
                 )
             }
         }

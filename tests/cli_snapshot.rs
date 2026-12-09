@@ -11,6 +11,7 @@ fn fixture(id: &str) -> IndexBuilder {
     IndexBuilder::new(Meta {
         snapshot_id: id.to_owned(),
         volume: "C:".to_owned(),
+        volume_guid: "c-guid".to_owned(),
         backend: "mft".to_owned(),
         started_at: OBSERVED - 10,
         finished_at: OBSERVED,
@@ -94,11 +95,53 @@ fn explain_resolves_normalized_paths_and_names_outside_hardlinks() {
         "C:\\b\\big.bin"
     );
 
-    let (_, page, _) = query(&index, &["explain", "A/big.BIN"]);
+    let (_, page, _) = query(&index, &["explain", "C:/A/big.BIN"]);
     assert_eq!(page["data"]["hardlink_paths"].as_array().unwrap().len(), 2);
     let (_, page, _) = query(&index, &["explain", "C:/a/nonexistent/nested"]);
     assert_eq!(page["error"]["code"], "PATH_NOT_FOUND");
     assert!(page["error"]["hint"].as_str().unwrap().contains("C:\\a"));
+}
+
+#[test]
+fn relative_paths_use_the_process_directory_and_conflicting_volume_is_bad_args() {
+    let cwd = std::env::current_dir().unwrap();
+    let cwd = cwd.to_str().unwrap();
+    let (letter, components) = cwd.split_once(':').unwrap();
+    assert!(letter.eq_ignore_ascii_case("C"));
+    let mut index = fixture("cwd");
+    let root = push(&mut index, None, "C:", Kind::Dir, 0, 5, 1);
+    let mut parent = root;
+    for (number, name) in components
+        .split(['\\', '/'])
+        .filter(|part| !part.is_empty())
+        .enumerate()
+    {
+        parent = push(
+            &mut index,
+            Some(parent),
+            name,
+            Kind::Dir,
+            0,
+            (number + 6) as u64,
+            1,
+        );
+    }
+    push(
+        &mut index,
+        Some(parent),
+        "fixture.bin",
+        Kind::File,
+        4096,
+        5000,
+        1,
+    );
+    let index = index.build().unwrap();
+    let (code, value, _) = query(&index, &["explain", "./fixture.bin"]);
+    assert_eq!(code, 0, "{value}");
+    assert_eq!(value["data"]["path"], format!("{cwd}\\fixture.bin"));
+    let (code, value, _) = query(&index, &["explain", "./fixture.bin", "--volume", "D:"]);
+    assert_eq!(code, 2);
+    assert_eq!(value["error"]["code"], "BAD_ARGS");
 }
 
 #[test]
@@ -218,7 +261,7 @@ fn impossible_budget_reports_minimum_and_validation_enforces_floor() {
     assert_eq!(value["error"]["code"], "BAD_ARGS");
     let (code, value, _) = query(
         &index,
-        &["explain", "a/big.bin", "--max-bytes", "1024", "--pretty"],
+        &["explain", "C:/a/big.bin", "--max-bytes", "1024", "--pretty"],
     );
     assert_eq!(code, 2);
     assert!(value["error"]["hint"]
@@ -262,7 +305,7 @@ fn measure_large_index_queries() {
         &["tree"],
         &["find"],
         &["types"],
-        &["explain", "bucket-0"],
+        &["explain", "C:/bucket-0"],
         &["insights"],
     ] {
         let start = Instant::now();

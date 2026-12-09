@@ -2,11 +2,11 @@ category = "dev-tools"
 
 [[rule]]
 id = "vscode-cache"
-title = "Visual Studio Code 캐시"
+title = "Visual Studio Code caches"
 min_mib = 100
 regenerable = "automatic"
 risk = "review"
-loss = "캐시를 다시 만들며 일부 확장 설치 파일은 다시 내려받습니다."
+loss = "Caches are rebuilt and some extension installers are downloaded again."
 
 [rule.match]
 names = ["Cache","Code Cache","GPUCache","CachedData","CachedExtensionVSIXs"]
@@ -14,16 +14,16 @@ paths = ["%APPDATA%/Code/*","%SYSTEMDRIVE%/Users/*/AppData/Roaming/Code/*"]
 
 [rule.action]
 id = "review_vscode_cache"
-note = "VS Code를 종료하고 캐시 항목을 확인합니다."
+note = "Close VS Code and review its cache directories."
 cwd = "none"
 
 [[rule]]
 id = "jetbrains-cache"
-title = "JetBrains IDE 인덱스 캐시"
+title = "JetBrains IDE index cache"
 min_mib = 100
 regenerable = "automatic"
 risk = "review"
-loss = "다음 시작 때 다시 인덱싱합니다."
+loss = "The IDE reindexes at startup."
 
 [rule.match]
 names = ["caches"]
@@ -31,16 +31,16 @@ paths = ["%LOCALAPPDATA%/JetBrains/*/caches","%SYSTEMDRIVE%/Users/*/AppData/Loca
 
 [rule.action]
 id = "invalidate_ide_caches"
-note = "IDE의 Invalidate Caches 기능을 사용합니다."
+note = "Use the IDE's Invalidate Caches action."
 cwd = "none"
 
 [[rule]]
 id = "winget-cache"
-title = "winget 설치 파일 캐시"
+title = "WinGet installer cache"
 min_mib = 100
 regenerable = "redownload"
 risk = "review"
-loss = "재설치 시 다운로더가 설치 파일을 다시 받습니다."
+loss = "Future installations download installer files again."
 
 [rule.match]
 names = ["WinGet"]
@@ -48,16 +48,16 @@ paths = ["%TEMP%/WinGet","%LOCALAPPDATA%/Temp/WinGet","%SYSTEMDRIVE%/Users/*/App
 
 [rule.action]
 id = "review_winget_cache"
-note = "실행 중인 패키지 설치가 없는지 확인하고 오래된 설치 파일을 검토합니다."
+note = "Confirm there are no running package installations before reviewing installers."
 cwd = "none"
 
 [[rule]]
 id = "docker-desktop-disk"
-title = "Docker Desktop 가상 디스크"
+title = "Docker Desktop virtual disk"
 min_mib = 100
 regenerable = "unavailable"
 risk = "caution"
-loss = "디스크를 제거하면 컨테이너, 이미지와 로컬 볼륨을 잃을 수 있습니다."
+loss = "Removing the disk can destroy containers, images and local volumes."
 
 [rule.match]
 kind = "file"
@@ -66,17 +66,17 @@ extensions = ["vhdx"]
 
 [rule.action]
 id = "review_docker_storage"
-note = "Docker Desktop의 이미지·컨테이너·볼륨 사용량을 먼저 확인합니다."
+note = "Inspect image, container and volume usage in Docker Desktop first."
 command = "docker system df -v"
 cwd = "none"
 
 [[rule]]
 id = "wsl-disk"
-title = "WSL 배포판 가상 디스크"
+title = "WSL distribution virtual disk"
 min_mib = 100
 regenerable = "unavailable"
 risk = "caution"
-loss = "가상 디스크를 제거하면 배포판의 파일과 환경을 잃습니다."
+loss = "Removing the disk destroys the distribution's files and environment."
 
 [rule.match]
 kind = "file"
@@ -85,17 +85,18 @@ paths = ["%LOCALAPPDATA%/wsl/*/ext4.vhdx","%LOCALAPPDATA%/Packages/*/LocalState/
 
 [rule.action]
 id = "review_wsl_disk"
-note = "배포판을 식별하고 Linux 내부 사용량 및 백업을 확인한 뒤 공간 회수를 검토합니다."
+note = "Identify the distribution and check Linux-side usage and backups before reclaiming space."
 command = "wsl --list --verbose"
+current_user_only = true
 cwd = "none"
 
 [[rule]]
 id = "android-system-images"
-title = "Android SDK 시스템 이미지"
+title = "Android SDK system images"
 min_mib = 100
 regenerable = "redownload"
 risk = "review"
-loss = "해당 이미지에 의존하는 에뮬레이터가 다시 다운로드할 때까지 실행되지 않습니다."
+loss = "Affected emulators need the image downloaded again before startup."
 
 [rule.match]
 names = ["system-images"]
@@ -103,16 +104,16 @@ paths = ["%ANDROID_HOME%/system-images","%ANDROID_SDK_ROOT%/system-images","%LOC
 
 [rule.action]
 id = "review_android_images"
-note = "SDK Manager에서 사용하지 않는 시스템 이미지를 확인합니다."
+note = "Use SDK Manager to identify unused system images."
 cwd = "none"
 
 [[rule]]
 id = "android-avd"
-title = "Android 에뮬레이터 가상 장치"
+title = "Android emulator virtual devices"
 min_mib = 100
 regenerable = "unavailable"
 risk = "caution"
-loss = "해당 에뮬레이터의 사용자 데이터와 스냅샷을 잃습니다."
+loss = "Removing a device loses its user data and snapshots."
 
 [rule.match]
 names = ["avd"]
@@ -120,5 +121,5 @@ paths = ["%USERPROFILE%/.android/avd","%ANDROID_AVD_HOME%","%SYSTEMDRIVE%/Users/
 
 [rule.action]
 id = "review_android_virtual_devices"
-note = "Device Manager에서 필요 없는 가상 장치와 각 장치의 데이터를 확인합니다."
+note = "Use Device Manager to review unused devices and their data."
 cwd = "none"

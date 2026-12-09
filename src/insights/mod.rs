@@ -1,9 +1,10 @@
 //! rules/*.toml을 Index에 적용해 "패턴 -> 추천 액션" finding을 만든다. (W2)
 
+mod accounting;
 mod rules;
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::OnceLock;
 
 use serde_json::{json, Value};
@@ -22,6 +23,7 @@ const UNEXPLAINED_LIMIT: usize = 5;
 pub struct Findings {
     pub findings: Vec<Finding>,
     pub unexplained: Vec<Unexplained>,
+    unique_allocated: u64,
 }
 
 pub struct Finding {
@@ -30,13 +32,27 @@ pub struct Finding {
     pub allocated: u64,
     pub reclaimable: u64,
     incomplete: bool,
+    policy: Policy,
+    summary_allocated: u64,
 }
 
-struct Location {
-    stat: Stat,
-    workspace: Option<NodeId>,
-    manifest_dir: Option<NodeId>,
-    source_modified: i64,
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Policy {
+    Eligible,
+    MissingEvidence,
+    MixedContents,
+    OtherProfile,
+}
+
+pub(crate) struct Location {
+    pub stat: Stat,
+    pub workspace: Option<NodeId>,
+    pub manifest_dir: Option<NodeId>,
+    pub source_modified: i64,
+    pub owner_profile: Option<String>,
+    pub content_evidence: Option<&'static str>,
+    pub policy: Policy,
+    pub partial_target: Option<NodeId>,
 }
 
 impl Findings {
@@ -46,7 +62,7 @@ impl Findings {
             let (count, allocated, reclaimable) =
                 categories.entry(&finding.rule.category).or_default();
             *count += 1;
-            *allocated += finding.allocated;
+            *allocated += finding.summary_allocated;
             *reclaimable += finding.reclaimable;
         }
         let categories: Vec<_> = categories.into_iter().map(|(category, (count, allocated, reclaimable))| json!({
@@ -82,10 +98,15 @@ impl Findings {
             .iter()
             .map(|finding| finding.reclaimable)
             .sum();
+        let unexplained_top: Vec<_> = self.unexplained.iter().take(3).map(|row| json!({
+            "path": index.path(row.stat.id), "allocated": row.allocated, "allocated_h": human(row.allocated),
+        })).collect();
         json!({
             "categories": categories, "top_findings": top,
             "total_reclaimable": reclaimable, "total_reclaimable_h": human(reclaimable),
+            "total_allocated": self.unique_allocated, "total_allocated_h": human(self.unique_allocated),
             "has_unexplained": !self.unexplained.is_empty(), "unexplained_count": self.unexplained.len(),
+            "unexplained_top": unexplained_top,
             "largest_location": largest, "largest_file_location": max_file,
         })
     }
@@ -139,8 +160,17 @@ impl Finding {
                 evidence["largest_location_in_project_over_30d"] = location.json(index, reference);
             }
         }
-        let mut action = json!({"id": rule.action.id, "cwd": cwd, "note": rule.action.note});
-        if let Some(command) = &rule.action.command {
+        let eligible = self.policy == Policy::Eligible;
+        let (action_id, action_note) = match self.policy {
+            Policy::Eligible => (rule.action.id.as_str(), rule.action.note.as_str()),
+            Policy::MissingEvidence => ("verify_contents", "Confirm this directory contains only generated artifacts before removing anything."),
+            Policy::MixedContents => ("review_mixed_target", "This target also contains paths that could not be identified as generated. Preserve those files before cleaning."),
+            Policy::OtherProfile => ("review_other_profile", "Ask the owning profile to check this location before clearing it."),
+        };
+        let mut action = json!({
+            "id": action_id, "cwd": cwd, "note": action_note, "current_user_only": rule.action.current_user_only,
+        });
+        if let Some(command) = rule.action.command.as_ref().filter(|_| eligible) {
             if command.contains("{path}") {
                 action["command_template"] = json!(command);
                 action["variables"] =
@@ -149,6 +179,20 @@ impl Finding {
                 action["command"] = json!(command);
             }
         }
+        if eligible && rule.id == "rust-target" {
+            action["precondition"] = json!("Verify that Cargo reports this exact target directory for the manifest before running cargo clean.");
+        }
+        let profiles: BTreeSet<_> = self
+            .locations
+            .iter()
+            .filter_map(|location| location.owner_profile.as_deref())
+            .collect();
+        let regenerable = if matches!(self.policy, Policy::MissingEvidence | Policy::MixedContents)
+        {
+            json!("unknown")
+        } else {
+            json!(rule.regenerable)
+        };
         let largest = self
             .locations
             .first()
@@ -163,10 +207,11 @@ impl Finding {
             "total_reclaimable": self.reclaimable,
             "total_reclaimable_h": human(self.reclaimable),
             "count": self.locations.len(),
-            "regenerable": rule.regenerable,
-            "risk": rule.risk,
+            "regenerable": regenerable,
+            "risk": if eligible { rule.risk } else { Risk::Review },
+            "owner_profiles": profiles,
             "action": action,
-            "loss": rule.loss,
+            "loss": if eligible { rule.loss.as_str() } else { "The impact of removal requires review." },
             "evidence": evidence,
             "locations": sample.iter().map(|location| location.json(index, reference)).collect::<Vec<_>>(),
             "rest": {
@@ -208,6 +253,13 @@ impl Location {
             location["source_age_days"] = json!(age_days(self.source_modified, reference));
             location["artifacts_last_written"] = json!(utc(stat.newest));
             location["artifacts_age_days"] = json!(age_days(stat.newest, reference));
+        }
+        if let Some(owner) = &self.owner_profile {
+            location["owner_profile"] = json!(owner);
+            location["current_user_profile"] = json!(self.policy != Policy::OtherProfile);
+        }
+        if let Some(proof) = self.content_evidence {
+            location["content_evidence"] = json!(proof);
         }
         location
     }
@@ -277,6 +329,47 @@ pub(crate) fn storage_rule(
         .map(|number| &rules.all[number]))
 }
 
+pub(crate) fn cleanup_locations(
+    index: &dyn Index,
+    scope: NodeId,
+    reference: i64,
+) -> Result<Vec<(&'static Rule, Location)>, String> {
+    let rules = rule_set()?;
+    let mut found = Vec::new();
+    let mut source_times = BTreeMap::new();
+    let profiles = Profiles::detect(index);
+    let mut pending = vec![index.stat(scope)];
+    while let Some(stat) = pending.pop() {
+        if stat.kind != Kind::Dir || stat.allocated == 0 {
+            continue;
+        }
+        let rule = rules
+            .matching(index, stat, reference)
+            .map(|number| &rules.all[number])
+            .find(|rule| matches!(rule.risk, Risk::Safe) || rule.id == "windows-recycle-bin");
+        if let Some(rule) = rule {
+            let location = make_location(index, stat, rule, &mut source_times, &profiles);
+            match location.policy {
+                Policy::Eligible => found.push((rule, location)),
+                Policy::MixedContents => {
+                    for generated in rust_output_dirs(index, stat.id).0 {
+                        let mut partial =
+                            make_location(index, stat, rule, &mut source_times, &profiles);
+                        partial.stat = generated;
+                        partial.content_evidence = Some(".fingerprint/");
+                        partial.partial_target = Some(stat.id);
+                        found.push((rule, partial));
+                    }
+                }
+                Policy::MissingEvidence | Policy::OtherProfile => {}
+            }
+        } else {
+            pending.extend(children_stats(index, stat.id).filter(|child| child.kind == Kind::Dir));
+        }
+    }
+    Ok(found)
+}
+
 pub fn collect(
     index: &dyn Index,
     scope: NodeId,
@@ -293,9 +386,10 @@ pub fn collect(
         .min()
         .unwrap_or(0)
         .max(min_size);
-    let mut locations: BTreeMap<usize, Vec<Location>> = BTreeMap::new();
+    let mut locations: BTreeMap<(usize, Policy), Vec<Location>> = BTreeMap::new();
     let mut unexplained = Vec::new();
     let mut source_times = BTreeMap::new();
+    let profiles = Profiles::detect(index);
     let qualifying_rule = |stat: Stat| {
         if stat.allocated < cutoff {
             return None;
@@ -307,12 +401,17 @@ pub fn collect(
 
     if let Some(number) = qualifying_rule(scope_stat) {
         if category.is_none_or(|name| name == rules.all[number].category) {
-            locations.entry(number).or_default().push(make_location(
+            let location = make_location(
                 index,
                 scope_stat,
                 &rules.all[number],
                 &mut source_times,
-            ));
+                &profiles,
+            );
+            locations
+                .entry((number, location.policy))
+                .or_default()
+                .push(location);
         }
     } else {
         for branch in children_stats(index, scope) {
@@ -327,12 +426,17 @@ pub fn collect(
                     classified_reclaimable += stat.reclaimable;
                     covered |= stat.id == branch.id;
                     if category.is_none_or(|name| name == rules.all[number].category) {
-                        locations.entry(number).or_default().push(make_location(
+                        let location = make_location(
                             index,
                             stat,
                             &rules.all[number],
                             &mut source_times,
-                        ));
+                            &profiles,
+                        );
+                        locations
+                            .entry((number, location.policy))
+                            .or_default()
+                            .push(location);
                     }
                     // A matching subtree already accounts for all of its descendants.
                 } else if stat.kind == Kind::Dir {
@@ -350,9 +454,10 @@ pub fn collect(
         }
     }
 
+    let mut summary_shared = HashMap::new();
     let mut findings: Vec<_> = locations
         .into_iter()
-        .map(|(number, mut locations)| {
+        .map(|((number, policy), mut locations)| {
             locations.sort_unstable_by_key(|location| {
                 (
                     Reverse(location.stat.allocated),
@@ -360,16 +465,14 @@ pub fn collect(
                     location.stat.id,
                 )
             });
+            let (allocated, reclaimable, summary_allocated) =
+                accounting::totals(index, &locations, &mut summary_shared);
             Finding {
                 rule: &rules.all[number],
-                allocated: locations
-                    .iter()
-                    .map(|location| location.stat.allocated)
-                    .sum(),
-                reclaimable: locations
-                    .iter()
-                    .map(|location| location.stat.reclaimable)
-                    .sum(),
+                allocated,
+                reclaimable,
+                policy,
+                summary_allocated,
                 incomplete: locations
                     .iter()
                     .any(|location| location.stat.flags & flags::INCOMPLETE != 0),
@@ -381,9 +484,14 @@ pub fn collect(
         .sort_unstable_by_key(|finding| (Reverse(finding.reclaimable), finding.rule.id.as_str()));
     unexplained.sort_unstable_by_key(|row| (Reverse(row.allocated), row.stat.id));
     unexplained.truncate(UNEXPLAINED_LIMIT);
+    let unique_allocated = findings
+        .iter()
+        .map(|finding| finding.summary_allocated)
+        .sum();
     Ok(Findings {
         findings,
         unexplained,
+        unique_allocated,
     })
 }
 
@@ -392,6 +500,7 @@ fn make_location(
     stat: Stat,
     rule: &'static Rule,
     source_times: &mut BTreeMap<(NodeId, &'static str), i64>,
+    profiles: &Profiles,
 ) -> Location {
     let manifest = stat.parent.zip(rule.workspace.as_deref());
     let workspace = manifest.map(|(parent, marker)| project_root(index, parent, marker));
@@ -400,12 +509,112 @@ fn make_location(
             .entry((parent, marker))
             .or_insert_with(|| source_modified(index, parent, marker))
     });
+    let (policy, owner_profile, content_evidence) = location_policy(index, stat, rule, profiles);
     Location {
         stat,
         workspace,
         manifest_dir: manifest.map(|(id, _)| id),
         source_modified,
+        owner_profile,
+        content_evidence,
+        policy,
+        partial_target: None,
     }
+}
+
+pub(crate) struct Profiles {
+    current: Option<NodeId>,
+    users: Option<NodeId>,
+}
+
+impl Profiles {
+    pub(crate) fn detect(index: &dyn Index) -> Self {
+        Self {
+            current: std::env::var("USERPROFILE")
+                .ok()
+                .and_then(|path| index.resolve(&path)),
+            users: index.child(index.root(), "Users"),
+        }
+    }
+
+    fn owner(&self, index: &dyn Index, stat: Stat) -> Option<(NodeId, bool)> {
+        let mut stat = stat;
+        loop {
+            if Some(stat.id) == self.current {
+                return Some((stat.id, true));
+            }
+            let parent = stat.parent?;
+            if Some(parent) == self.users {
+                return Some((stat.id, false));
+            }
+            stat = index.stat(parent);
+        }
+    }
+}
+
+pub(crate) fn location_policy(
+    index: &dyn Index,
+    stat: Stat,
+    rule: &'static Rule,
+    profiles: &Profiles,
+) -> (Policy, Option<String>, Option<&'static str>) {
+    let owner = profiles.owner(index, stat);
+    let evidence = rule.content_evidence(index, stat.id);
+    let policy = if owner.is_some_and(|(_, current)| !current) {
+        Policy::OtherProfile
+    } else if rule.requires_content_evidence() && evidence.is_none() {
+        Policy::MissingEvidence
+    } else if rule.id == "rust-target" && rust_output_dirs(index, stat.id).1 {
+        Policy::MixedContents
+    } else {
+        Policy::Eligible
+    };
+    (policy, owner.map(|(id, _)| index.path(id)), evidence)
+}
+
+// Cargo markers identify the build tree. They do not identify unrelated siblings as generated.
+fn rust_output_dirs(index: &dyn Index, target: NodeId) -> (Vec<Stat>, bool) {
+    let fingerprint = |stat: Stat| {
+        stat.kind == Kind::Dir
+            && index
+                .child(stat.id, ".fingerprint")
+                .is_some_and(|id| index.stat(id).kind == Kind::Dir)
+    };
+    let mut generated = Vec::new();
+    let mut mixed = false;
+    for child in children_stats(index, target) {
+        let name = index.name(child.id);
+        if child.kind == Kind::File
+            && [
+                "CACHEDIR.TAG",
+                ".rustc_info.json",
+                ".rustdoc_fingerprint.json",
+            ]
+            .iter()
+            .any(|known| name.eq_ignore_ascii_case(known))
+        {
+            continue;
+        }
+        if fingerprint(child) {
+            generated.push(child);
+        } else if child.kind == Kind::Dir
+            && ["x86_64-", "i686-", "aarch64-"]
+                .iter()
+                .any(|prefix| name.starts_with(prefix))
+        {
+            let profiles: Vec<_> = children_stats(index, child.id)
+                .filter(|stat| fingerprint(*stat))
+                .collect();
+            mixed |= profiles.len() != index.children(child.id).len();
+            generated.extend(profiles);
+        } else if child.kind != Kind::Dir
+            || !name.eq_ignore_ascii_case("tmp")
+            || !index.children(child.id).is_empty()
+        {
+            mixed = true;
+        }
+    }
+    (generated, mixed)
 }
 
 fn project_root(index: &dyn Index, parent: NodeId, marker: &str) -> NodeId {
@@ -482,20 +691,28 @@ pub fn explain_rules(
     reference: i64,
 ) -> Result<Vec<Value>, String> {
     let rules = rule_set()?;
+    let profiles = Profiles::detect(index);
     let mut matched = Vec::new();
     let mut current = Some(scope);
     while let Some(id) = current {
         let stat = index.stat(id);
         for number in rules.matching(index, stat, reference) {
             let rule = &rules.all[number];
+            let (policy, owner, proof) = location_policy(index, stat, rule, &profiles);
             matched.push(json!({
                 "rule": rule.id,
                 "category": rule.category,
                 "title": rule.title,
                 "matched_path": index.path(id),
                 "minimum_met": stat.allocated >= rule.min_bytes,
-                "risk": rule.risk,
-                "action_id": rule.action.id,
+                "risk": if policy == Policy::Eligible { rule.risk } else { Risk::Review },
+                "action_id": match policy {
+                    Policy::Eligible => rule.action.id.as_str(),
+                    Policy::MissingEvidence => "verify_contents",
+                    Policy::MixedContents => "review_mixed_target",
+                    Policy::OtherProfile => "review_other_profile",
+                },
+                "owner_profile": owner, "content_evidence": proof,
             }));
         }
         current = stat.parent;

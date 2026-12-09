@@ -1,16 +1,15 @@
 use super::storage::{valid_id, volume_key, Store};
+use super::worker_process;
 use super::{Backend, JobError, Phase, Status, Ticket};
 use crate::index::{snapshot, Index, IndexBuilder, MemoryIndex, Meta};
 use crate::scan::{dir, mft, windows as win, Observations};
 use serde::{Deserialize, Serialize};
 use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
-use std::os::windows::process::CommandExt;
-use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows_sys::Win32::Foundation::{FILETIME, HANDLE, WAIT_TIMEOUT};
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetProcessTimes, OpenProcess, WaitForSingleObject, DETACHED_PROCESS,
+    GetCurrentProcess, GetProcessTimes, OpenProcess, WaitForSingleObject,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
 };
 
@@ -27,6 +26,8 @@ enum DiskPhase {
 #[derive(Serialize, Deserialize)]
 struct State {
     id: String,
+    #[serde(default)]
+    volume_guid: String,
     pid: u32,
     birth: u64,
     #[serde(with = "DiskPhase")]
@@ -47,13 +48,13 @@ impl State {
 pub(super) fn start(volume: &str, backend: Backend) -> Result<Ticket, JobError> {
     let key = volume_key(volume)?;
     let volume = format!("{key}:");
-    win::volume_usage(&volume).map_err(|error| volume_error(&volume, error))?;
+    let volume_guid = win::volume_guid(&volume).map_err(|error| volume_error(&volume, error))?;
     let store = Store::open(key, true).map_err(job_io)?;
     let _lock = store.lock().map_err(job_io)?;
     if let Some(state) = store
         .state::<State>()
         .map_err(job_io)?
-        .filter(State::running)
+        .filter(|state| same_guid(&state.volume_guid, &volume_guid) && state.running())
     {
         return Ok(Ticket {
             scan_id: state.id,
@@ -67,21 +68,15 @@ pub(super) fn start(volume: &str, backend: Backend) -> Result<Ticket, JobError> 
     let time = time_since_epoch();
     let id = format!("{:032x}", time.as_nanos());
     let choice = backend_name(backend);
-    let mut child = Command::new(std::env::current_exe().map_err(job_io)?)
-        .args(["__scan", &volume, choice, &id])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(DETACHED_PROCESS)
-        .spawn()
-        .map_err(job_io)?;
+    let child = worker_process::spawn(&volume, choice, &id).map_err(job_io)?;
     let result = (|| {
-        let birth = creation_time(child.as_raw_handle())?;
+        let birth = creation_time(child.handle.as_raw_handle())?;
         store.save_state(
             &id,
             &State {
                 id: id.clone(),
-                pid: child.id(),
+                volume_guid,
+                pid: child.pid,
                 birth,
                 phase: Phase::Scanning,
                 backend: (backend != Backend::Auto).then(|| choice.into()),
@@ -93,8 +88,7 @@ pub(super) fn start(volume: &str, backend: Backend) -> Result<Ticket, JobError> 
         )
     })();
     if let Err(error) = result {
-        let _ = child.kill();
-        let _ = child.wait();
+        child.terminate();
         return Err(job_io(error));
     }
     Ok(Ticket {
@@ -106,7 +100,11 @@ pub(super) fn start(volume: &str, backend: Backend) -> Result<Ticket, JobError> 
 pub(super) fn status(volume: &str) -> Result<Status, JobError> {
     let key = volume_key(volume)?;
     let volume = format!("{key}:");
-    win::volume_usage(&volume).map_err(|error| volume_error(&volume, error))?;
+    let volume_guid = win::volume_guid(&volume).map_err(|error| volume_error(&volume, error))?;
+    status_for(volume, key, &volume_guid)
+}
+
+fn status_for(volume: String, key: char, volume_guid: &str) -> Result<Status, JobError> {
     let mut result = Status {
         volume,
         scan_id: None,
@@ -124,8 +122,12 @@ pub(super) fn status(volume: &str) -> Result<Status, JobError> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(result),
         Err(error) => return Err(job_io(error)),
     };
-    let latest = store.latest_meta().map_err(job_io)?;
-    if let Some(state) = store.state::<State>().map_err(job_io)? {
+    let latest = store.latest_meta(volume_guid).map_err(job_io)?;
+    if let Some(state) = store
+        .state::<State>()
+        .map_err(job_io)?
+        .filter(|state| same_guid(&state.volume_guid, volume_guid))
+    {
         let active = matches!(state.phase, Phase::Scanning | Phase::Building);
         result.phase = if active && !state.running() {
             if latest
@@ -162,25 +164,53 @@ pub(super) fn open_latest(volume: &str) -> Result<Box<dyn Index>, JobError> {
     open_snapshot(volume, 0)?.ok_or_else(|| JobError::NoSnapshot(volume.into()))
 }
 
-pub(super) fn open_snapshot(
-    volume: &str,
-    mut skip: usize,
-) -> Result<Option<Box<dyn Index>>, JobError> {
+pub(super) fn open_snapshot(volume: &str, skip: usize) -> Result<Option<Box<dyn Index>>, JobError> {
     let key = volume_key(volume)?;
+    let volume = format!("{key}:");
+    let volume_guid = win::volume_guid(&volume).map_err(|error| volume_error(&volume, error))?;
     let store = match Store::open(key, false) {
         Ok(store) => store,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(job_io(error)),
     };
+    select_snapshot(&store, &volume, &volume_guid, skip)
+}
+
+fn select_snapshot(
+    store: &Store,
+    volume: &str,
+    volume_guid: &str,
+    mut skip: usize,
+) -> Result<Option<Box<dyn Index>>, JobError> {
     let mut last_error = None;
+    let mut matching = false;
+    let mut different = false;
     for path in store.snapshots().map_err(job_io)? {
+        match snapshot::read_meta(&path) {
+            Ok(meta) if same_guid(&meta.volume_guid, volume_guid) => matching = true,
+            Ok(_) => {
+                different = true;
+                continue;
+            }
+            Err(error) => {
+                last_error = Some(error);
+                continue;
+            }
+        }
         match snapshot::Snapshot::open(&path, true) {
             Ok(index) if skip == 0 => return Ok(Some(Box::new(index))),
             Ok(_) => skip -= 1,
             Err(error) => last_error = Some(error),
         }
     }
+    if different && !matching && last_error.is_none() {
+        return Err(JobError::NoSnapshot(volume.into()));
+    }
     last_error.map_or(Ok(None), |error| Err(job_io(error)))
+}
+
+fn same_guid(left: &str, right: &str) -> bool {
+    !left.is_empty() && left.eq_ignore_ascii_case(right)
 }
 
 pub(super) fn run_worker(args: &[String]) -> i32 {
@@ -226,11 +256,12 @@ pub(super) fn run_worker(args: &[String]) -> i32 {
     if result.is_ok() {
         state.progress = Some(1.0);
     }
-    let written = store.save_state(id, &state).is_ok();
+    let written = save_current(&store, &state).is_ok();
     i32::from(result.is_err() || !written)
 }
 
 fn execute(store: &Store, volume: &str, backend: Backend, state: &mut State) -> io::Result<()> {
+    check_volume(volume, &state.volume_guid)?;
     let start = Instant::now();
     let mut last = start;
     let (obs, backend, _) = collect(volume, backend, |backend, entries, progress| {
@@ -241,18 +272,61 @@ fn execute(store: &Store, volume: &str, backend: Backend, state: &mut State) -> 
             last = Instant::now();
             state.backend = Some(name.into());
             state.elapsed_ms = start.elapsed().as_millis() as u64;
-            let _ = store.save_state(&state.id, state);
+            let _ = save_current(store, state);
         }
     })?;
     state.backend = Some(backend_name(backend).into());
     state.phase = Phase::Building;
     state.entries_seen = obs.entries.len() as u64;
     state.elapsed_ms = start.elapsed().as_millis() as u64;
-    store.save_state(&state.id, state)?;
-    let index = build(obs, volume, backend, &state.id, state.started_at)?;
-    store.publish(&index, &state.id)?;
+    save_current(store, state)?;
+    check_volume(volume, &state.volume_guid)?;
+    let index = build(
+        obs,
+        volume,
+        &state.volume_guid,
+        backend,
+        &state.id,
+        state.started_at,
+    )?;
+    let staged = store.stage_snapshot(&index, &state.id)?;
+    let commit = (|| {
+        let _lock = store.lock()?;
+        check_current(store, state)?;
+        check_volume(volume, &state.volume_guid)?;
+        store.commit_snapshot(&staged, &state.id)
+    })();
+    if let Err(error) = commit {
+        store.discard_staged(&staged);
+        return Err(error);
+    }
     state.elapsed_ms = start.elapsed().as_millis() as u64;
     Ok(())
+}
+
+fn check_volume(volume: &str, expected: &str) -> io::Result<()> {
+    if same_guid(&win::volume_guid(volume)?, expected) {
+        return Ok(());
+    }
+    Err(io::Error::other("mounted volume changed during scan"))
+}
+
+fn check_current(store: &Store, state: &State) -> io::Result<()> {
+    if store.state::<State>()?.is_some_and(|current| {
+        current.id == state.id
+            && current.pid == state.pid
+            && current.birth == state.birth
+            && same_guid(&current.volume_guid, &state.volume_guid)
+    }) {
+        return Ok(());
+    }
+    Err(io::Error::other("scan worker no longer owns this volume"))
+}
+
+fn save_current(store: &Store, state: &State) -> io::Result<()> {
+    let _lock = store.lock()?;
+    check_current(store, state)?;
+    store.save_state(&state.id, state)
 }
 
 fn collect(
@@ -280,6 +354,7 @@ fn collect(
 fn build(
     obs: Observations,
     volume: &str,
+    volume_guid: &str,
     backend: Backend,
     id: &str,
     started_at: i64,
@@ -288,6 +363,7 @@ fn build(
     let mut builder = IndexBuilder::new(Meta {
         snapshot_id: id.into(),
         volume: volume.into(),
+        volume_guid: volume_guid.into(),
         backend: backend_name(backend).into(),
         started_at,
         finished_at: now(),
@@ -373,6 +449,7 @@ mod tests {
     use super::*;
     use crate::index::{flags, Kind};
     use std::fs;
+    use std::process::Command;
     use windows_sys::Win32::System::ProcessStatus::{
         K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
     };
@@ -395,6 +472,117 @@ mod tests {
                 Err(JobError::VolumeNotFound(_))
             ));
         }
+    }
+
+    const VOLUME_A: &str = r"\\?\Volume{11111111-1111-1111-1111-111111111111}\";
+    const VOLUME_B: &str = r"\\?\Volume{22222222-2222-2222-2222-222222222222}\";
+
+    fn fixture_index(id: &str, guid: &str, clock: i64) -> MemoryIndex {
+        use crate::index::Entry;
+        let mut builder = IndexBuilder::new(Meta {
+            snapshot_id: id.into(),
+            volume: "D:".into(),
+            volume_guid: guid.into(),
+            backend: "mft".into(),
+            started_at: clock,
+            finished_at: clock,
+            nodes: 0,
+            volume_size: 1024,
+            volume_free: 512,
+            gaps: Vec::new(),
+        });
+        for (parent, name, kind, size) in [
+            (None, "D:", Kind::Dir, 0),
+            (Some(0), "a.bin", Kind::File, 256),
+            (Some(0), "b.bin", Kind::File, 256),
+        ] {
+            builder
+                .push(Entry {
+                    parent,
+                    name: name.into(),
+                    kind,
+                    flags: 0,
+                    logical: size,
+                    allocated: size,
+                    created: 0,
+                    modified: 0,
+                    file_id: if name == "b.bin" { 2 } else { 1 },
+                    links: 1,
+                })
+                .unwrap();
+        }
+        builder.build().unwrap()
+    }
+
+    #[test]
+    fn a_reused_drive_letter_does_not_open_another_volumes_snapshot() {
+        let store = Store::test_store().unwrap();
+        let _lock = store.lock().unwrap();
+        let id_a = format!("{:032x}", 1);
+        let id_b = format!("{:032x}", 2);
+        store
+            .publish(&fixture_index(&id_a, VOLUME_A, 1), &id_a)
+            .unwrap();
+        assert!(store.latest_meta(VOLUME_B).unwrap().is_none());
+        for skip in [0, 1] {
+            assert!(matches!(
+                select_snapshot(&store, "D:", VOLUME_B, skip),
+                Err(JobError::NoSnapshot(_))
+            ));
+        }
+        store
+            .publish(&fixture_index(&id_b, VOLUME_B, 2), &id_b)
+            .unwrap();
+        let latest = select_snapshot(&store, "D:", VOLUME_B, 0).unwrap().unwrap();
+        assert_eq!(latest.meta().snapshot_id, id_b);
+        assert!(select_snapshot(&store, "D:", VOLUME_B, 1)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn invalid_child_id_rejects_the_snapshot_and_keeps_the_prior_index_queryable() {
+        let store = Store::test_store().unwrap();
+        let _lock = store.lock().unwrap();
+        let id_a = format!("{:032x}", 1);
+        let id_b = format!("{:032x}", 2);
+        store
+            .publish(&fixture_index(&id_a, VOLUME_A, 1), &id_a)
+            .unwrap();
+        let newest = store
+            .publish(&fixture_index(&id_b, VOLUME_A, 2), &id_b)
+            .unwrap();
+        snapshot::overwrite_first_child_for_test(&newest).unwrap();
+        let error = snapshot::Snapshot::open(&newest, true).err().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        let prior = select_snapshot(&store, "D:", VOLUME_A, 0).unwrap().unwrap();
+        assert_eq!(prior.meta().snapshot_id, id_a);
+        assert_eq!(prior.children(prior.root()).len(), 2);
+    }
+
+    #[test]
+    fn newest_publication_survives_a_clock_reversal() {
+        let store = Store::test_store().unwrap();
+        let _lock = store.lock().unwrap();
+        let mut expected = Vec::new();
+        for clock in [8, 9, 2] {
+            let id = format!("{clock:032x}");
+            let path = store
+                .publish(&fixture_index(&id, VOLUME_A, clock), &id)
+                .unwrap();
+            expected.insert(0, path);
+        }
+        assert_eq!(store.snapshots().unwrap(), expected[..2]);
+        let latest = select_snapshot(&store, "D:", VOLUME_A, 0).unwrap().unwrap();
+        assert_eq!(latest.meta().started_at, 2);
+        assert_eq!(
+            select_snapshot(&store, "D:", VOLUME_A, 1)
+                .unwrap()
+                .unwrap()
+                .meta()
+                .started_at,
+            9
+        );
     }
 
     #[test]
@@ -422,6 +610,36 @@ mod tests {
     }
 
     fn profile_mft(volume: &str) {
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_NO_BUFFERING, FILE_FLAG_SEQUENTIAL_SCAN,
+        };
+        let mode = std::env::var("TSA_W1_MFT_MODE").unwrap_or_else(|_| "sync4".into());
+        let mut options = mft::ScanOptions::default();
+        match mode.as_str() {
+            "sync4" => (),
+            "sync16" => options.sync_bytes = Some(16 << 20),
+            "sequential4" => options.flags = FILE_FLAG_SEQUENTIAL_SCAN,
+            "unbuffered4" => options.flags = FILE_FLAG_NO_BUFFERING,
+            "async256" => options.overlap = Some((256 << 10, 4)),
+            "async1024" => options.overlap = Some((1 << 20, 4)),
+            "reuse4" => options.reuse_block = true,
+            "defer" => options.defer_extensions = true,
+            "defer-hint" => {
+                options.defer_extensions = true;
+                options.filename_reparse = true;
+            }
+            "defer-async4" | "defer-async8" | "defer-async16" => {
+                let depth = mode.strip_prefix("defer-async").unwrap().parse().unwrap();
+                options.defer_extensions = true;
+                options.overlap = Some((4 << 20, depth));
+            }
+            "defer-hint-async8" => {
+                options.defer_extensions = true;
+                options.filename_reparse = true;
+                options.overlap = Some((4 << 20, 8));
+            }
+            _ => panic!("unknown MFT profiling mode"),
+        }
         let key = volume_key(volume).unwrap();
         let store = Store::open(key, true).unwrap();
         let _lock = store.lock().unwrap();
@@ -430,13 +648,24 @@ mod tests {
             .unwrap()
             .is_none_or(|state| !state.running()));
         let (size, free_before) = win::volume_usage(volume).unwrap();
+        let (physical_before, _) = mft::ntfs_space(volume).unwrap();
         let started = time_since_epoch();
         let id = format!("{:032x}", started.as_nanos());
         let clock = Instant::now();
-        let (obs, stats) = mft::scan_profiled(volume, |_, _| {}).unwrap();
+        let (obs, stats) = mft::scan_with(volume, |_, _| {}, options).unwrap();
         let built_at = Instant::now();
-        let index = build(obs, volume, Backend::Mft, &id, started.as_secs() as i64).unwrap();
+        let guid = win::volume_guid(volume).unwrap();
+        let index = build(
+            obs,
+            volume,
+            &guid,
+            Backend::Mft,
+            &id,
+            started.as_secs() as i64,
+        )
+        .unwrap();
         let built = built_at.elapsed();
+        let (physical_after, reserved) = mft::ntfs_space(volume).unwrap();
         let published_at = Instant::now();
         let snapshot = store.publish(&index, &id).unwrap();
         let published = published_at.elapsed();
@@ -445,13 +674,41 @@ mod tests {
         let mft_bytes = stats.bulk_bytes;
         let auxiliary_bytes = stats.auxiliary_bytes;
         eprintln!(
-            "{volume} total={elapsed:?} read={read:?} read_share={:.1}% bulk_read={:?} aux_read={:?} bytes={mft_bytes}/{auxiliary_bytes} decode={:?} assemble={:?} other={:?} build={built:?} publish={published:?}",
+            "{volume} {mode} total={elapsed:?} read={read:?} read_share={:.1}% bulk_read={:?} aux_read={:?} bytes={mft_bytes}/{auxiliary_bytes} decode={:?} assemble={:?} other={:?} build={built:?} publish={published:?}",
             100.0 * read.as_secs_f64() / elapsed.as_secs_f64(),
             stats.bulk_read, stats.auxiliary_read, stats.decode, stats.assemble, stats.other,
+        );
+        for (purpose, count) in [
+            "bulk",
+            "bootstrap",
+            "extension",
+            "attribute_list",
+            "reparse",
+            "recheck",
+        ]
+        .into_iter()
+        .zip(stats.reads)
+        {
+            eprintln!(
+                "{volume} {mode} {purpose} calls={} bytes={} elapsed={:?}",
+                count.calls, count.bytes, count.elapsed
+            );
+        }
+        eprintln!(
+            "{volume} {mode} extension_record_buffer_hits={}",
+            stats.cached_records
+        );
+        eprintln!(
+            "{volume} {mode} reparse_filename_exact_mismatch_missing={:?}",
+            stats.reparse_hint
         );
         let used_before = size - free_before;
         let used_after = index.meta().volume_size - index.meta().volume_free;
         let allocated = index.stat(index.root()).allocated;
+        eprintln!("{volume} {mode} physical_used_before={physical_before} physical_used_after={physical_after} reserved_free={reserved} os_usage_adjustment={} uncovered_physical={}",
+            i128::from(used_after) - i128::from(physical_after),
+            i128::from(physical_after) - i128::from(allocated),
+        );
         eprintln!(
             "{volume} nodes={} allocated={allocated} gaps={} snapshot_bytes={} used_before={used_before} used_after={used_after} unobserved={} peak_ws={}",
             index.len(), index.meta().gaps.len(), fs::metadata(snapshot).unwrap().len(),
@@ -491,10 +748,8 @@ mod tests {
                 .is_none_or(|state| !state.running()),
             "C: scan already running"
         );
-        let fixture = std::env::current_dir()
-            .unwrap()
-            .join("target")
-            .join("tsa-w1-ads.bin");
+        let fixtures = Store::test_folder("tsa-w1-ads-fixture").unwrap();
+        let fixture = fixtures.test_path().join("tsa-w1-ads.bin");
         let ads = fixture.with_file_name("tsa-w1-ads.bin:fixture");
         let resident = fixture.with_file_name("tsa-w1-ads.bin:resident");
         let fixture_link = fixture.with_file_name("tsa-w1-ads-link.bin");
@@ -510,7 +765,16 @@ mod tests {
         let clock = Instant::now();
         let (obs, _, cost) = collect("C:", backend, |_, _, _| {}).unwrap();
         let scanned = clock.elapsed();
-        let index = build(obs, "C:", backend, &id, now() - scanned.as_secs() as i64).unwrap();
+        let guid = win::volume_guid("C:").unwrap();
+        let index = build(
+            obs,
+            "C:",
+            &guid,
+            backend,
+            &id,
+            now() - scanned.as_secs() as i64,
+        )
+        .unwrap();
         let built = clock.elapsed();
         let path = store.publish(&index, &id).unwrap();
         let published = clock.elapsed();

@@ -2,11 +2,11 @@ category = "user-files"
 
 [[rule]]
 id = "old-installers"
-title = "다운로드 폴더의 오래된 설치 파일"
+title = "Old installers in Downloads"
 min_mib = 100
 regenerable = "redownload"
 risk = "review"
-loss = "현재 보관 중인 설치 버전이나 오프라인 설치 미디어가 사라집니다."
+loss = "The saved version or offline installation media may be lost."
 
 [rule.match]
 kind = "file"
@@ -16,16 +16,16 @@ older_days = 90
 
 [rule.action]
 id = "review_old_installers"
-note = "파일명과 설치된 제품을 확인하고 같은 버전을 다시 구할 수 있는지 검토합니다."
+note = "Identify the installer and check whether the same version is available elsewhere."
 cwd = "none"
 
 [[rule]]
 id = "old-archives"
-title = "다운로드 폴더의 오래된 압축 파일"
+title = "Old archives in Downloads"
 min_mib = 100
 regenerable = "unavailable"
 risk = "review"
-loss = "압축 파일 안에만 있는 자료를 잃을 수 있습니다."
+loss = "Files stored only in these archives may be lost."
 
 [rule.match]
 kind = "file"
@@ -35,16 +35,16 @@ older_days = 90
 
 [rule.action]
 id = "review_old_archives"
-note = "내용이 추출됐거나 백업되었는지 확인합니다."
+note = "Check that the contents have been extracted or backed up."
 cwd = "none"
 
 [[rule]]
 id = "large-media"
-title = "사용자 폴더의 대용량 미디어"
+title = "Large media in user folders"
 min_mib = 100
 regenerable = "unavailable"
 risk = "review"
-loss = "다른 사본이 없는 원본이나 화질을 잃을 수 있습니다."
+loss = "Original quality or files with no other copy could be lost."
 
 [rule.match]
 kind = "file"
@@ -53,5 +53,5 @@ extensions = ["mp4","mkv","mov","avi","webm","wav","flac"]
 
 [rule.action]
 id = "review_large_media"
-note = "원본과 백업 여부를 확인해 보관 위치나 압축을 검토합니다."
+note = "Check whether originals are backed up before considering relocation or compression."
 cwd = "none"

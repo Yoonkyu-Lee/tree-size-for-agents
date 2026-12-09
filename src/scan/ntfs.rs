@@ -24,6 +24,35 @@ pub(super) struct Name {
     pub parent: Reference,
     pub text: String,
     pub namespace: u8,
+    pub reparse_tag: Option<u32>,
+}
+
+impl Name {
+    fn read(attr: &Attribute<'_>) -> io::Result<Option<Self>> {
+        if attr.kind != NAME {
+            return Ok(None);
+        }
+        let value = attr.resident()?;
+        let size = value
+            .get(64)
+            .copied()
+            .ok_or_else(|| invalid("short file name"))?;
+        let name = field(value, 66, usize::from(size) * 2)?;
+        let text = char::decode_utf16(
+            name.chunks_exact(2)
+                .map(|pair| u16::from_le_bytes([pair[0], pair[1]])),
+        )
+        .map(|value| value.unwrap_or(char::REPLACEMENT_CHARACTER))
+        .collect();
+        let attributes = u32_at(value, 56)?;
+        let tag = u32_at(value, 60)?;
+        Ok(Some(Self {
+            parent: Reference(u64_at(value, 0)?),
+            text,
+            namespace: value[65],
+            reparse_tag: (attributes & 0x400 != 0 && tag != 0).then_some(tag),
+        }))
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -76,6 +105,13 @@ impl<'a> Segment<'a> {
 
     pub fn attributes(&self) -> Attributes<'a> {
         Attributes(self.attributes)
+    }
+
+    pub fn recover_names(&self) -> Vec<Name> {
+        self.attributes()
+            .filter_map(|attr| Name::read(&attr.ok()?).ok().flatten())
+            .filter(|name| name.namespace != 2)
+            .collect()
     }
 }
 
@@ -191,6 +227,7 @@ impl<'a> Attribute<'a> {
         let bytes = self
             .bytes
             .get(offset..)
+            .filter(|bytes| offset >= 64 && !bytes.is_empty())
             .ok_or_else(|| invalid("invalid mapping pairs offset"))?;
         let start = self.start()?;
         let last = u64_at(self.bytes, 24)?;
@@ -207,11 +244,54 @@ impl<'a> Attribute<'a> {
         })
     }
 
+    fn header_allocation(&self) -> io::Result<u64> {
+        let flags = u16_at(self.bytes, 12)?;
+        let pairs = u16_at(self.bytes, 32)?;
+        if flags & 0x8001 != 0 && pairs >= 72 {
+            // Sparse and compressed streams store physical allocation separately.
+            u64_at(self.bytes, 64)
+        } else {
+            u64_at(self.bytes, 40)
+        }
+    }
+
     pub fn matches(&self, reference: &ListEntry) -> io::Result<bool> {
         Ok(self.kind == reference.kind
             && self.id == reference.id
             && self.start()? == reference.start
             && self.name == reference.name)
+    }
+
+    pub fn save(&self, reference: Reference) -> io::Result<SavedAttribute> {
+        Ok(SavedAttribute {
+            key: ListEntry {
+                kind: self.kind,
+                reference,
+                start: self.start()?,
+                name: self.name.to_vec(),
+                id: self.id,
+            },
+            bytes: matches!(self.kind, STANDARD | NAME | DATA | REPARSE)
+                .then(|| self.bytes.into()),
+        })
+    }
+}
+
+pub(super) struct SavedAttribute {
+    pub key: ListEntry,
+    bytes: Option<Box<[u8]>>,
+}
+
+impl SavedAttribute {
+    pub fn attribute(&self) -> Option<Attribute<'_>> {
+        let bytes = self.bytes.as_deref()?;
+        Some(Attribute {
+            kind: self.key.kind,
+            id: self.key.id,
+            name: &self.key.name,
+            nonresident: bytes[8] != 0,
+            bytes,
+        })
     }
 }
 
@@ -277,7 +357,7 @@ fn variable_integer(bytes: &[u8], signed: bool) -> io::Result<i64> {
     Ok(i64::from_le_bytes(fixed))
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub(super) struct ListEntry {
     pub kind: u32,
     pub reference: Reference,
@@ -319,10 +399,20 @@ pub(super) struct Details {
     pub tag: u32,
     pub names: Vec<Name>,
     pub logical: u64,
-    pub clusters: u64,
+    pub allocated: u64,
+    pub corrupt_allocation: bool,
+    pub nonresident_reparse: bool,
 }
 
 impl Details {
+    pub fn filename_reparse_tag(&self) -> Option<u32> {
+        let tag = self.names.first()?.reparse_tag?;
+        self.names
+            .iter()
+            .all(|name| name.reparse_tag == Some(tag))
+            .then_some(tag)
+    }
+
     pub fn read(&mut self, attr: &Attribute<'_>) -> io::Result<()> {
         match attr.kind {
             STANDARD => {
@@ -332,38 +422,8 @@ impl Details {
                 self.flags = u32_at(value, 32)?;
             }
             NAME => {
-                let value = attr.resident()?;
-                let size = value
-                    .get(64)
-                    .copied()
-                    .ok_or_else(|| invalid("short file name"))?;
-                let name = field(value, 66, usize::from(size) * 2)?;
-                let text = char::decode_utf16(
-                    name.chunks_exact(2)
-                        .map(|pair| u16::from_le_bytes([pair[0], pair[1]])),
-                )
-                .map(|value| value.unwrap_or(char::REPLACEMENT_CHARACTER))
-                .collect();
-                self.names.push(Name {
-                    parent: Reference(u64_at(value, 0)?),
-                    text,
-                    namespace: value[65],
-                });
-            }
-            DATA => {
-                if attr.start()? == 0 && attr.name.is_empty() {
-                    self.logical = attr.logical()?;
-                }
-                if attr.nonresident {
-                    for run in attr.runs()? {
-                        let run = run?;
-                        if run.lcn.is_some() {
-                            self.clusters = self
-                                .clusters
-                                .checked_add(run.clusters)
-                                .ok_or_else(|| invalid("allocation overflows"))?;
-                        }
-                    }
+                if let Some(name) = Name::read(attr)? {
+                    self.names.push(name);
                 }
             }
             REPARSE => {
@@ -373,6 +433,86 @@ impl Details {
                 self.tag = u32_at(attr.resident()?, 0)?;
             }
             _ => (),
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Streams {
+    unnamed: Stream,
+    named: Vec<(Vec<u8>, Stream)>,
+}
+
+#[derive(Default)]
+struct Stream {
+    clusters: u64,
+    header: Option<u64>,
+    corrupt: bool,
+}
+
+impl Streams {
+    pub fn read(&mut self, details: &mut Details, attr: &Attribute<'_>) -> io::Result<()> {
+        let first = attr.start()? == 0;
+        if first && attr.name.is_empty() {
+            details.logical = attr.logical()?;
+        }
+        if !attr.nonresident {
+            return Ok(());
+        }
+        let stream = if attr.name.is_empty() {
+            &mut self.unnamed
+        } else {
+            let index = self
+                .named
+                .iter()
+                .position(|(name, _)| name == attr.name)
+                .unwrap_or_else(|| {
+                    self.named.push((attr.name.to_vec(), Stream::default()));
+                    self.named.len() - 1
+                });
+            &mut self.named[index].1
+        };
+        if first {
+            stream.header = attr.header_allocation().ok();
+        }
+        let physical = attr.runs().and_then(|mut runs| {
+            runs.try_fold(0u64, |total, run| {
+                let run = run?;
+                total
+                    .checked_add(if run.lcn.is_some() { run.clusters } else { 0 })
+                    .ok_or_else(|| invalid("allocation overflows"))
+            })
+        });
+        match physical {
+            Ok(clusters) => {
+                stream.clusters = stream
+                    .clusters
+                    .checked_add(clusters)
+                    .ok_or_else(|| invalid("allocation overflows"))?
+            }
+            Err(_) => stream.corrupt = true,
+        }
+        Ok(())
+    }
+
+    pub fn finish(self, details: &mut Details, cluster: u64) -> io::Result<()> {
+        for stream in
+            std::iter::once(self.unnamed).chain(self.named.into_iter().map(|(_, stream)| stream))
+        {
+            details.corrupt_allocation |= stream.corrupt;
+            let bytes = if let (true, Some(bytes)) = (stream.corrupt, stream.header) {
+                bytes
+            } else {
+                stream
+                    .clusters
+                    .checked_mul(cluster)
+                    .ok_or_else(|| invalid("allocation overflows"))?
+            };
+            details.allocated = details
+                .allocated
+                .checked_add(bytes)
+                .ok_or_else(|| invalid("allocation overflows"))?;
         }
         Ok(())
     }
@@ -407,4 +547,63 @@ fn u64_at(bytes: &[u8], offset: usize) -> io::Result<u64> {
     Ok(u64::from_le_bytes(
         field(bytes, offset, 8)?.try_into().unwrap(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stream_header(offset: u16, first: u64, last: u64, allocated: u64) -> [u8; 80] {
+        let mut bytes = [0; 80];
+        bytes[16..24].copy_from_slice(&first.to_le_bytes());
+        bytes[24..32].copy_from_slice(&last.to_le_bytes());
+        bytes[32..34].copy_from_slice(&offset.to_le_bytes());
+        bytes[40..48].copy_from_slice(&allocated.to_le_bytes());
+        bytes[48..56].copy_from_slice(&allocated.to_le_bytes());
+        bytes
+    }
+
+    fn data(bytes: &[u8]) -> Attribute<'_> {
+        Attribute {
+            kind: DATA,
+            id: 0,
+            name: b"",
+            nonresident: true,
+            bytes,
+        }
+    }
+
+    #[test]
+    fn malformed_mapping_pairs_keep_the_streams_header_allocation() {
+        let empty = stream_header(80, 0, 1, 8192);
+        let premature_end = stream_header(64, 0, 1, 8192);
+        let mut missing_end = stream_header(77, 0, 1, 8192);
+        missing_end[77..].copy_from_slice(&[0x11, 2, 32]);
+        for bytes in [&empty, &premature_end, &missing_end] {
+            assert!(data(bytes)
+                .runs()
+                .and_then(|runs| runs.collect::<io::Result<Vec<_>>>())
+                .is_err());
+            let mut details = Details::default();
+            let mut streams = Streams::default();
+            streams.read(&mut details, &data(bytes)).unwrap();
+            streams.finish(&mut details, 4096).unwrap();
+            assert_eq!(details.allocated, 8192);
+            assert!(details.corrupt_allocation);
+        }
+    }
+
+    #[test]
+    fn corrupt_extension_uses_the_base_stream_allocation_only_once() {
+        let mut base = stream_header(64, 0, 0, 16384);
+        base[64..68].copy_from_slice(&[0x11, 1, 32, 0]);
+        let extending = stream_header(80, 1, 3, 0);
+        let mut details = Details::default();
+        let mut streams = Streams::default();
+        streams.read(&mut details, &data(&base)).unwrap();
+        streams.read(&mut details, &data(&extending)).unwrap();
+        streams.finish(&mut details, 4096).unwrap();
+        assert_eq!(details.allocated, 16384);
+        assert!(details.corrupt_allocation);
+    }
 }

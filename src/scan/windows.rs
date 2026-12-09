@@ -29,6 +29,23 @@ pub(crate) fn volume_usage(volume: &str) -> io::Result<(u64, u64)> {
     Ok((size, free))
 }
 
+pub(crate) fn volume_guid(volume: &str) -> io::Result<String> {
+    local_volume(volume)?;
+    let root = wide(&format!("{volume}\\"));
+    let mut guid = [0u16; 64];
+    let ok = unsafe {
+        GetVolumeNameForVolumeMountPointW(root.as_ptr(), guid.as_mut_ptr(), guid.len() as u32)
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let end = guid
+        .iter()
+        .position(|&character| character == 0)
+        .unwrap_or(guid.len());
+    String::from_utf16(&guid[..end]).map_err(io::Error::other)
+}
+
 pub(crate) fn local_volume(volume: &str) -> io::Result<()> {
     if !matches!(volume, "C:" | "D:") {
         return Err(io::Error::from_raw_os_error(15));
@@ -85,10 +102,15 @@ pub(super) fn root_handle(root: &str) -> io::Result<File> {
 }
 
 pub(crate) fn volume_handle(volume: &str) -> io::Result<File> {
+    volume_handle_with_flags(volume, 0)
+}
+
+pub(super) fn volume_handle_with_flags(volume: &str, flags: u32) -> io::Result<File> {
     local_volume(volume)?;
     OpenOptions::new()
         .read(true)
         .share_mode(SHARE)
+        .custom_flags(flags)
         .open(format!(r"\\.\{volume}"))
 }
 

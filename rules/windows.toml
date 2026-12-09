@@ -2,11 +2,11 @@ category = "windows"
 
 [[rule]]
 id = "windows-temp"
-title = "Windows·사용자 임시 파일"
+title = "Windows and user temporary files"
 min_mib = 100
 regenerable = "automatic"
 risk = "review"
-loss = "진행 중인 설치와 작업이 사용하는 임시 데이터는 보존해야 합니다."
+loss = "Running installers and applications may still need their temporary data."
 
 [rule.match]
 names = ["Temp"]
@@ -14,16 +14,16 @@ paths = ["%SYSTEMROOT%/Temp","%SYSTEMDRIVE%/Users/*/AppData/Local/Temp","%TEMP%"
 
 [rule.action]
 id = "windows_storage_temporary"
-note = "Windows 저장소 설정의 임시 파일 범주를 검토합니다."
+note = "Review Temporary files in Windows Storage settings."
 cwd = "none"
 
 [[rule]]
 id = "windows-update-cache"
-title = "Windows 업데이트 다운로드"
+title = "Windows Update downloads"
 min_mib = 100
 regenerable = "redownload"
 risk = "review"
-loss = "필요한 업데이트 파일은 다시 내려받습니다."
+loss = "Required updates must be downloaded again."
 
 [rule.match]
 names = ["Download"]
@@ -31,16 +31,16 @@ paths = ["%SYSTEMROOT%/SoftwareDistribution/Download"]
 
 [rule.action]
 id = "windows_update_cleanup"
-note = "Windows 저장소 설정에서 업데이트 정리 항목을 확인합니다."
+note = "Use Windows Storage settings to review update cleanup."
 cwd = "none"
 
 [[rule]]
 id = "windows-component-store"
-title = "Windows 구성 요소 저장소"
+title = "Windows component store"
 min_mib = 100
 regenerable = "unavailable"
 risk = "caution"
-loss = "지원되는 정리 도구를 사용하며 롤백에 필요한 구성 요소를 확인합니다."
+loss = "Cleanup can remove components needed for some rollbacks."
 
 [rule.match]
 names = ["WinSxS"]
@@ -48,17 +48,17 @@ paths = ["%SYSTEMROOT%/WinSxS"]
 
 [rule.action]
 id = "analyze_component_store"
-note = "DISM 분석에서 구성 요소 정리가 권장되는지 확인합니다."
+note = "Use DISM analysis to check whether component cleanup is recommended."
 command = "DISM /Online /Cleanup-Image /AnalyzeComponentStore"
 cwd = "none"
 
 [[rule]]
 id = "windows-hiberfil"
-title = "Windows 최대 절전 파일"
+title = "Windows hibernation file"
 min_mib = 100
 regenerable = "automatic"
 risk = "caution"
-loss = "최대 절전 모드를 끄면 해당 기능과 빠른 시작을 쓸 수 없습니다."
+loss = "Disabling hibernation also disables Fast Startup."
 
 [rule.match]
 kind = "file"
@@ -67,16 +67,16 @@ paths = ["%SYSTEMDRIVE%/hiberfil.sys"]
 
 [rule.action]
 id = "review_hibernation"
-note = "최대 절전 모드와 빠른 시작의 필요 여부를 검토합니다."
+note = "Review the need for hibernation and Fast Startup."
 cwd = "none"
 
 [[rule]]
 id = "windows-pagefile"
-title = "Windows 가상 메모리 파일"
+title = "Windows virtual memory files"
 min_mib = 100
 regenerable = "automatic"
 risk = "caution"
-loss = "축소하면 메모리 부족과 크래시 덤프 수집에 영향을 줄 수 있습니다."
+loss = "Reducing the page file can affect low-memory behavior and crash dump collection."
 
 [rule.match]
 kind = "file"
@@ -85,16 +85,16 @@ paths = ["%SYSTEMDRIVE%/pagefile.sys","%SYSTEMDRIVE%/swapfile.sys"]
 
 [rule.action]
 id = "review_pagefile_settings"
-note = "가상 메모리 설정과 메모리 사용량을 검토합니다."
+note = "Review virtual memory settings and memory usage."
 cwd = "none"
 
 [[rule]]
 id = "windows-recycle-bin"
-title = "Windows 휴지통"
+title = "Windows Recycle Bin"
 min_mib = 100
 regenerable = "unavailable"
 risk = "review"
-loss = "비운 파일은 휴지통에서 복원할 수 없습니다."
+loss = "Emptied files can no longer be restored from the Recycle Bin."
 
 [rule.match]
 names = ["$Recycle.Bin"]
@@ -102,16 +102,16 @@ paths = ["%SYSTEMDRIVE%/$Recycle.Bin"]
 
 [rule.action]
 id = "review_recycle_bin"
-note = "휴지통을 비우기 전에 복원이 필요한 파일을 확인합니다."
+note = "Restore anything needed before emptying the Recycle Bin."
 cwd = "none"
 
 [[rule]]
 id = "windows-crash-dumps"
-title = "Windows 크래시 덤프"
+title = "Windows crash dumps"
 min_mib = 100
 regenerable = "unavailable"
 risk = "review"
-loss = "해당 크래시의 디버깅 증거가 사라집니다."
+loss = "Debugging evidence for the recorded crash is lost."
 
 [rule.match]
 kind = "file"
@@ -120,16 +120,16 @@ paths = ["%SYSTEMROOT%/MEMORY.DMP"]
 
 [rule.action]
 id = "review_crash_dumps"
-note = "현재 문제의 진단이나 지원에 필요한 덤프인지 확인합니다."
+note = "Check whether support or current diagnostics need the dump."
 cwd = "none"
 
 [[rule]]
 id = "windows-local-crash-dumps"
-title = "사용자 애플리케이션 크래시 덤프"
+title = "Application crash dumps"
 min_mib = 100
 regenerable = "unavailable"
 risk = "review"
-loss = "해당 크래시의 디버깅 증거가 사라집니다."
+loss = "Debugging evidence for the recorded crashes is lost."
 
 [rule.match]
 names = ["CrashDumps"]
@@ -137,16 +137,16 @@ paths = ["%LOCALAPPDATA%/CrashDumps","%SYSTEMDRIVE%/Users/*/AppData/Local/CrashD
 
 [rule.action]
 id = "review_app_crash_dumps"
-note = "지원 요청과 연결된 덤프가 있는지 확인합니다."
+note = "Check whether any dump is still needed for a support case."
 cwd = "none"
 
 [[rule]]
 id = "windows-previous-installation"
-title = "이전 Windows 설치"
+title = "Previous Windows installation"
 min_mib = 100
 regenerable = "unavailable"
 risk = "caution"
-loss = "이전 Windows로 돌아가거나 남은 파일을 복구할 수 없게 됩니다."
+loss = "Windows rollback and recovery of personal files left in the previous installation become unavailable."
 
 [rule.match]
 names = ["Windows.old"]
@@ -154,5 +154,5 @@ paths = ["%SYSTEMDRIVE%/Windows.old"]
 
 [rule.action]
 id = "review_previous_windows"
-note = "이전 Windows와 개인 파일 복원이 필요한지 확인한 뒤 저장소 설정을 사용합니다."
+note = "Use Storage settings after checking rollback and personal file recovery needs."
 cwd = "none"

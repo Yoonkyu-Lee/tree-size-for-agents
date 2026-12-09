@@ -2,11 +2,11 @@ category = "browsers"
 
 [[rule]]
 id = "chromium-cache"
-title = "Chrome·Edge 웹 캐시"
+title = "Chrome and Edge web caches"
 min_mib = 100
 regenerable = "automatic"
 risk = "safe"
-loss = "다음 방문 때 웹 리소스를 다시 받습니다."
+loss = "Web resources are downloaded again on the next visit."
 
 [rule.match]
 names = ["Cache","Code Cache","GPUCache"]
@@ -14,16 +14,16 @@ paths = ["%LOCALAPPDATA%/Google/Chrome/User Data/*/*","%LOCALAPPDATA%/Microsoft/
 
 [rule.action]
 id = "clear_chromium_cache"
-note = "해당 브라우저의 인터넷 사용 기록 삭제에서 캐시된 이미지 및 파일을 선택합니다."
+note = "Clear cached images and files from the browser's browsing data settings."
 cwd = "none"
 
 [[rule]]
 id = "firefox-cache"
-title = "Firefox 웹 캐시"
+title = "Firefox web cache"
 min_mib = 100
 regenerable = "automatic"
 risk = "safe"
-loss = "다음 방문 때 웹 리소스를 다시 받습니다."
+loss = "Web resources are downloaded again on the next visit."
 
 [rule.match]
 names = ["cache2"]
@@ -31,5 +31,5 @@ paths = ["%LOCALAPPDATA%/Mozilla/Firefox/Profiles/*/cache2","%SYSTEMDRIVE%/Users
 
 [rule.action]
 id = "clear_firefox_cache"
-note = "Firefox 설정에서 임시 캐시 파일을 지웁니다."
+note = "Use Firefox settings to remove temporary cached files."
 cwd = "none"

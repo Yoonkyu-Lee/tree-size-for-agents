@@ -65,6 +65,8 @@ pub struct Action {
     pub command: Option<String>,
     pub cwd: Cwd,
     pub note: String,
+    #[serde(default)]
+    pub current_user_only: bool,
 }
 
 #[derive(Deserialize)]
@@ -84,6 +86,8 @@ struct Match {
     #[serde(default)]
     extensions: Vec<String>,
     marker: Option<String>,
+    #[serde(default)]
+    content_any: Vec<String>,
     older_days: Option<i64>,
 }
 
@@ -113,6 +117,7 @@ pub struct Rule {
     pub action: Action,
     kind: Kind,
     marker: Option<String>,
+    content_any: Vec<String>,
     older_days: Option<i64>,
     paths: Option<GlobSet>,
     extensions: Vec<String>,
@@ -193,6 +198,7 @@ impl RuleSet {
                     action: rule.action,
                     kind,
                     marker: matching.marker,
+                    content_any: matching.content_any,
                     older_days: matching.older_days,
                     paths,
                     extensions: matching.extensions,
@@ -250,6 +256,46 @@ impl RuleSet {
                 )
             })
         })
+    }
+}
+
+impl Rule {
+    pub fn content_evidence(&self, index: &dyn Index, id: u32) -> Option<&str> {
+        self.content_any
+            .iter()
+            .find(|pattern| {
+                let mut parts: Vec<_> = pattern.split('/').collect();
+                let kind = if parts.last() == Some(&"") {
+                    parts.pop();
+                    Kind::Dir
+                } else {
+                    Kind::File
+                };
+                content_at(index, id, &parts, kind)
+            })
+            .map(String::as_str)
+    }
+
+    pub fn requires_content_evidence(&self) -> bool {
+        !self.content_any.is_empty()
+    }
+}
+
+fn content_at(index: &dyn Index, id: u32, parts: &[&str], kind: Kind) -> bool {
+    let Some((part, remaining)) = parts.split_first() else {
+        return index.stat(id).kind == kind;
+    };
+    if index.stat(id).kind != Kind::Dir {
+        return false;
+    }
+    if let Some(prefix) = part.strip_suffix('*') {
+        index.children(id).iter().any(|&child| {
+            index.name(child).starts_with(prefix) && content_at(index, child, remaining, kind)
+        })
+    } else {
+        index
+            .child(id, part)
+            .is_some_and(|child| content_at(index, child, remaining, kind))
     }
 }
 

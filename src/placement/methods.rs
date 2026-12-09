@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
+use crate::query::presentation::human;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -57,12 +58,15 @@ impl Method {
         })];
         steps.extend(self.steps.iter().map(|step| json!(step)));
         let mut preconditions = self.preconditions.clone();
-        if destination
+        if let Some(used) = destination
             .drive
-            .is_some_and(|drive| drive.free < drive.size)
+            .map(|drive| drive.size.saturating_sub(drive.free))
+            .filter(|used| *used >= 1 << 30)
         {
-            preconditions
-                .push("Confirm the existing use of the nonempty destination volume.".to_owned());
+            preconditions.push(format!(
+                "Confirm the intended use of the destination, which already holds {}.",
+                human(used)
+            ));
         }
         json!({
             "id": self.id, "product": self.product, "versions": self.versions, "backend": self.backend,

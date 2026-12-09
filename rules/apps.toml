@@ -2,11 +2,11 @@ category = "apps"
 
 [[rule]]
 id = "discord-cache"
-title = "Discord 캐시"
+title = "Discord caches"
 min_mib = 100
 regenerable = "automatic"
 risk = "review"
-loss = "메시지 첨부와 웹 리소스의 캐시를 다시 받습니다."
+loss = "Attachment and web resource caches are rebuilt."
 
 [rule.match]
 names = ["Cache","Code Cache","GPUCache"]
@@ -14,16 +14,16 @@ paths = ["%APPDATA%/discord/*","%SYSTEMDRIVE%/Users/*/AppData/Roaming/discord/*"
 
 [rule.action]
 id = "review_discord_cache"
-note = "Discord를 종료하고 다운로드·렌더링 캐시 위치를 확인합니다."
+note = "Close Discord and confirm the download and rendering cache locations."
 cwd = "none"
 
 [[rule]]
 id = "slack-cache"
-title = "Slack 데스크톱 캐시"
+title = "Slack desktop caches"
 min_mib = 100
 regenerable = "automatic"
 risk = "review"
-loss = "다음 실행 때 캐시가 다시 채워집니다."
+loss = "The cache refills the next time Slack runs."
 
 [rule.match]
 names = ["Cache","Code Cache","GPUCache"]
@@ -31,16 +31,16 @@ paths = ["%APPDATA%/Slack/*","%SYSTEMDRIVE%/Users/*/AppData/Roaming/Slack/*"]
 
 [rule.action]
 id = "clear_slack_cache"
-note = "Slack의 문제 해결 메뉴에서 캐시 초기화 기능을 검토합니다."
+note = "Use the cache reset option in Slack's troubleshooting menu."
 cwd = "none"
 
 [[rule]]
 id = "epic-launcher-cache"
-title = "Epic Games Launcher 웹 캐시"
+title = "Epic Games Launcher web cache"
 min_mib = 100
 regenerable = "automatic"
 risk = "review"
-loss = "런처가 웹 리소스를 다시 받습니다."
+loss = "The launcher downloads web resources again."
 
 [rule.match]
 names = ["webcache"]
@@ -48,16 +48,16 @@ paths = ["%LOCALAPPDATA%/EpicGamesLauncher/Saved/webcache","%SYSTEMDRIVE%/Users/
 
 [rule.action]
 id = "review_epic_web_cache"
-note = "런처를 종료하고 Saved 아래의 웹 캐시를 검토합니다."
+note = "Close the launcher and review the web cache under Saved."
 cwd = "none"
 
 [[rule]]
 id = "steam-downloads"
-title = "Steam 다운로드 작업 파일"
+title = "Steam download working files"
 min_mib = 100
 regenerable = "redownload"
 risk = "review"
-loss = "중단하거나 캐시를 비우면 필요한 데이터를 다시 다운로드합니다."
+loss = "Steam may have to download the affected data again."
 
 [rule.match]
 names = ["downloading"]
@@ -65,16 +65,16 @@ paths = ["%PROGRAMFILES(X86)%/Steam/steamapps/downloading","%PROGRAMFILES%/Steam
 
 [rule.action]
 id = "review_steam_downloads"
-note = "Steam의 다운로드 화면에서 현재 진행하거나 대기 중인 게임 업데이트를 확인합니다."
+note = "Review running and queued game updates in Steam's Downloads view."
 cwd = "none"
 
 [[rule]]
 id = "onedrive-logs"
-title = "OneDrive 동기화 진단 로그"
+title = "OneDrive sync diagnostics"
 min_mib = 100
 regenerable = "unavailable"
 risk = "review"
-loss = "동기화 문제의 이전 진단 기록이 사라집니다."
+loss = "Previous evidence of sync problems is lost."
 
 [rule.match]
 names = ["logs"]
@@ -82,16 +82,16 @@ paths = ["%LOCALAPPDATA%/Microsoft/OneDrive/logs","%SYSTEMDRIVE%/Users/*/AppData
 
 [rule.action]
 id = "review_onedrive_logs"
-note = "지원 요청에 필요한 로그가 있는지 확인하고 동기화 앱의 진단 데이터를 검토합니다."
+note = "Check whether support cases need the logs."
 cwd = "none"
 
 [[rule]]
 id = "dropbox-cache"
-title = "Dropbox 동기화 캐시"
+title = "Dropbox sync cache"
 min_mib = 100
 regenerable = "redownload"
 risk = "caution"
-loss = "캐시에 남아 있는 이전 파일의 복원에 영향을 줄 수 있습니다."
+loss = "Removing cached files can affect recovery of earlier copies."
 
 [rule.match]
 names = [".dropbox.cache"]
@@ -99,5 +99,5 @@ paths = ["%USERPROFILE%/Dropbox/.dropbox.cache","%SYSTEMDRIVE%/Users/*/Dropbox/.
 
 [rule.action]
 id = "review_dropbox_cache"
-note = "Dropbox의 동기화 상태와 삭제된 파일의 복원 필요 여부를 확인합니다."
+note = "Review Dropbox sync status and file recovery needs."
 cwd = "none"

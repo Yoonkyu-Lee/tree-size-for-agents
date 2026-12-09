@@ -70,6 +70,7 @@ pub(super) fn list(
     let root = index.root();
     let users = index.child(root, "Users");
     let mut rows = Vec::new();
+    let mut projects = Vec::new();
     let relevant_profiles: BTreeSet<_> = users
         .iter()
         .flat_map(|&users| index.children(users).iter().copied())
@@ -82,13 +83,7 @@ pub(super) fn list(
             if stat.id != root {
                 let markers = project_markers(index, stat.id);
                 if !markers.is_empty() {
-                    rows.push(observation(
-                        index,
-                        stat,
-                        reference,
-                        "project",
-                        json!({"markers": markers}),
-                    ));
+                    projects.push(stat);
                 }
                 if stat.allocated >= min_size
                     && ((parent == Some(root) && !standard_root(name))
@@ -139,6 +134,7 @@ pub(super) fn list(
             ));
         }
     }
+    rows.extend(project_groups(index, scope, projects));
     let mut grouped: BTreeMap<String, Vec<(NodeId, &InstalledApp)>> = BTreeMap::new();
     for (&id, apps) in installed {
         if !is_within(index, id, scope) {
@@ -204,6 +200,71 @@ pub(super) fn list(
             .then(a["path"].as_str().cmp(&b["path"].as_str()))
     });
     rows
+}
+
+fn project_groups(index: &dyn Index, scope: NodeId, projects: Vec<Stat>) -> Vec<Value> {
+    use super::partition::group_allocated;
+
+    let marked: BTreeSet<_> = projects.iter().map(|stat| stat.id).collect();
+    let mut outer = BTreeMap::<NodeId, (Stat, u64)>::new();
+    for stat in projects {
+        let root = parent_paths(index, stat, scope)
+            .into_iter()
+            .rev()
+            .find(|id| marked.contains(id))
+            .map_or(stat, |id| index.stat(id));
+        outer.entry(root.id).or_insert((root, 0)).1 += 1;
+    }
+    let mut concentrations = BTreeMap::<NodeId, u32>::new();
+    for &(root, _) in outer.values() {
+        for ancestor in parent_paths(index, root, scope) {
+            *concentrations.entry(ancestor).or_default() += 1;
+        }
+    }
+    let users = index.child(index.root(), "Users");
+    let mut grouped = BTreeMap::<NodeId, (Vec<Stat>, u64)>::new();
+    for (root, count) in outer.into_values() {
+        let parents = parent_paths(index, root, scope);
+        let meaningful = |id| {
+            id != scope && Some(id) != users && (users.is_none() || index.stat(id).parent != users)
+        };
+        let fallback = parents
+            .iter()
+            .rev()
+            .copied()
+            .find(|&id| meaningful(id))
+            .unwrap_or(scope);
+        let group = parents
+            .iter()
+            .copied()
+            .find(|&id| meaningful(id) && concentrations.get(&id).is_some_and(|&count| count >= 8))
+            .unwrap_or(fallback);
+        let row = grouped.entry(group).or_default();
+        row.0.push(root);
+        row.1 += count;
+    }
+    grouped.into_iter().map(|(id, (roots, projects))| {
+        let allocated = group_allocated(index, &roots);
+        json!({
+            "kind": "project_group", "path": index.path(id), "allocated": allocated, "allocated_h": human(allocated),
+            "detail": {"projects": projects, "outermost_projects": roots.len()},
+        })
+    }).collect()
+}
+
+fn parent_paths(index: &dyn Index, stat: Stat, scope: NodeId) -> Vec<NodeId> {
+    let mut parents = Vec::new();
+    if stat.id != scope {
+        let mut cursor = stat.parent;
+        while let Some(id) = cursor {
+            parents.push(id);
+            if id == scope {
+                break;
+            }
+            cursor = index.stat(id).parent;
+        }
+    }
+    parents
 }
 
 fn in_downloads(index: &dyn Index, mut id: NodeId, users: Option<NodeId>) -> bool {

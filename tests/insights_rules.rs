@@ -17,6 +17,7 @@ impl Fixture {
             builder: IndexBuilder::new(Meta {
                 snapshot_id: "rules".to_owned(),
                 volume: "C:".to_owned(),
+                volume_guid: "c-guid".to_owned(),
                 backend: "mft".to_owned(),
                 started_at: OBSERVED,
                 finished_at: OBSERVED,
@@ -65,6 +66,12 @@ impl Fixture {
         self.add(Some(parent), name, Kind::File, allocated, modified)
     }
 
+    fn rust_output(&mut self, target: NodeId) -> NodeId {
+        let debug = self.dir(target, "debug");
+        self.dir(debug, ".fingerprint");
+        debug
+    }
+
     fn finish(self) -> MemoryIndex {
         self.builder.build().unwrap()
     }
@@ -86,22 +93,28 @@ fn rust_workspace_groups_targets_and_uses_observed_timestamps() {
     fixture.dir(project, ".git");
     fixture.file(project, "Cargo.toml", 0, OLD);
     let first_target = fixture.dir(project, "target");
+    fixture.file(first_target, "CACHEDIR.TAG", 0, OLD);
     let first_artifact = OBSERVED - 3000;
-    fixture.file(first_target, "app.exe", 200 * MIB, first_artifact);
+    let first = fixture.rust_output(first_target);
+    fixture.file(first, "app.exe", 200 * MIB, first_artifact);
     let crate_dir = fixture.dir(project, "child-crate");
     fixture.file(crate_dir, "Cargo.toml", 0, OLD);
     let source_modified = OBSERVED - 9000;
     fixture.file(crate_dir, "main.rs", 0, source_modified);
     let second_target = fixture.dir(crate_dir, "target");
+    fixture.file(second_target, ".rustc_info.json", 0, OLD);
     let second_artifact = OBSERVED - 1500;
-    fixture.file(second_target, "generated.rs", 150 * MIB, second_artifact);
+    let second = fixture.rust_output(second_target);
+    fixture.file(second, "generated.rs", 150 * MIB, second_artifact);
     let no_marker = fixture.dir(0, "other");
     let bare_target = fixture.dir(no_marker, "target");
     fixture.file(bare_target, "data", 300 * MIB, OBSERVED);
     let dormant = fixture.dir(0, "dormant");
     fixture.file(dormant, "Cargo.toml", 0, OLD);
     let dormant_target = fixture.dir(dormant, "target");
-    fixture.file(dormant_target, "artifact", 120 * MIB, OLD);
+    fixture.file(dormant_target, "CACHEDIR.TAG", 0, OLD);
+    let dormant_output = fixture.rust_output(dormant_target);
+    fixture.file(dormant_output, "artifact", 120 * MIB, OLD);
     let index = fixture.finish();
 
     let items = findings(&index, index.root());
@@ -111,11 +124,8 @@ fn rust_workspace_groups_targets_and_uses_observed_timestamps() {
     assert_eq!(found["total_reclaimable"], 470 * MIB);
     assert_eq!(found["count"], 3);
     assert_eq!(found["evidence"]["project_count"], 2);
-    assert!(found["action"].get("command").is_none());
-    assert!(found["action"]["command_template"]
-        .as_str()
-        .unwrap()
-        .contains("{path}"));
+    assert_eq!(found["action"]["command"], "cargo clean");
+    assert!(found["action"].get("command_template").is_none());
     assert_eq!(
         found["evidence"]["source_age_distribution"]["over_30d"]["reclaimable"],
         120 * MIB
@@ -152,7 +162,9 @@ fn overlapping_rules_claim_bytes_once_across_categories() {
     let project = fixture.dir(0, "workspace");
     fixture.file(project, "Cargo.toml", 0, OLD);
     let target = fixture.dir(project, "target");
-    let temp_project = fixture.dir(target, "nested");
+    fixture.file(target, "CACHEDIR.TAG", 0, OLD);
+    let build = fixture.rust_output(target);
+    let temp_project = fixture.dir(build, "nested");
     fixture.file(temp_project, "package.json", 0, OLD);
     let modules = fixture.dir(temp_project, "node_modules");
     fixture.file(modules, "dependency", 180 * MIB, OLD);
@@ -166,6 +178,150 @@ fn overlapping_rules_claim_bytes_once_across_categories() {
             .unwrap()
             .findings
             .is_empty()
+    );
+}
+
+#[test]
+fn project_names_without_generated_content_only_allow_review() {
+    let mut fixture = Fixture::new();
+    for (root, manifest, name) in [
+        ("rust", "Cargo.toml", "target"),
+        ("node", "package.json", "node_modules"),
+        ("python", "pyproject.toml", ".venv"),
+    ] {
+        let root = fixture.dir(0, root);
+        fixture.file(root, manifest, 0, OLD);
+        let generated = fixture.dir(root, name);
+        fixture.file(generated, "original_master.mov", 200 * MIB, OLD);
+    }
+    let index = fixture.finish();
+    let items = findings(&index, index.root());
+    assert_eq!(items.len(), 3);
+    for item in items {
+        assert_eq!(item["risk"], "review");
+        assert_eq!(item["regenerable"], "unknown");
+        assert_eq!(item["action"]["id"], "verify_contents");
+        assert!(item["action"].get("command").is_none());
+    }
+    let path = index.resolve("C:/rust/target").unwrap();
+    let explain = insights::explain_rules(&index, path, OBSERVED).unwrap();
+    assert_eq!(explain[0]["risk"], "review");
+}
+
+#[test]
+fn pip_cache_commands_are_limited_to_the_current_profile() {
+    let profile = std::env::var("USERPROFILE").unwrap();
+    let user = profile.rsplit(['\\', '/']).next().unwrap();
+    let mut fixture = Fixture::new();
+    let users = fixture.dir(0, "Users");
+    for name in [user, "tsa-other-profile-fixture"] {
+        let root = fixture.dir(users, name);
+        let appdata = fixture.dir(root, "AppData");
+        let local = fixture.dir(appdata, "Local");
+        let pip = fixture.dir(local, "pip");
+        let cache = fixture.dir(pip, "Cache");
+        fixture.file(cache, "package.whl", 200 * MIB, OLD);
+    }
+    let index = fixture.finish();
+    let items = findings(&index, index.root());
+    assert_eq!(items.len(), 2);
+    let current = items
+        .iter()
+        .find(|item| item["locations"][0]["current_user_profile"] == true)
+        .unwrap();
+    assert_eq!(current["action"]["current_user_only"], true);
+    assert_eq!(current["action"]["command"], "pip cache purge");
+    let other = items
+        .iter()
+        .find(|item| item["locations"][0]["current_user_profile"] == false)
+        .unwrap();
+    assert_eq!(other["risk"], "review");
+    assert_eq!(other["action"]["id"], "review_other_profile");
+    assert!(other["action"].get("command").is_none());
+    assert_eq!(
+        other["owner_profiles"][0],
+        "C:\\Users\\tsa-other-profile-fixture"
+    );
+}
+
+#[test]
+fn finding_reclaims_a_hardlink_only_when_all_locations_are_selected() {
+    let mut fixture = Fixture::new();
+    let mut targets = Vec::new();
+    for name in ["first", "second"] {
+        let project = fixture.dir(0, name);
+        fixture.file(project, "Cargo.toml", 0, OLD);
+        let target = fixture.dir(project, "target");
+        targets.push(target);
+        fixture.file(target, "CACHEDIR.TAG", 0, OLD);
+        let output = fixture.rust_output(target);
+        fixture
+            .builder
+            .push(Entry {
+                parent: Some(output),
+                name: "shared.bin".to_owned(),
+                kind: Kind::File,
+                flags: 0,
+                allocated: 200 * MIB,
+                logical: 200 * MIB,
+                created: OLD,
+                modified: OLD,
+                file_id: 800,
+                links: 2,
+            })
+            .unwrap();
+    }
+    let index = fixture.finish();
+    let whole = insights::collect(&index, index.root(), None, 0, OBSERVED).unwrap();
+    assert_eq!(whole.findings.len(), 1);
+    assert_eq!(whole.findings[0].allocated, 200 * MIB);
+    assert_eq!(whole.findings[0].reclaimable, 200 * MIB);
+    assert_eq!(whole.summary(&index)["total_allocated"], 200 * MIB);
+    let one = findings(&index, targets[0]);
+    assert_eq!(one[0]["total_reclaimable"], 0);
+}
+
+#[test]
+fn summary_counts_a_file_shared_between_two_findings_once() {
+    let mut fixture = Fixture::new();
+    let project = fixture.dir(0, "project");
+    fixture.file(project, "Cargo.toml", 0, OLD);
+    let target = fixture.dir(project, "target");
+    let output = fixture.rust_output(target);
+    let bin = fixture.dir(0, "$Recycle.Bin");
+    for location in [output, bin] {
+        fixture
+            .builder
+            .push(Entry {
+                parent: Some(location),
+                name: "shared.bin".to_owned(),
+                kind: Kind::File,
+                flags: 0,
+                allocated: 200 * MIB,
+                logical: 200 * MIB,
+                created: OLD,
+                modified: OLD,
+                file_id: 800,
+                links: 2,
+            })
+            .unwrap();
+    }
+    let index = fixture.finish();
+    let whole = insights::collect(&index, index.root(), None, 0, OBSERVED).unwrap();
+    assert_eq!(whole.findings.len(), 2);
+    assert!(whole
+        .findings
+        .iter()
+        .all(|finding| finding.allocated == 200 * MIB && finding.reclaimable == 0));
+    let summary = whole.summary(&index);
+    assert_eq!(summary["total_allocated"], 200 * MIB);
+    let categories = summary["categories"].as_array().unwrap();
+    assert_eq!(
+        categories
+            .iter()
+            .map(|item| item["allocated"].as_u64().unwrap())
+            .sum::<u64>(),
+        200 * MIB
     );
 }
 

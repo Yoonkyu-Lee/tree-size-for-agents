@@ -2,11 +2,11 @@ category = "jvm-dotnet-go"
 
 [[rule]]
 id = "gradle-caches"
-title = "Gradle 공유 캐시"
+title = "Gradle shared caches"
 min_mib = 100
 regenerable = "redownload"
 risk = "review"
-loss = "빌드 캐시가 다시 생성되고 의존성을 다시 받을 수 있습니다."
+loss = "Build caches are recreated and dependencies may be downloaded again."
 
 [rule.match]
 names = ["caches"]
@@ -14,16 +14,16 @@ paths = ["%GRADLE_USER_HOME%/caches","%USERPROFILE%/.gradle/caches","%SYSTEMDRIV
 
 [rule.action]
 id = "review_gradle_cache"
-note = "Gradle의 캐시 보존 정책을 확인합니다."
+note = "Check Gradle's cache retention policy."
 cwd = "none"
 
 [[rule]]
 id = "maven-repository"
-title = "Maven 로컬 저장소"
+title = "Maven local repository"
 min_mib = 100
 regenerable = "redownload"
 risk = "caution"
-loss = "로컬에서 생성한 아티팩트는 빌드하거나 다시 설치해야 합니다."
+loss = "Locally built artifacts must be rebuilt or reinstalled."
 
 [rule.match]
 names = ["repository"]
@@ -31,16 +31,16 @@ paths = ["%USERPROFILE%/.m2/repository","%SYSTEMDRIVE%/Users/*/.m2/repository"]
 
 [rule.action]
 id = "review_maven_repository"
-note = "원격에서 받을 수 있는 아티팩트와 로컬에만 설치한 아티팩트를 확인합니다."
+note = "Check which artifacts are available remotely and which exist only locally."
 cwd = "none"
 
 [[rule]]
 id = "nuget-packages"
-title = "NuGet 전역 패키지 캐시"
+title = "NuGet global package cache"
 min_mib = 100
 regenerable = "redownload"
 risk = "review"
-loss = "다음 복원에서 패키지를 다시 받습니다."
+loss = "The next restore downloads packages again."
 
 [rule.match]
 names = ["packages"]
@@ -48,17 +48,18 @@ paths = ["%USERPROFILE%/.nuget/packages","%NUGET_PACKAGES%","%SYSTEMDRIVE%/Users
 
 [rule.action]
 id = "nuget_clear"
-note = "전역 패키지 경로를 확인하고 NuGet으로 정리합니다."
+note = "Confirm the global package path before using NuGet to clear it."
 command = "dotnet nuget locals global-packages --clear"
+current_user_only = true
 cwd = "none"
 
 [[rule]]
 id = "go-mod-cache"
-title = "Go 모듈 캐시"
+title = "Go module cache"
 min_mib = 100
 regenerable = "redownload"
 risk = "review"
-loss = "다음 빌드에서 모듈을 다시 받습니다."
+loss = "Future builds download modules again."
 
 [rule.match]
 names = ["mod"]
@@ -66,6 +67,7 @@ paths = ["%USERPROFILE%/go/pkg/mod","%GOPATH%/pkg/mod","%GOMODCACHE%","%SYSTEMDR
 
 [rule.action]
 id = "go_modcache_clean"
-note = "Go 환경의 GOMODCACHE가 이 위치를 가리키는지 확인합니다."
+note = "Confirm that the effective GOMODCACHE points to this directory."
 command = "go clean -modcache"
+current_user_only = true
 cwd = "none"

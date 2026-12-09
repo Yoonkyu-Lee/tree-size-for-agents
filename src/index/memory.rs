@@ -198,6 +198,9 @@ impl<T: Arrays> Index for T {
 
     fn same_file(&self, id: NodeId) -> Vec<NodeId> {
         let node = self.nodes()[id as usize];
+        if node.links == 1 {
+            return vec![id];
+        }
         self.group_ids()
             .get(node.group())
             .filter(|group| !group.is_empty() && group.iter().all(|&member| member < self.len()))

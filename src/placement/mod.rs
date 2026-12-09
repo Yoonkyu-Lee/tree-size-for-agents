@@ -1,22 +1,26 @@
 //! 무엇을 SSD에 두고 무엇을 다른 디스크로 옮길지: 관측 근거와 실행 가능한 작업 단위. (W2)
 
+mod cleanup;
 mod host;
 mod methods;
 mod observe;
+mod partition;
 mod targets;
 
-use std::collections::{BTreeMap, HashMap};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use serde_json::{json, Value};
 
 use crate::drives::Drive;
 use crate::index::{flags, Index, Kind, NodeId, Stat};
-use crate::insights::{self, Risk, Rule};
+use crate::insights::{self, Policy, Rule};
 use crate::query::presentation::{age_days, human, utc};
-use crate::query::{descendants, extension, is_within};
+use crate::query::{extension, is_within};
 use host::normal_path;
 use methods::Method;
+use partition::Allocation;
 use targets::{candidates, Destination};
 
 pub use host::{Host, InstalledApp};
@@ -33,9 +37,24 @@ pub struct Options<'a> {
 
 pub struct Report {
     pub work: Vec<Value>,
+    pub kept: Vec<Value>,
     pub observations: Vec<Value>,
     pub candidates: Vec<Value>,
     pub total_frees: u64,
+    pub summary: Value,
+    pub churn: Option<Value>,
+}
+
+pub fn source_matches(index: &dyn Index, drives: &[Drive]) -> bool {
+    let meta = index.meta();
+    !meta.volume_guid.is_empty()
+        && drives.iter().any(|drive| {
+            drive.letter.eq_ignore_ascii_case(&meta.volume)
+                && drive
+                    .volume_guid
+                    .trim_end_matches(['\\', '/'])
+                    .eq_ignore_ascii_case(meta.volume_guid.trim_end_matches(['\\', '/']))
+        })
 }
 
 struct Context<'a> {
@@ -49,12 +68,16 @@ struct Context<'a> {
     users: Option<NodeId>,
     targets: Vec<&'a Drive>,
     methods: &'static BTreeMap<String, Method>,
+    profiles: insights::Profiles,
 }
 
 pub fn plan(index: &dyn Index, drives: &[Drive], options: Options<'_>) -> Result<Report, String> {
     let volume = &index.meta().volume;
     if targets::excluded(volume, options.exclude) {
         return Err("The requested source volume is excluded.".to_owned());
+    }
+    if !source_matches(index, drives) {
+        return Err("The source snapshot does not match the mounted volume GUID.".to_owned());
     }
     if let Some(target) = options.target {
         if targets::excluded(target, options.exclude) || target.eq_ignore_ascii_case(volume) {
@@ -65,7 +88,7 @@ pub fn plan(index: &dyn Index, drives: &[Drive], options: Options<'_>) -> Result
         }
     }
     let eligible = candidates(drives, volume, options.exclude, options.target);
-    let target_candidates = eligible.iter().filter(|drive| {
+    let target_candidates: Vec<Value> = eligible.iter().filter(|drive| {
         options.target.is_none_or(|target| target.eq_ignore_ascii_case(&drive.letter))
             && (options.target.is_some() || drive.free >= options.min_size)
     }).map(|drive| {
@@ -116,27 +139,59 @@ pub fn plan(index: &dyn Index, drives: &[Drive], options: Options<'_>) -> Result
         users: index.child(root, "Users"),
         targets: eligible,
         methods: methods::load()?,
+        profiles: insights::Profiles::detect(index),
         options,
     };
-    let mut work = context.work()?;
+    let groups = cleanup::groups(
+        index,
+        context.options.scope,
+        context.options.min_size,
+        context.reference,
+    )?;
+    let group_roots: Vec<_> = groups.iter().map(cleanup::Group::roots).collect();
+    let extracted: HashSet<_> = group_roots.iter().flatten().copied().collect();
+    let residual = context.work(&extracted)?;
+    let residual_roots: Vec<_> = residual.iter().map(|(stat, _)| stat.id).collect();
+    let (measured, exclusions) =
+        partition::measure(index, context.options.scope, &group_roots, &residual_roots);
+    let (cleanup_totals, residual_totals) = measured.split_at(groups.len());
+    let mut work: Vec<_> = groups
+        .iter()
+        .zip(cleanup_totals)
+        .map(|(group, &sum)| group.row(index, sum, context.reference))
+        .collect();
+    let mut kept = Vec::new();
+    for (((stat, profile), &total), excludes) in
+        residual.into_iter().zip(residual_totals).zip(exclusions)
+    {
+        if total.allocated == 0 {
+            continue;
+        }
+        if profile.recommendation == Recommendation::Keep {
+            kept.push(json!({
+                "path": index.path(stat.id), "allocated": total.allocated, "allocated_h": human(total.allocated),
+                "kind": profile.kind, "reason": profile.reason,
+            }));
+        } else {
+            work.push(context.work_item(stat, total, &excludes, profile));
+        }
+    }
     work.sort_unstable_by(|a, b| {
-        b["frees_on_source"]
+        work_priority(a).cmp(&work_priority(b)).then(
+            a["subject"]["path"]
+                .as_str()
+                .cmp(&b["subject"]["path"].as_str()),
+        )
+    });
+    kept.sort_unstable_by(|a, b| {
+        b["allocated"]
             .as_u64()
-            .cmp(&a["frees_on_source"].as_u64())
-            .then(
-                b["subject"]["allocated"]
-                    .as_u64()
-                    .cmp(&a["subject"]["allocated"].as_u64()),
-            )
-            .then(
-                a["subject"]["path"]
-                    .as_str()
-                    .cmp(&b["subject"]["path"].as_str()),
-            )
+            .cmp(&a["allocated"].as_u64())
+            .then(a["path"].as_str().cmp(&b["path"].as_str()))
     });
     let total_frees = work
         .iter()
-        .map(|item| item["frees_on_source"].as_u64().unwrap_or(0))
+        .map(|item| number(item, "frees_on_source"))
         .sum();
     let observations = observe::list(
         index,
@@ -145,11 +200,148 @@ pub fn plan(index: &dyn Index, drives: &[Drive], options: Options<'_>) -> Result
         context.reference,
         &context.installed,
     );
+    let source_free = drives
+        .iter()
+        .find(|drive| drive.letter.eq_ignore_ascii_case(volume))
+        .map(|drive| drive.free)
+        .unwrap_or(index.meta().volume_free);
+    let summary = summary(
+        &work,
+        &kept,
+        &observations,
+        &target_candidates,
+        source_free,
+        total_frees,
+        index.stat(context.options.scope).allocated,
+    );
+    let churn = context.previous().map(|previous| json!({
+        "previous_snapshot_id": previous.meta().snapshot_id, "previous_observed_at": utc(previous.meta().finished_at),
+        "observed_at": utc(context.reference),
+    }));
     Ok(Report {
         work,
+        kept,
         observations,
         candidates: target_candidates,
         total_frees,
+        summary,
+        churn,
+    })
+}
+
+fn number(value: &Value, field: &str) -> u64 {
+    value[field].as_u64().unwrap_or(0)
+}
+
+fn work_priority(item: &Value) -> (u8, Reverse<u64>, Reverse<u64>) {
+    let frees = number(item, "frees_on_source");
+    let allocated = number(&item["subject"], "allocated");
+    match item["recommendation"].as_str() {
+        Some("cleanup") => {
+            let source_age = item["evidence"]["source_age_days"].as_u64();
+            let bucket = if source_age.is_some_and(|age| age > 30) {
+                0
+            } else if source_age.is_none() {
+                1
+            } else {
+                2
+            };
+            (bucket, Reverse(frees), Reverse(allocated))
+        }
+        Some("move" | "archive_copy") => (3, Reverse(frees), Reverse(allocated)),
+        _ => (4, Reverse(frees), Reverse(allocated)),
+    }
+}
+
+fn summary(
+    work: &[Value],
+    kept: &[Value],
+    observations: &[Value],
+    candidates: &[Value],
+    free: u64,
+    total_frees: u64,
+    scope_allocated: u64,
+) -> Value {
+    let mut by_recommendation = BTreeMap::<&str, (usize, u64, u64)>::new();
+    for item in work {
+        let (count, allocated, frees) = by_recommendation
+            .entry(item["recommendation"].as_str().unwrap())
+            .or_default();
+        *count += 1;
+        *allocated += number(&item["subject"], "allocated");
+        *frees += number(item, "frees_on_source");
+    }
+    let kept_allocated = kept.iter().map(|item| number(item, "allocated")).sum();
+    by_recommendation.insert("keep_on_ssd", (kept.len(), kept_allocated, 0));
+    let planned: u64 = by_recommendation
+        .values()
+        .map(|(_, allocated, _)| *allocated)
+        .sum();
+    let cleanup = |item: &&Value| item["recommendation"] == "cleanup";
+    let cleanup_review: u64 = work
+        .iter()
+        .filter(cleanup)
+        .filter(|item| item["requires_review"] == true)
+        .map(|item| number(item, "frees_on_source"))
+        .sum();
+    let largest_cleanup = work.iter().filter(cleanup).max_by_key(|item| number(item, "frees_on_source")).map(|item| json!({
+        "path": item["subject"]["path"], "title": item["title"], "frees_on_source_h": item["frees_on_source_h"],
+        "requires_review": item["requires_review"] == true, "source_age_days": item["evidence"]["source_age_days"],
+    }));
+    let largest_review = work.iter().filter(|item| item["recommendation"] == "review")
+        .max_by_key(|item| number(item, "potential_move_reclaimable"))
+        .filter(|item| number(item, "potential_move_reclaimable") != 0)
+        .map(|item| json!({"path": item["subject"]["path"], "question": item["question"], "potential_move_h": item["potential_move_reclaimable_h"]}));
+    let by_recommendation: BTreeMap<_, _> = by_recommendation
+        .into_iter()
+        .map(|(name, (count, allocated, frees))| {
+            (
+                name,
+                json!({"count": count, "allocated": allocated, "allocated_h": human(allocated),
+                     "frees_on_source": frees, "frees_on_source_h": human(frees)}),
+            )
+        })
+        .collect();
+    let targets: Vec<_> = candidates.iter().map(|target| json!({
+        "letter": target["letter"], "free_h": target["free_h"], "media": target["media"],
+        "bus": target["bus"], "detachable": target["detachable"], "blocked": target["blocked_reason"].is_string(),
+    })).collect();
+    let target_capacity = candidates
+        .iter()
+        .filter(|target| !target["blocked_reason"].is_string())
+        .map(|target| number(target, "free"))
+        .sum();
+    let review_max = work
+        .iter()
+        .map(|item| number(item, "potential_move_reclaimable"))
+        .sum::<u64>()
+        .min(target_capacity);
+    let free_after = free.saturating_add(total_frees);
+    let project_groups: Vec<_> = observations.iter().filter(|row| row["kind"] == "project_group").take(3).map(|row| json!({
+        "path": row["path"], "projects": row["detail"]["projects"], "allocated_h": row["allocated_h"],
+    })).collect();
+    let other_projects = observations
+        .iter()
+        .filter(|row| row["kind"] == "project_group")
+        .skip(3)
+        .map(|row| number(&row["detail"], "projects"))
+        .sum::<u64>();
+    let other_groups = observations
+        .iter()
+        .filter(|row| row["kind"] == "project_group")
+        .count()
+        .saturating_sub(project_groups.len());
+    let unassigned = scope_allocated.saturating_sub(planned);
+    json!({
+        "recommendations": by_recommendation, "target_candidates": targets,
+        "largest_cleanup": largest_cleanup, "largest_review": largest_review,
+        "cleanup_requiring_review": cleanup_review, "cleanup_requiring_review_h": human(cleanup_review),
+        "review_max_possible_move": review_max, "review_max_possible_move_h": human(review_max),
+        "source_free_before": free, "source_free_before_h": human(free),
+        "source_free_after_cleanup": free_after, "source_free_after_cleanup_h": human(free_after),
+        "planned_allocated": planned, "planned_allocated_h": human(planned),
+        "outside_work_allocated": unassigned, "outside_work_allocated_h": human(unassigned),
+        "project_groups": project_groups, "other_project_locations": other_groups, "other_projects": other_projects,
     })
 }
 
@@ -158,7 +350,6 @@ enum Recommendation {
     Keep,
     Move,
     Archive,
-    Cleanup,
     Review,
 }
 
@@ -168,7 +359,6 @@ impl Recommendation {
             Self::Keep => "keep_on_ssd",
             Self::Move => "move",
             Self::Archive => "archive_copy",
-            Self::Cleanup => "cleanup",
             Self::Review => "review",
         }
     }
@@ -226,15 +416,18 @@ impl Profile {
 }
 
 impl Context<'_> {
-    fn work(&self) -> Result<Vec<Value>, String> {
+    fn work(&self, extracted: &HashSet<NodeId>) -> Result<Vec<(Stat, Profile)>, String> {
         struct Visit {
             child: usize,
             first_row: usize,
         }
-        let mut rows: Vec<(Value, bool)> = Vec::new();
+        let mut rows = Vec::new();
         let mut pending = vec![(self.index.stat(self.options.scope), None::<Visit>)];
         while let Some((stat, revisit)) = pending.pop() {
-            if stat.allocated < self.options.min_size || stat.kind == Kind::Link {
+            if stat.allocated < self.options.min_size
+                || stat.kind == Kind::Link
+                || extracted.contains(&stat.id)
+            {
                 continue;
             }
             if let Some(mut visit) = revisit {
@@ -251,19 +444,19 @@ impl Context<'_> {
                 if !container
                     && !rows[visit.first_row..]
                         .iter()
-                        .any(|(_, recognized)| *recognized)
+                        .any(|(_, _, recognized)| *recognized)
                 {
                     rows.truncate(visit.first_row);
                     let profile = self.project_profile(stat).unwrap_or_else(|| Profile::review(
                         "unclassified",
                         "What is this folder used for, and must it remain available when the external drive is disconnected?",
                     )).copy_after_review(stat.kind);
-                    rows.push((self.work_item(stat, profile), false));
+                    rows.push((stat, profile, false));
                 }
                 continue;
             }
             if let Some(profile) = self.classify(stat)? {
-                rows.push((self.work_item(stat, profile), true));
+                rows.push((stat, profile, true));
             } else if stat.kind == Kind::Dir {
                 let first_row = rows.len();
                 pending.push((
@@ -279,10 +472,13 @@ impl Context<'_> {
                     "Is this data needed for current work when the external drive is disconnected?",
                 )
                 .copy_after_review(stat.kind);
-                rows.push((self.work_item(stat, profile), false));
+                rows.push((stat, profile, false));
             }
         }
-        Ok(rows.into_iter().map(|(value, _)| value).collect())
+        Ok(rows
+            .into_iter()
+            .map(|(stat, profile, _)| (stat, profile))
+            .collect())
     }
 
     fn classify(&self, stat: Stat) -> Result<Option<Profile>, String> {
@@ -392,6 +588,8 @@ impl Context<'_> {
     }
 
     fn from_rule(&self, stat: Stat, rule: &'static Rule) -> Profile {
+        let (policy, owner, content) =
+            insights::location_policy(self.index, stat, rule, &self.profiles);
         let source_modified = stat
             .parent
             .zip(rule.workspace.as_deref())
@@ -407,16 +605,21 @@ impl Context<'_> {
             "rust-target" if source_age.is_none() => Profile::review(
                 "build_tree", "Is a current build or project still using these generated artifacts?",
             ),
-            _ if matches!(rule.risk, Risk::Safe) && stat.reclaimable > 0 => Profile {
-                recommendation: Recommendation::Cleanup,
-                question: None,
-                ..Profile::review("regenerable_cache", "Can this cache be recreated when needed?")
-            },
             _ => Profile::review("classified_storage", "Is this data or cache still needed for ongoing work, installation, or recovery?"),
         };
         profile.rule = Some(rule);
         profile.evidence["matched_rule"] = json!(rule.id);
-        profile.evidence["risk"] = json!(rule.risk);
+        profile.evidence["risk"] = if policy == Policy::Eligible {
+            json!(rule.risk)
+        } else {
+            json!("review")
+        };
+        if let Some(owner) = owner {
+            profile.evidence["owner_profile"] = json!(owner);
+        }
+        if let Some(content) = content {
+            profile.evidence["content_evidence"] = json!(content);
+        }
         if let Some(time) = source_modified {
             profile.evidence["source_last_modified"] = json!(utc(time));
             profile.evidence["source_age_days"] = json!(source_age);
@@ -469,6 +672,26 @@ impl Context<'_> {
             }),
             _ => None,
         };
+        if policy != Policy::Eligible {
+            profile.recommendation = Recommendation::Review;
+            let (question, reason) = match policy {
+                Policy::OtherProfile => (
+                    "Does the owning profile still need the contents of this location?",
+                    "other_profile",
+                ),
+                Policy::MixedContents => (
+                    "Which non-build files in this target directory must be retained?",
+                    "mixed_target_contents",
+                ),
+                _ => (
+                    "Does this directory contain generated artifacts exclusively?",
+                    "missing_content_evidence",
+                ),
+            };
+            profile.question = Some(question);
+            profile.evidence["policy"] = json!(reason);
+            profile.method = None;
+        }
         profile
     }
 
@@ -523,14 +746,31 @@ impl Context<'_> {
         None
     }
 
-    fn work_item(&self, stat: Stat, mut profile: Profile) -> Value {
+    fn work_item(
+        &self,
+        original: Stat,
+        total: Allocation,
+        excludes: &[NodeId],
+        mut profile: Profile,
+    ) -> Value {
         let index = self.index;
+        let stat = Stat {
+            allocated: total.allocated,
+            reclaimable: total.reclaimable,
+            files: total.files,
+            newest: total.newest,
+            ..original
+        };
         let path = index.path(stat.id);
         let mode = profile.recommendation;
         let mut needs = 0;
         let method = profile.method.and_then(|id| self.methods.get(id));
         let destination = method.and_then(|method| {
-            needs = copy_size(index, stat, &method.id);
+            needs = if method.id == "wsl-export-import" {
+                total.copy_bytes.saturating_mul(2)
+            } else {
+                total.copy_bytes
+            };
             targets::for_work(
                 &self.targets,
                 self.options.target,
@@ -541,7 +781,7 @@ impl Context<'_> {
         });
         let source_gap = stat.flags & flags::INCOMPLETE != 0;
         let transfer = matches!(mode, Recommendation::Move | Recommendation::Archive);
-        let blocked_reason = if source_gap && (transfer || mode == Recommendation::Cleanup) {
+        let blocked_reason = if source_gap && transfer {
             Some("Incomplete source observations need verification before changing this path.")
         } else if transfer {
             destination.map_or(Some("There is no eligible destination."), |destination| {
@@ -551,9 +791,7 @@ impl Context<'_> {
             None
         };
         let mut frees = 0;
-        if blocked_reason.is_none()
-            && (mode == Recommendation::Cleanup || mode == Recommendation::Move)
-        {
+        if blocked_reason.is_none() && mode == Recommendation::Move {
             frees = stat.reclaimable;
         }
         let mut alternatives = Vec::new();
@@ -576,8 +814,15 @@ impl Context<'_> {
                     bindings["distribution"] = json!(distribution);
                 }
             }
-            method.json(destination, needs, &bindings)
+            let mut output = method.json(destination, needs, &bindings);
+            if !excludes.is_empty() {
+                output["preconditions"].as_array_mut().expect("method preconditions").push(json!(
+                    "Complete the separate cleanup work before transferring this path, then verify its remaining size."
+                ));
+            }
+            output
         });
+        let mut potential_move = 0;
         if !transfer {
             if let Some((destination, method)) =
                 destination
@@ -586,16 +831,24 @@ impl Context<'_> {
                         !profile.always || !destination.drive.is_some_and(|drive| drive.detachable)
                     })
             {
-                alternatives.push(json!({
-                    "recommendation": if profile.question.is_some() { "archive_copy" } else { "move" },
+                if mode == Recommendation::Review
+                    && destination.blocked_reason.is_none()
+                    && !source_gap
+                {
+                    potential_move = total.reclaimable;
+                }
+                let mut alternative = json!({
+                    "recommendation": "move",
                     "conditional": true, "blocked": destination.blocked_reason.is_some() || source_gap,
                     "blocked_reason": destination.blocked_reason.or(source_gap.then_some("Source scope is incomplete.")),
                     "requires_answer": profile.question.is_some(),
                     "target": destination.json(), "method": method,
-                    "frees_on_source": if profile.question.is_some() { 0 } else { stat.reclaimable },
-                    "frees_on_source_h": human(if profile.question.is_some() { 0 } else { stat.reclaimable }),
+                    "frees_on_source": potential_move,
+                    "frees_on_source_h": human(potential_move),
                     "needs_on_target": needs, "needs_on_target_h": human(needs),
-                }));
+                });
+                omit_unset_block(&mut alternative);
+                alternatives.push(alternative);
             }
         } else if mode == Recommendation::Archive {
             if let Some((destination, method)) = destination.zip(transfer_method.as_ref()) {
@@ -604,7 +857,7 @@ impl Context<'_> {
                 } else {
                     0
                 };
-                alternatives.push(json!({
+                let mut alternative = json!({
                     "id": identifier(&path, Recommendation::Move.name(), destination.drive.map_or("", |drive| &drive.volume_guid)),
                     "recommendation": Recommendation::Move.name(), "conditional": true,
                     "blocked": blocked_reason.is_some(), "blocked_reason": blocked_reason,
@@ -612,35 +865,17 @@ impl Context<'_> {
                     "target": destination.json(), "uses_primary_method": true, "method_id": method["id"],
                     "frees_on_source": frees, "frees_on_source_h": human(frees),
                     "needs_on_target": needs, "needs_on_target_h": human(needs),
-                }));
+                });
+                omit_unset_block(&mut alternative);
+                alternatives.push(alternative);
             }
         }
         let rule = profile.rule;
-        let cleanup = rule.map(|rule| {
-            let mut steps = vec![json!({"do": rule.action.note})];
-            if let Some(command) = &rule.action.command {
-                if let Some(command) = command.strip_suffix("\"{path}\"") {
-                    steps[0]["command_template"] = json!(format!("{command}\"{{path}}\""));
-                    steps[0]["bindings"] = json!({"path": path});
-                } else {
-                    steps[0]["command"] = json!(command);
-                }
-            }
-            json!({
-                "id": rule.action.id, "steps": steps, "undo": ["Regenerate or download the contents when needed."],
-                "preconditions": ["Confirm this path and stop applications writing to it."],
-                "cwd": stat.parent.map(|id| index.path(id)), "loss": rule.loss,
-            })
-        });
-        let method = if transfer {
+        let method = transfer.then(|| {
             transfer_method.unwrap_or_else(|| json!({"id": profile.method, "steps": [
                 {"do": "Recheck the destination volume GUID and free space before any writes.", "required_free": needs}
             ], "undo": [], "preconditions": ["Connect and verify an eligible destination."]}))
-        } else if mode == Recommendation::Cleanup {
-            cleanup.unwrap_or(Value::Null)
-        } else {
-            json!({"id": "inspect", "steps": [], "undo": [], "preconditions": []})
-        };
+        });
         let target = if transfer {
             destination.map(Destination::json)
         } else {
@@ -662,7 +897,7 @@ impl Context<'_> {
             "needs_always_available": profile.always,
             "availability_reason": profile.reason,
         });
-        if let Some(churn) = self.churn(stat, &path) {
+        if let Some(churn) = self.churn(original, &path) {
             shape["churn"] = churn;
         }
         profile.evidence["reclaimable"] = json!(stat.reclaimable);
@@ -672,35 +907,67 @@ impl Context<'_> {
             "id": id, "subject_id": subject_id,
             "subject": {"path": path, "allocated": stat.allocated, "allocated_h": human(stat.allocated),
                         "files": if stat.kind == Kind::File { 1 } else { stat.files }, "newest": utc(stat.newest), "age_days": age_days(stat.newest, self.reference)},
-            "profile": shape, "recommendation": mode.name(), "alternatives": alternatives,
-            "question": profile.question, "frees_on_source": frees, "frees_on_source_h": human(frees),
-            "needs_on_target": if transfer { needs } else { 0 }, "needs_on_target_h": human(if transfer { needs } else { 0 }),
-            "target": target, "method": method, "evidence": profile.evidence,
-            "blocked": blocked_reason.is_some(), "blocked_reason": blocked_reason,
+            "profile": shape, "recommendation": mode.name(),
+            "frees_on_source": frees, "frees_on_source_h": human(frees),
+            "evidence": profile.evidence,
             "confidence": if matches!(profile.kind, "operating_system" | "installed_application" | "system_image_backup") { "observed" } else { "inferred" },
         });
+        if !excludes.is_empty() {
+            item["subject"]["excluded_cleanup_count"] = json!(excludes.len());
+        }
+        if !alternatives.is_empty() {
+            item["alternatives"] = json!(alternatives);
+        }
+        if let Some(question) = profile.question {
+            item["question"] = json!(question);
+        }
+        if let Some(method) = method {
+            item["method"] = method;
+        }
+        if let Some(target) = target {
+            item["target"] = target;
+        }
+        if transfer {
+            item["needs_on_target"] = json!(needs);
+            item["needs_on_target_h"] = json!(human(needs));
+        }
+        if let Some(reason) = blocked_reason {
+            item["blocked"] = json!(true);
+            item["blocked_reason"] = json!(reason);
+        }
+        if potential_move != 0 {
+            item["potential_move_reclaimable"] = json!(potential_move);
+            item["potential_move_reclaimable_h"] = json!(human(potential_move));
+        }
         if source_gap {
             item["subject"]["incomplete"] = json!(true);
         }
         item
     }
 
-    fn churn(&self, stat: Stat, path: &str) -> Option<Value> {
+    fn previous(&self) -> Option<&dyn Index> {
         let before = self.options.previous?;
         if before.meta().snapshot_id == self.index.meta().snapshot_id
             || !before
                 .meta()
                 .volume
                 .eq_ignore_ascii_case(&self.index.meta().volume)
+            || !before
+                .meta()
+                .volume_guid
+                .eq_ignore_ascii_case(&self.index.meta().volume_guid)
         {
             return None;
         }
+        Some(before)
+    }
+
+    fn churn(&self, stat: Stat, path: &str) -> Option<Value> {
+        let before = self.previous()?;
         let previous = before.stat(before.resolve(path)?);
         let allocated_change = signed_change(stat.allocated, previous.allocated);
         Some(json!({
-            "previous_snapshot_id": before.meta().snapshot_id,
-            "previous_observed_at": utc(before.meta().finished_at),
-            "observed_at": utc(self.reference),
+            "basis": "whole_path_before_cleanup",
             "allocated_change": allocated_change, "allocated_change_h": signed_human(allocated_change),
             "files_change": signed_change(stat.files, previous.files),
             "incomplete": (stat.flags | previous.flags) & flags::INCOMPLETE != 0,
@@ -720,20 +987,13 @@ fn signed_human(bytes: i64) -> String {
     }
 }
 
-fn copy_size(index: &dyn Index, stat: Stat, method: &str) -> u64 {
-    let used = if stat.kind == Kind::File {
-        stat.allocated.max(stat.logical)
-    } else {
-        descendants(index, stat.id)
-            .filter(|child| child.kind == Kind::File)
-            .fold(0_u64, |sum, child| {
-                sum.saturating_add(child.allocated.max(child.logical))
-            })
-    };
-    if method == "wsl-export-import" {
-        used.saturating_mul(2)
-    } else {
-        used
+fn omit_unset_block(alternative: &mut Value) {
+    if alternative["blocked"] != true {
+        let object = alternative
+            .as_object_mut()
+            .expect("alternative is an object");
+        object.remove("blocked");
+        object.remove("blocked_reason");
     }
 }
 
