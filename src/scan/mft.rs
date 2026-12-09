@@ -621,6 +621,7 @@ impl Mft {
             {
                 details.tag = tag;
             } else {
+                // A long symlink can keep its tag in a nonresident reparse body.
                 let mut buffer = Aligned::new(self.sector, self.alignment);
                 self.read_physical(self.cluster_offset(lcn)?, buffer.bytes(), Purpose::Reparse)?;
                 details.tag = u32::from_le_bytes(buffer.bytes()[..4].try_into().unwrap());

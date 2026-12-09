@@ -22,12 +22,12 @@ Options: --volume C: (default), --max-bytes 6000 (compact JSON),
 directory. Use --exclude VOLUME with drives or placement.
 
 JSON: ok selects snapshot/data or error/hint. Follow the hint on errors.
-rest summarizes omitted rows. Repeat the query with next_cursor until absent.
+rest summarizes omitted rows. Pass next_cursor to --cursor with the same query.
 incomplete or gaps mean partial coverage. unobserved is used space minus indexed
 allocation. snapshot.stale marks old data. Ask the user each question and
 resolve requires_review before acting.
 
-tsa deletes nothing. Get user approval before running a suggested cleanup or move command.
+tsa deletes nothing. Get user approval before running a command suggested in an action.
 Run tsa help <command> for options and output fields.
 ";
 

@@ -166,6 +166,9 @@ fn unexplained_descends_using_remaining_bytes_instead_of_raw_folder_sizes() {
     fixture.file(store, "data.bin", 900 * MIB, OLD);
     let archive = fixture.dir(profile, "Offline");
     fixture.file(archive, "archive.bin", 300 * MIB, OLD);
+    let transfer = fixture.dir(profile, "Transfer");
+    fixture.file(transfer, "staging.bin", 250 * MIB, OLD);
+    fixture.file(profile, "unclassified.bin", 500 * MIB, OLD);
     let workspace = fixture.dir(profile, "project");
     fixture.file(workspace, "Cargo.toml", 0, OLD);
     let target = fixture.dir(workspace, "target");
@@ -173,9 +176,9 @@ fn unexplained_descends_using_remaining_bytes_instead_of_raw_folder_sizes() {
     fixture.file(output, "build-cache.bin", 3_000 * MIB, OLD);
     let index = fixture.finish();
     let findings = insights::collect(&index, index.root(), None, 100 * MIB, OBSERVED).unwrap();
-    assert_eq!(findings.unexplained.len(), 2);
+    assert_eq!(findings.unexplained.len(), 3);
     let summary = findings.summary(&index);
-    assert_eq!(summary["unexplained_total_allocated"], 1_200 * MIB);
+    assert_eq!(summary["unexplained_total_allocated"], 1_950 * MIB);
     assert_eq!(
         summary["unexplained_top"][0]["path"],
         "C:\\Users\\fixture\\AppData\\Dataset"
@@ -184,6 +187,10 @@ fn unexplained_descends_using_remaining_bytes_instead_of_raw_folder_sizes() {
     assert_eq!(
         summary["unexplained_top"][1]["path"],
         "C:\\Users\\fixture\\Offline"
+    );
+    assert_eq!(
+        summary["unexplained_top"][2]["path"],
+        "C:\\Users\\fixture\\Transfer"
     );
 }
 

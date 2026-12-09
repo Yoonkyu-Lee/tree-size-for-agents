@@ -88,7 +88,7 @@ pub(super) fn collect(
                 let size = bytes(child.id);
                 child.kind == Kind::Dir
                     && size >= min_size
-                    && u128::from(size) * 4 >= u128::from(allocated)
+                    && u128::from(size) * 8 >= u128::from(allocated)
             })
             .collect();
         let subtotal: u64 = large_children.iter().map(|child| bytes(child.id)).sum();
