@@ -1,6 +1,7 @@
 //! 명령줄 해석과 JSON 출력 봉투. 계약은 work/contract.md. (W2)
 
 mod args;
+mod help;
 mod output;
 
 use std::io::Write;
@@ -35,7 +36,13 @@ pub fn run() -> i32 {
             return job::run_worker(&args[1..]);
         }
         let pretty = args.iter().any(|arg| arg == "--pretty");
-        emit(args::parse(&args).and_then(execute), pretty)
+        match help::text(&args) {
+            Ok(Some(help)) => {
+                i32::from(std::io::stdout().lock().write_all(help.as_bytes()).is_err())
+            }
+            Ok(None) => emit(args::parse(&args).and_then(execute), pretty),
+            Err(error) => emit(Err(error), pretty),
+        }
     })) {
         Ok(code) => code,
         Err(_) => emit(Err(Error::internal("The command panicked.")), false),
@@ -121,13 +128,16 @@ fn execute(options: Options) -> Result<Vec<u8>, Error> {
         }
         Command::Status => {
             let status = job::status(&volume).map_err(|error| job_error(error, &volume, true))?;
-            let snapshot = status.latest_snapshot_id.as_ref().map(|id| json!({
-                "id": id,
-                "volume": volume,
-                "observed_at": status.latest_snapshot_at.and_then(utc),
-                "age_s": status.latest_snapshot_at.map(|timestamp| now().saturating_sub(timestamp).max(0)),
-                "refreshing": refreshing(&status.phase),
-            }));
+            let snapshot = status.latest_snapshot_id.as_ref().map(|id| {
+                let mut snapshot = json!({"id": id, "volume": volume});
+                set_freshness(
+                    &mut snapshot,
+                    status.latest_snapshot_at,
+                    &volume,
+                    refreshing(&status.phase),
+                );
+                snapshot
+            });
             return frame(snapshot.unwrap_or(Value::Null), status_json(&status)).encode();
         }
         Command::Drives => {
@@ -246,6 +256,19 @@ fn refreshing(phase: &Phase) -> bool {
     matches!(phase, Phase::Scanning | Phase::Building)
 }
 
+fn set_freshness(snapshot: &mut Value, observed_at: Option<i64>, volume: &str, refreshing: bool) {
+    let observed_at = observed_at.filter(|&timestamp| timestamp != 0);
+    let age_s = observed_at.map(|timestamp| now().saturating_sub(timestamp).max(0));
+    snapshot["observed_at"] = json!(observed_at.and_then(utc));
+    snapshot["age_s"] = json!(age_s);
+    snapshot["refreshing"] = json!(refreshing);
+    if age_s.is_some_and(|age| age >= 86_400) {
+        snapshot["stale"] = json!(true);
+        let next = if refreshing { "status" } else { "scan" };
+        snapshot["hint"] = json!(format!("tsa {next} {volume}"));
+    }
+}
+
 fn job_error(error: JobError, volume: &str, scan: bool) -> Error {
     match error {
         JobError::NotElevated => Error::new(
@@ -261,7 +284,7 @@ fn job_error(error: JobError, volume: &str, scan: bool) -> Error {
         JobError::NoSnapshot(_) => Error::new(
             "NO_SNAPSHOT",
             format!("No published snapshot for {volume}."),
-            format!("Run tsa scan {volume}."),
+            format!("tsa scan {volume}"),
         ),
         JobError::Io(message) if scan => {
             Error::new("SCAN_FAILED", message, format!("Run tsa status {volume}."))
@@ -371,14 +394,11 @@ fn execute_query(
     let allocated = index.stat(index.root()).allocated;
     let unobserved = i128::from(volume_used) - i128::from(allocated);
     let unobserved = unobserved.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
-    let snapshot = json!({
+    let mut snapshot = json!({
         "id": snapshot_id,
         "volume": meta.volume,
         "volume_guid": meta.volume_guid,
-        "observed_at": utc(meta.finished_at),
-        "age_s": (meta.finished_at != 0).then(|| now().saturating_sub(meta.finished_at).max(0)),
         "backend": meta.backend,
-        "refreshing": is_refreshing,
         "gaps": {
             "count": meta.gaps.len(),
             "sample": meta.gaps.iter().take(3).map(|gap| json!({"path": gap.path, "reason": gap.reason})).collect::<Vec<_>>(),
@@ -388,6 +408,12 @@ fn execute_query(
         "unobserved": unobserved,
         "unobserved_h": if unobserved < 0 { format!("-{}", human(unobserved.unsigned_abs())) } else { human(unobserved as u64) },
     });
+    set_freshness(
+        &mut snapshot,
+        Some(meta.finished_at),
+        &meta.volume,
+        is_refreshing,
+    );
     let stat = index.stat(scope);
     let mut data = json!({
         "path": index.path(scope),

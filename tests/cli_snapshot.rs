@@ -8,13 +8,17 @@ const MIB: u64 = 1 << 20;
 const OBSERVED: i64 = 1_797_000_000;
 
 fn fixture(id: &str) -> IndexBuilder {
+    fixture_at(id, OBSERVED)
+}
+
+fn fixture_at(id: &str, observed: i64) -> IndexBuilder {
     IndexBuilder::new(Meta {
         snapshot_id: id.to_owned(),
         volume: "C:".to_owned(),
         volume_guid: "c-guid".to_owned(),
         backend: "mft".to_owned(),
-        started_at: OBSERVED - 10,
-        finished_at: OBSERVED,
+        started_at: observed - 10,
+        finished_at: observed,
         nodes: 0,
         volume_size: 500_000_000_000,
         volume_free: 400_000_000_000,
@@ -227,7 +231,19 @@ fn pages_obey_encoded_byte_budget_and_reconstruct_the_full_result() {
         }
         let (code, page, bytes) = query(&index, &args);
         assert_eq!(code, 0, "{page}");
-        assert!(bytes <= 2200);
+        assert!(serde_json::to_vec(&page).unwrap().len() < 2200);
+        assert!(bytes > serde_json::to_vec(&page).unwrap().len() + 1);
+        let compact_args: Vec<_> = args
+            .iter()
+            .copied()
+            .filter(|arg| *arg != "--pretty")
+            .collect();
+        let (compact_code, compact, compact_bytes) = query(&index, &compact_args);
+        assert_eq!(compact_code, 0);
+        assert!(compact_bytes <= 2200);
+        for field in ["data", "rest", "truncated", "next_cursor"] {
+            assert_eq!(page[field], compact[field]);
+        }
         let rows = page["data"]["items"].as_array().unwrap();
         assert!(!rows.is_empty());
         got.extend(rows.iter().cloned());
@@ -268,6 +284,28 @@ fn impossible_budget_reports_minimum_and_validation_enforces_floor() {
         .as_str()
         .unwrap()
         .contains("Retry with --max-bytes"));
+}
+
+#[test]
+fn stale_snapshot_recommends_scan_or_status_without_blocking_queries() {
+    use tsa::query::presentation::now;
+
+    let mut index = fixture_at("stale", now() - 86_401);
+    push(&mut index, None, "C:", Kind::Dir, 0, 1, 1);
+    let index = index.build().unwrap();
+    let (code, stale, _) = query(&index, &["top"]);
+    assert_eq!(code, 0);
+    assert_eq!(stale["snapshot"]["stale"], true);
+    assert_eq!(stale["snapshot"]["hint"], "tsa scan C:");
+    let (_, bytes) = query_snapshot(&index, &["top".to_owned()], true);
+    let refreshing: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(refreshing["snapshot"]["hint"], "tsa status C:");
+
+    let mut index = fixture_at("fresh", now());
+    push(&mut index, None, "C:", Kind::Dir, 0, 1, 1);
+    let (_, fresh, _) = query(&index.build().unwrap(), &["top"]);
+    assert!(fresh["snapshot"].get("stale").is_none());
+    assert!(fresh["snapshot"].get("hint").is_none());
 }
 
 #[test]

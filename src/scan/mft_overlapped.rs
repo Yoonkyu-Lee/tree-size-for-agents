@@ -9,7 +9,7 @@ use windows_sys::Win32::System::Threading::CreateEventW;
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED, OVERLAPPED_0_0};
 
 pub(super) struct ReadAhead {
-    volume: File,
+    volumes: Vec<File>,
     slots: Vec<Request>,
     next_slot: usize,
     next_offset: u64,
@@ -22,6 +22,7 @@ impl ReadAhead {
         bytes: usize,
         depth: usize,
         flags: u32,
+        independent: bool,
     ) -> io::Result<Self> {
         if !(2..=16).contains(&depth)
             || bytes % mft.cluster != 0
@@ -33,7 +34,9 @@ impl ReadAhead {
             ));
         }
         let mut reader = Self {
-            volume: win::volume_handle_with_flags(volume, FILE_FLAG_OVERLAPPED | flags)?,
+            volumes: (0..if independent { depth } else { 1 })
+                .map(|_| win::volume_handle_with_flags(volume, FILE_FLAG_OVERLAPPED | flags))
+                .collect::<io::Result<_>>()?,
             slots: (0..depth)
                 .map(|_| Request::new(bytes, mft.alignment))
                 .collect::<io::Result<_>>()?,
@@ -47,8 +50,8 @@ impl ReadAhead {
     }
 
     pub(super) fn next(&mut self, mft: &Mft) -> io::Result<&mut [u8]> {
-        let handle = self.volume.as_raw_handle();
         let slot = self.next_slot;
+        let handle = self.handle(slot);
         let previous = (slot + self.slots.len() - 1) % self.slots.len();
         if !self.slots[previous].pending {
             self.submit(mft, previous)?;
@@ -66,6 +69,7 @@ impl ReadAhead {
         if self.next_offset >= mft.valid {
             return Ok(());
         }
+        let handle = self.handle(slot);
         let request = &mut self.slots[slot];
         let length = (mft.valid - self.next_offset).min(request.buffer.length as u64) as usize;
         let (offset, length) = mft.physical_region(self.next_offset, length)?;
@@ -74,16 +78,25 @@ impl ReadAhead {
                 "read-ahead block does not end at a record boundary",
             ));
         }
-        request.submit(self.volume.as_raw_handle(), offset, length)?;
+        request.submit(handle, offset, length)?;
         self.next_offset += length as u64;
         Ok(())
+    }
+
+    fn handle(&self, slot: usize) -> HANDLE {
+        self.volumes[slot % self.volumes.len()].as_raw_handle()
     }
 }
 
 impl Drop for ReadAhead {
     fn drop(&mut self) {
-        let handle = self.volume.as_raw_handle();
-        for request in self.slots.iter_mut().filter(|request| request.pending) {
+        for (slot, request) in self
+            .slots
+            .iter_mut()
+            .enumerate()
+            .filter(|(_, request)| request.pending)
+        {
+            let handle = self.volumes[slot % self.volumes.len()].as_raw_handle();
             // The kernel can still access both allocations until completion.
             unsafe { CancelIoEx(handle, request.overlapped.as_ref()) };
             let _ = request.wait(handle);

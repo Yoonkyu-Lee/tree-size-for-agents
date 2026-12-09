@@ -67,18 +67,20 @@ struct Page<'a> {
 
 impl Frame {
     pub fn encode(&self) -> Result<Vec<u8>, Error> {
-        let bytes = serialize(
-            &json!({
-                "ok": true,
-                "snapshot": self.snapshot,
-                "data": self.data,
-            }),
-            self.pretty,
-        )?;
+        let value = json!({
+            "ok": true,
+            "snapshot": self.snapshot,
+            "data": self.data,
+        });
+        let bytes = serialize(&value, false)?;
         if bytes.len() > self.max_bytes {
             return Err(minimum(bytes.len()));
         }
-        Ok(bytes)
+        if self.pretty {
+            serialize(&value, true)
+        } else {
+            Ok(bytes)
+        }
     }
 
     pub fn paginate(self, rows: &dyn Rows, end: usize, cursor: Cursor) -> Result<Vec<u8>, Error> {
@@ -104,7 +106,7 @@ impl Frame {
 }
 
 impl Page<'_> {
-    fn render(&mut self, count: usize) -> Result<Vec<u8>, Error> {
+    fn render(&mut self, count: usize) -> Value {
         for ordinal in self.cached.len()..count {
             let position = self.start + ordinal;
             let (section, row) = self.rows.row(position, self.compact);
@@ -139,21 +141,29 @@ impl Page<'_> {
             self.cursor.offset = next;
             value["next_cursor"] = json!(self.cursor.encode());
         }
-        serialize(&value, self.frame.pretty)
+        value
     }
 
     fn best(mut self) -> Result<Vec<u8>, Error> {
         let min_rows = usize::from(self.start < self.end);
         let limit = self.frame.max_bytes;
-        let mut best = self.render(min_rows)?;
+        let mut best = serialize(&self.render(min_rows), false)?;
         if best.len() > limit {
-            self.frame.snapshot["gaps"]["sample"] = json!([]);
-            best = self.render(min_rows)?;
+            if let Some(sample) = self
+                .frame
+                .snapshot
+                .get_mut("gaps")
+                .and_then(|gaps| gaps.get_mut("sample"))
+                .and_then(Value::as_array_mut)
+            {
+                sample.clear();
+                best = serialize(&self.render(min_rows), false)?;
+            }
         }
         if best.len() > limit {
             self.compact = true;
             self.cached.clear();
-            best = self.render(min_rows)?;
+            best = serialize(&self.render(min_rows), false)?;
         }
         if best.len() > limit {
             return Err(minimum(best.len()));
@@ -168,7 +178,7 @@ impl Page<'_> {
             } else {
                 trial
             };
-            let bytes = self.render(trial)?;
+            let bytes = serialize(&self.render(trial), false)?;
             if bytes.len() > limit {
                 rejected = trial;
             } else {
@@ -176,7 +186,11 @@ impl Page<'_> {
                 best = bytes;
             }
         }
-        Ok(best)
+        if self.frame.pretty {
+            serialize(&self.render(accepted), true)
+        } else {
+            Ok(best)
+        }
     }
 }
 

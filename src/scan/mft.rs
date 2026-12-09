@@ -25,7 +25,15 @@ pub(crate) fn scan(
     volume: &str,
     progress: impl FnMut(u64, Option<f32>),
 ) -> io::Result<Observations> {
-    scan_profiled(volume, progress).map(|(observations, _)| observations)
+    scan_with(
+        volume,
+        progress,
+        ScanOptions {
+            defer_extensions: true,
+            ..Default::default()
+        },
+    )
+    .map(|(observations, _)| observations)
 }
 
 #[derive(Debug)]
@@ -41,19 +49,15 @@ pub(crate) struct Timing {
     pub reads: [IoCount; 6],
     pub cached_records: u64,
     pub reparse_hint: [u64; 3],
-}
-
-pub(crate) fn scan_profiled(
-    volume: &str,
-    progress: impl FnMut(u64, Option<f32>),
-) -> io::Result<(Observations, Timing)> {
-    scan_with(volume, progress, ScanOptions::default())
+    pub nonresident_links: u64,
 }
 
 #[derive(Default)]
 pub(crate) struct ScanOptions {
     #[cfg(test)]
     pub overlap: Option<(usize, usize)>,
+    #[cfg(test)]
+    pub independent_handles: bool,
     #[cfg(test)]
     pub flags: u32,
     #[cfg(test)]
@@ -109,7 +113,6 @@ pub(crate) fn scan_with(
     let mut bulk_disk_bytes = 0;
     let mut decode = Duration::ZERO;
     let mut decode_reads = Duration::ZERO;
-    let mut reparse_hint = [0; 3];
     let mut scratch = if reuse_block {
         vec![0; disk.record_size]
     } else {
@@ -137,7 +140,13 @@ pub(crate) fn scan_with(
                 (&mut bytes[offset..end], None)
             };
             let fingerprint = record_bytes.first_chunk::<32>().copied();
-            let record = match disk.parse(record_bytes, index, cache, extensions.as_mut(), use_filename_tag) {
+            let record = match disk.parse(
+                record_bytes,
+                index,
+                cache,
+                extensions.as_mut(),
+                use_filename_tag,
+            ) {
                 Ok(record) => record,
                 Err(_error) => {
                     #[cfg(test)]
@@ -164,16 +173,6 @@ pub(crate) fn scan_with(
                     None
                 }
             };
-            if let Some(record) = record
-                .as_ref()
-                .filter(|record| record.details.nonresident_reparse)
-            {
-                match record.details.filename_reparse_tag() {
-                    Some(tag) if tag == record.details.tag => reparse_hint[0] += 1,
-                    Some(_) => reparse_hint[1] += 1,
-                    None => reparse_hint[2] += 1,
-                }
-            }
             records.push(record);
         }
         decode += decode_start.elapsed();
@@ -192,6 +191,22 @@ pub(crate) fn scan_with(
         extensions.merge(&mut disk, &mut records, &mut issues, use_filename_tag);
         decode += merge_start.elapsed();
         decode_reads += disk.read_elapsed - read_before;
+    }
+    let mut reparse_hint = [0; 3];
+    let mut nonresident_links = 0;
+    if cfg!(test) {
+        for record in records
+            .iter()
+            .flatten()
+            .filter(|record| record.details.nonresident_reparse)
+        {
+            nonresident_links += u64::from(record.kind == Kind::Link);
+            match record.details.filename_reparse_tag() {
+                Some(tag) if tag == record.details.tag => reparse_hint[0] += 1,
+                Some(_) => reparse_hint[1] += 1,
+                None => reparse_hint[2] += 1,
+            }
+        }
     }
     let assembly_start = Instant::now();
     let observations = assemble(volume, records, issues)?;
@@ -214,6 +229,7 @@ pub(crate) fn scan_with(
             reads: disk.reads,
             cached_records: disk.cached_records,
             reparse_hint,
+            nonresident_links,
         },
     ))
 }
@@ -234,6 +250,7 @@ impl Blocks {
                 chunk,
                 depth,
                 _options.flags,
+                _options.independent_handles,
             )?));
         }
         #[cfg(test)]
@@ -289,39 +306,70 @@ struct PendingBase {
 impl Extensions {
     fn collect(&mut self, index: u64, segment: &Segment<'_>) -> io::Result<()> {
         let reference = segment.reference(index);
-        let attributes = segment.attributes().map(|attr| attr?.save(reference))
+        let attributes = segment
+            .attributes()
+            .map(|attr| attr?.save(reference))
             .collect::<io::Result<_>>()?;
-        self.by_reference.insert(reference, Extension { base: segment.base, attributes });
+        self.by_reference.insert(
+            reference,
+            Extension {
+                base: segment.base,
+                attributes,
+            },
+        );
         Ok(())
     }
 
     fn merge(
-        mut self, disk: &mut Mft, records: &mut [Option<FileRecord>], issues: &mut Vec<Issue>,
+        self,
+        disk: &mut Mft,
+        records: &mut [Option<FileRecord>],
+        issues: &mut Vec<Issue>,
         use_filename_tag: bool,
     ) {
         for mut pending in self.pending {
-            let Some(mut record) = records[pending.index].take() else { continue; };
+            let Some(mut record) = records[pending.index].take() else {
+                continue;
+            };
             let merged = (|| {
                 for group in pending.list.chunk_by(|a, b| a.reference == b.reference) {
-                    let extension = self.by_reference.remove(&group[0].reference)
+                    let extension = self
+                        .by_reference
+                        .get(&group[0].reference)
                         .filter(|extension| extension.base == record.reference)
                         .ok_or_else(|| invalid("missing or stale attribute extension record"))?;
                     for requested in group {
-                        let attribute = extension.attributes.iter().find(|attribute| attribute.key == *requested)
+                        let attribute = extension
+                            .attributes
+                            .iter()
+                            .find(|attribute| attribute.key == *requested)
                             .ok_or_else(|| invalid("missing listed attribute"))?;
                         if let Some(attribute) = attribute.attribute() {
-                            disk.read_details(&mut record.details, &mut pending.streams, &mut pending.reparse_lcn, &attribute)?;
+                            disk.read_details(
+                                &mut record.details,
+                                &mut pending.streams,
+                                &mut pending.reparse_lcn,
+                                &attribute,
+                            )?;
                         }
                     }
                 }
-                disk.finish_record(&mut record, pending.streams, pending.reparse_lcn, pending.directory, use_filename_tag)
+                disk.finish_record(
+                    &mut record,
+                    pending.streams,
+                    pending.reparse_lcn,
+                    pending.directory,
+                    use_filename_tag,
+                )
             })();
             if merged.is_ok() {
                 records[pending.index] = Some(record);
             } else {
                 record.details.names.retain(|name| name.namespace != 2);
                 issues.push(Issue {
-                    record: pending.index, reason: "corrupt_record", names: record.details.names,
+                    record: pending.index,
+                    reason: "corrupt_record",
+                    names: record.details.names,
                 });
             }
         }
@@ -491,10 +539,21 @@ impl Mft {
         }
         list.retain(|entry| entry.reference != reference);
         list.sort_unstable_by_key(|entry| entry.reference.0);
-        let mut record = FileRecord { reference, details, kind: Kind::File, links: u32::from(segment.links) };
+        let mut record = FileRecord {
+            reference,
+            details,
+            kind: Kind::File,
+            links: u32::from(segment.links),
+        };
         if !list.is_empty() {
             if let Some(extensions) = extensions {
-                extensions.pending.push(PendingBase { index: index as usize, list, streams, reparse_lcn, directory: segment.directory });
+                extensions.pending.push(PendingBase {
+                    index: index as usize,
+                    list,
+                    streams,
+                    reparse_lcn,
+                    directory: segment.directory,
+                });
                 return Ok(Some(record));
             }
         }
@@ -511,7 +570,12 @@ impl Mft {
                 let mut found = false;
                 for attr in &attributes {
                     if attr.matches(entry)? {
-                        self.read_details(&mut record.details, &mut streams, &mut reparse_lcn, attr)?;
+                        self.read_details(
+                            &mut record.details,
+                            &mut streams,
+                            &mut reparse_lcn,
+                            attr,
+                        )?;
                         found = true;
                         break;
                     }
@@ -521,13 +585,23 @@ impl Mft {
                 }
             }
         }
-        self.finish_record(&mut record, streams, reparse_lcn, segment.directory, use_filename_tag)?;
+        self.finish_record(
+            &mut record,
+            streams,
+            reparse_lcn,
+            segment.directory,
+            use_filename_tag,
+        )?;
         Ok(Some(record))
     }
 
     fn finish_record(
-        &mut self, record: &mut FileRecord, streams: Streams, reparse_lcn: Option<u64>,
-        directory: bool, use_filename_tag: bool,
+        &mut self,
+        record: &mut FileRecord,
+        streams: Streams,
+        reparse_lcn: Option<u64>,
+        directory: bool,
+        use_filename_tag: bool,
     ) -> io::Result<()> {
         let details = &mut record.details;
         streams.finish(details, self.cluster as u64)?;
@@ -541,7 +615,10 @@ impl Mft {
         details.names.retain(|name| name.namespace != 2);
         record.links = record.links.saturating_sub(dos);
         if let Some(lcn) = reparse_lcn {
-            if let Some(tag) = use_filename_tag.then(|| details.filename_reparse_tag()).flatten() {
+            if let Some(tag) = use_filename_tag
+                .then(|| details.filename_reparse_tag())
+                .flatten()
+            {
                 details.tag = tag;
             } else {
                 let mut buffer = Aligned::new(self.sector, self.alignment);
@@ -750,6 +827,18 @@ pub(crate) fn ntfs_space(volume: &str) -> io::Result<(u64, u64)> {
     let used =
         u64::try_from(data.TotalClusters - data.FreeClusters).map_err(io::Error::other)? * unit;
     Ok((used, reserved))
+}
+
+#[cfg(test)]
+pub(crate) fn test_reparse_tag(volume: &str, file_id: u64) -> io::Result<(u32, bool)> {
+    let mut disk = Mft::open(volume, 0)?;
+    let reference = Reference(file_id);
+    let mut bytes = disk.record(reference.index(), Purpose::Recheck, None)?;
+    let record = disk
+        .parse(bytes.bytes(), reference.index(), None, None, false)?
+        .filter(|record| record.reference == reference)
+        .ok_or_else(|| invalid("reparse fixture reference changed"))?;
+    Ok((record.details.tag, record.details.nonresident_reparse))
 }
 
 struct Aligned {
@@ -1034,27 +1123,34 @@ mod tests {
             let range = disk.valid.div_ceil(workers * chunk) * chunk;
             let clock = Instant::now();
             let bytes = std::thread::scope(|scope| {
-                let jobs = (0..workers).filter_map(|worker| {
-                    let start = worker * range;
-                    let end = (start + range).min(disk.valid);
-                    if start >= end { return None; }
-                    Some(scope.spawn(move || {
-                        let mut local = Mft::open("C:", 0).unwrap();
-                        let mut buffer = Aligned::new(chunk as usize, local.alignment);
-                        let mut offset = start;
-                        while offset < end {
-                            let length = (end - offset).min(chunk) as usize;
-                            let bytes = &mut buffer.bytes()[..length];
-                            local.read_mft(offset, bytes, Purpose::Bulk).unwrap();
-                            offset += std::hint::black_box(bytes).len() as u64;
+                let jobs = (0..workers)
+                    .filter_map(|worker| {
+                        let start = worker * range;
+                        let end = (start + range).min(disk.valid);
+                        if start >= end {
+                            return None;
                         }
-                        offset - start
-                    }))
-                }).collect::<Vec<_>>();
+                        Some(scope.spawn(move || {
+                            let mut local = Mft::open("C:", 0).unwrap();
+                            let mut buffer = Aligned::new(chunk as usize, local.alignment);
+                            let mut offset = start;
+                            while offset < end {
+                                let length = (end - offset).min(chunk) as usize;
+                                let bytes = &mut buffer.bytes()[..length];
+                                local.read_mft(offset, bytes, Purpose::Bulk).unwrap();
+                                offset += std::hint::black_box(bytes).len() as u64;
+                            }
+                            offset - start
+                        }))
+                    })
+                    .collect::<Vec<_>>();
                 jobs.into_iter().map(|job| job.join().unwrap()).sum::<u64>()
             });
             assert_eq!(bytes, disk.valid);
-            eprintln!("C: pure_io_parallel chunk={chunk} handles={workers} bytes={bytes} elapsed={:?}", clock.elapsed());
+            eprintln!(
+                "C: pure_io_parallel chunk={chunk} handles={workers} bytes={bytes} elapsed={:?}",
+                clock.elapsed()
+            );
         }
     }
 

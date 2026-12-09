@@ -271,8 +271,7 @@ impl<'a> Attribute<'a> {
                 name: self.name.to_vec(),
                 id: self.id,
             },
-            bytes: matches!(self.kind, STANDARD | NAME | DATA | REPARSE)
-                .then(|| self.bytes.into()),
+            bytes: matches!(self.kind, STANDARD | NAME | DATA | REPARSE).then(|| self.bytes.into()),
         })
     }
 }

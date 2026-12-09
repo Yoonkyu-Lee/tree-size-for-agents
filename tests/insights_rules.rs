@@ -153,7 +153,73 @@ fn rust_workspace_groups_targets_and_uses_observed_timestamps() {
     let unexplained = insights::collect(&index, index.root(), None, 0, OBSERVED)
         .unwrap()
         .unexplained;
-    assert_eq!(unexplained[0].json(&index)["path"], "C:\\other");
+    assert_eq!(unexplained[0].json(&index)["path"], "C:\\other\\target");
+}
+
+#[test]
+fn unexplained_descends_using_remaining_bytes_instead_of_raw_folder_sizes() {
+    let mut fixture = Fixture::new();
+    let users = fixture.dir(0, "Users");
+    let profile = fixture.dir(users, "fixture");
+    let appdata = fixture.dir(profile, "AppData");
+    let store = fixture.dir(appdata, "Dataset");
+    fixture.file(store, "data.bin", 900 * MIB, OLD);
+    let archive = fixture.dir(profile, "Offline");
+    fixture.file(archive, "archive.bin", 300 * MIB, OLD);
+    let workspace = fixture.dir(profile, "project");
+    fixture.file(workspace, "Cargo.toml", 0, OLD);
+    let target = fixture.dir(workspace, "target");
+    let output = fixture.rust_output(target);
+    fixture.file(output, "build-cache.bin", 3_000 * MIB, OLD);
+    let index = fixture.finish();
+    let findings = insights::collect(&index, index.root(), None, 100 * MIB, OBSERVED).unwrap();
+    assert_eq!(findings.unexplained.len(), 2);
+    let summary = findings.summary(&index);
+    assert_eq!(summary["unexplained_total_allocated"], 1_200 * MIB);
+    assert_eq!(
+        summary["unexplained_top"][0]["path"],
+        "C:\\Users\\fixture\\AppData\\Dataset"
+    );
+    assert_eq!(summary["unexplained_top"][0]["allocated"], 900 * MIB);
+    assert_eq!(
+        summary["unexplained_top"][1]["path"],
+        "C:\\Users\\fixture\\Offline"
+    );
+}
+
+#[test]
+fn unexplained_excludes_all_aliases_of_storage_accounted_for_by_a_rule() {
+    let mut fixture = Fixture::new();
+    let project = fixture.dir(0, "project");
+    fixture.file(project, "Cargo.toml", 0, OLD);
+    let target = fixture.dir(project, "target");
+    let output = fixture.rust_output(target);
+    let archive = fixture.dir(0, "Archive");
+    for location in [output, archive] {
+        fixture
+            .builder
+            .push(Entry {
+                parent: Some(location),
+                name: "shared.bin".to_owned(),
+                kind: Kind::File,
+                flags: 0,
+                allocated: 500 * MIB,
+                logical: 500 * MIB,
+                created: OLD,
+                modified: OLD,
+                file_id: 800,
+                links: 2,
+            })
+            .unwrap();
+    }
+    fixture.file(archive, "unique.bin", 100 * MIB, OLD);
+    let index = fixture.finish();
+    let findings = insights::collect(&index, index.root(), None, 100 * MIB, OBSERVED).unwrap();
+    let summary = findings.summary(&index);
+    assert_eq!(summary["unexplained_top"][0]["path"], "C:\\Archive");
+    assert_eq!(summary["unexplained_total_allocated"], 100 * MIB);
+    assert_eq!(summary["total_allocated"], 500 * MIB);
+    assert_eq!(summary["total_reclaimable"], 0);
 }
 
 #[test]

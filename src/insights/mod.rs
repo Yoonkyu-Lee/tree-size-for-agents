@@ -2,6 +2,7 @@
 
 mod accounting;
 mod rules;
+mod unexplained;
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -16,6 +17,7 @@ use rules::{Cwd, RuleSet};
 
 pub use rules::CATEGORIES;
 pub(crate) use rules::{Risk, Rule};
+pub use unexplained::Unexplained;
 
 const LOCATION_LIMIT: usize = 3;
 const UNEXPLAINED_LIMIT: usize = 5;
@@ -24,6 +26,7 @@ pub struct Findings {
     pub findings: Vec<Finding>,
     pub unexplained: Vec<Unexplained>,
     unique_allocated: u64,
+    unexplained_allocated: u64,
 }
 
 pub struct Finding {
@@ -105,7 +108,9 @@ impl Findings {
             "categories": categories, "top_findings": top,
             "total_reclaimable": reclaimable, "total_reclaimable_h": human(reclaimable),
             "total_allocated": self.unique_allocated, "total_allocated_h": human(self.unique_allocated),
-            "has_unexplained": !self.unexplained.is_empty(), "unexplained_count": self.unexplained.len(),
+            "has_unexplained": self.unexplained_allocated != 0, "unexplained_count": self.unexplained.len(),
+            "unexplained_total_allocated": self.unexplained_allocated,
+            "unexplained_total_allocated_h": human(self.unexplained_allocated),
             "unexplained_top": unexplained_top,
             "largest_location": largest, "largest_file_location": max_file,
         })
@@ -285,30 +290,6 @@ fn distribution(entries: impl IntoIterator<Item = (i64, u64)>, reference: i64) -
     json!({"within_7d": values[0], "8_to_30d": values[1], "over_30d": values[2], "unknown": values[3]})
 }
 
-pub struct Unexplained {
-    stat: Stat,
-    pub allocated: u64,
-    classified_reclaimable: u64,
-}
-
-impl Unexplained {
-    pub fn json(&self, index: &dyn Index) -> Value {
-        let mut value = json!({
-            "path": index.path(self.stat.id),
-            "allocated": self.allocated,
-            "allocated_h": human(self.allocated),
-            "scope_allocated": self.stat.allocated,
-            "scope_allocated_h": human(self.stat.allocated),
-            "classified_reclaimable": self.classified_reclaimable,
-            "classified_reclaimable_h": human(self.classified_reclaimable),
-        });
-        if self.stat.flags & flags::INCOMPLETE != 0 {
-            value["incomplete"] = json!(true);
-        }
-        value
-    }
-}
-
 fn rule_set() -> Result<&'static RuleSet, String> {
     static RULES: OnceLock<Result<RuleSet, String>> = OnceLock::new();
     RULES
@@ -387,70 +368,34 @@ pub fn collect(
         .unwrap_or(0)
         .max(min_size);
     let mut locations: BTreeMap<(usize, Policy), Vec<Location>> = BTreeMap::new();
-    let mut unexplained = Vec::new();
+    let mut classified = Vec::new();
     let mut source_times = BTreeMap::new();
     let profiles = Profiles::detect(index);
-    let qualifying_rule = |stat: Stat| {
+    let mut pending = vec![scope_stat];
+    while let Some(stat) = pending.pop() {
         if stat.allocated < cutoff {
-            return None;
+            continue;
         }
-        rules
+        let qualifying_rule = rules
             .matching(index, stat, reference)
-            .find(|&number| stat.allocated >= rules.all[number].min_bytes)
-    };
-
-    if let Some(number) = qualifying_rule(scope_stat) {
-        if category.is_none_or(|name| name == rules.all[number].category) {
-            let location = make_location(
-                index,
-                scope_stat,
-                &rules.all[number],
-                &mut source_times,
-                &profiles,
-            );
-            locations
-                .entry((number, location.policy))
-                .or_default()
-                .push(location);
-        }
-    } else {
-        for branch in children_stats(index, scope) {
-            let mut pending = vec![branch];
-            let mut covered = false;
-            let mut classified_reclaimable = 0;
-            while let Some(stat) = pending.pop() {
-                if stat.allocated < cutoff {
-                    continue;
-                }
-                if let Some(number) = qualifying_rule(stat) {
-                    classified_reclaimable += stat.reclaimable;
-                    covered |= stat.id == branch.id;
-                    if category.is_none_or(|name| name == rules.all[number].category) {
-                        let location = make_location(
-                            index,
-                            stat,
-                            &rules.all[number],
-                            &mut source_times,
-                            &profiles,
-                        );
-                        locations
-                            .entry((number, location.policy))
-                            .or_default()
-                            .push(location);
-                    }
-                    // A matching subtree already accounts for all of its descendants.
-                } else if stat.kind == Kind::Dir {
-                    pending.extend(children_stats(index, stat.id));
-                }
+            .find(|&number| stat.allocated >= rules.all[number].min_bytes);
+        if let Some(number) = qualifying_rule {
+            classified.push(stat);
+            if category.is_none_or(|name| name == rules.all[number].category) {
+                let location = make_location(
+                    index,
+                    stat,
+                    &rules.all[number],
+                    &mut source_times,
+                    &profiles,
+                );
+                locations
+                    .entry((number, location.policy))
+                    .or_default()
+                    .push(location);
             }
-            let allocated = branch.allocated.saturating_sub(classified_reclaimable);
-            if branch.kind == Kind::Dir && !covered && allocated > 0 && allocated >= min_size {
-                unexplained.push(Unexplained {
-                    stat: branch,
-                    allocated,
-                    classified_reclaimable,
-                });
-            }
+        } else if stat.kind == Kind::Dir {
+            pending.extend(children_stats(index, stat.id));
         }
     }
 
@@ -482,8 +427,8 @@ pub fn collect(
         .collect();
     findings
         .sort_unstable_by_key(|finding| (Reverse(finding.reclaimable), finding.rule.id.as_str()));
-    unexplained.sort_unstable_by_key(|row| (Reverse(row.allocated), row.stat.id));
-    unexplained.truncate(UNEXPLAINED_LIMIT);
+    let (unexplained, unexplained_allocated) =
+        unexplained::collect(index, scope_stat, &classified, min_size, UNEXPLAINED_LIMIT);
     let unique_allocated = findings
         .iter()
         .map(|finding| finding.summary_allocated)
@@ -492,6 +437,7 @@ pub fn collect(
         findings,
         unexplained,
         unique_allocated,
+        unexplained_allocated,
     })
 }
 

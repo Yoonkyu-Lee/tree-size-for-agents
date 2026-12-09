@@ -191,6 +191,17 @@ pub(crate) struct Snapshot {
     meta: Meta,
 }
 
+#[derive(serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub(crate) struct Verification {
+    len: u64,
+    volume_serial: u64,
+    file_id: [u8; 16],
+    last_write: i64,
+    change_time: i64,
+    header: u64,
+    checksum: [u8; CHECKSUM_BYTES],
+}
+
 enum Data {
     #[cfg(windows)]
     Mapped {
@@ -213,6 +224,14 @@ impl Data {
 
 impl Snapshot {
     pub(crate) fn open(path: &Path, mmap: bool) -> io::Result<Self> {
+        Self::open_verified(path, mmap, None)
+    }
+
+    pub(crate) fn open_verified(
+        path: &Path,
+        mmap: bool,
+        marker: Option<&Verification>,
+    ) -> io::Result<Self> {
         let mut file = open_file(path)?;
         let len = file.metadata()?.len();
         let length = usize::try_from(len).map_err(|_| invalid("snapshot too large"))?;
@@ -242,14 +261,75 @@ impl Snapshot {
             .checksum
             .as_ref()
             .ok_or_else(|| invalid("snapshot predates checksum and volume GUID"))?;
-        let actual = xxh3_128(&bytes[..checksum.start]);
-        if actual.to_le_bytes() != bytes[checksum.clone()] {
+        let cached = marker.is_some_and(|marker| {
+            Self::file_stamp(&data, bytes, checksum.clone()).is_ok_and(|stamp| stamp == *marker)
+        });
+        if !cached && xxh3_128(&bytes[..checksum.start]).to_le_bytes() != bytes[checksum.clone()] {
             return Err(invalid("snapshot checksum mismatch"));
         }
         let meta = decode_meta(&bytes[layout.meta.clone()], header.nodes)?;
         let snapshot = Self { data, layout, meta };
         snapshot.validate()?;
         Ok(snapshot)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn verification(&self) -> io::Result<Verification> {
+        let checksum = self
+            .layout
+            .checksum
+            .clone()
+            .ok_or_else(|| invalid("missing checksum"))?;
+        Self::file_stamp(&self.data, self.data.bytes(), checksum)
+    }
+
+    #[cfg(windows)]
+    fn file_stamp(data: &Data, bytes: &[u8], checksum: Range<usize>) -> io::Result<Verification> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FileBasicInfo, FileIdInfo, GetFileInformationByHandleEx, FILE_BASIC_INFO, FILE_ID_INFO,
+        };
+        let Data::Mapped { _file: file, .. } = data else {
+            return Err(invalid("snapshot verification requires an open mapping"));
+        };
+        let mut basic = FILE_BASIC_INFO::default();
+        let mut id = FILE_ID_INFO::default();
+        let handle = file.as_raw_handle();
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                handle,
+                FileBasicInfo,
+                (&mut basic as *mut FILE_BASIC_INFO).cast(),
+                size_of::<FILE_BASIC_INFO>() as u32,
+            ) != 0
+                && GetFileInformationByHandleEx(
+                    handle,
+                    FileIdInfo,
+                    (&mut id as *mut FILE_ID_INFO).cast(),
+                    size_of::<FILE_ID_INFO>() as u32,
+                ) != 0
+        };
+        if !ok {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Verification {
+            len: bytes.len() as u64,
+            volume_serial: id.VolumeSerialNumber,
+            file_id: id.FileId.Identifier,
+            last_write: basic.LastWriteTime,
+            change_time: basic.ChangeTime,
+            header: xxhash_rust::xxh3::xxh3_64(&bytes[..size_of::<Header>()]),
+            checksum: bytes[checksum].try_into().unwrap(),
+        })
+    }
+
+    #[cfg(not(windows))]
+    fn file_stamp(
+        _data: &Data,
+        _bytes: &[u8],
+        _checksum: Range<usize>,
+    ) -> io::Result<Verification> {
+        Err(invalid("snapshot verification markers require Windows"))
     }
 
     fn validate(&self) -> io::Result<()> {

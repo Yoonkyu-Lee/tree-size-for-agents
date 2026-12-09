@@ -4,6 +4,8 @@ pub mod drives;
 pub mod index;
 pub mod insights;
 pub mod job;
+pub mod journal;
 pub mod placement;
 pub mod query;
 pub mod scan;
+pub mod serve;

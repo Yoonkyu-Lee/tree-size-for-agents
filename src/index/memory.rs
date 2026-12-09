@@ -102,7 +102,12 @@ impl<T: Arrays> Index for T {
     }
 
     fn stat(&self, id: NodeId) -> Stat {
-        let node = self.nodes()[id as usize];
+        let node = self.nodes().get(id as usize).copied().unwrap_or(Node {
+            parent: NodeId::MAX,
+            kind: 2,
+            flags: super::flags::INCOMPLETE,
+            ..Node::default()
+        });
         Stat {
             id,
             parent: (node.parent < self.len() && node.parent != id).then_some(node.parent),
@@ -150,8 +155,9 @@ impl<T: Arrays> Index for T {
     }
 
     fn children(&self, id: NodeId) -> &[NodeId] {
-        self.child_ids()
-            .get(self.nodes()[id as usize].children())
+        self.nodes()
+            .get(id as usize)
+            .and_then(|node| self.child_ids().get(node.children()))
             .filter(|children| {
                 children.iter().all(|&child| {
                     self.nodes()
@@ -163,7 +169,8 @@ impl<T: Arrays> Index for T {
     }
 
     fn child(&self, id: NodeId, name: &str) -> Option<NodeId> {
-        let children = self.child_ids().get(self.nodes()[id as usize].children())?;
+        let node = self.nodes().get(id as usize)?;
+        let children = self.child_ids().get(node.children())?;
         let first =
             children.partition_point(|&child| compare_names(self.name(child), name).is_lt());
         let mut matches = children[first..]
@@ -197,7 +204,9 @@ impl<T: Arrays> Index for T {
     }
 
     fn same_file(&self, id: NodeId) -> Vec<NodeId> {
-        let node = self.nodes()[id as usize];
+        let Some(node) = self.nodes().get(id as usize) else {
+            return Vec::new();
+        };
         if node.links == 1 {
             return vec![id];
         }

@@ -197,7 +197,8 @@ fn select_snapshot(
                 continue;
             }
         }
-        match snapshot::Snapshot::open(&path, true) {
+        let marker = store.marker(&path);
+        match snapshot::Snapshot::open_verified(&path, true, marker.as_ref()) {
             Ok(index) if skip == 0 => return Ok(Some(Box::new(index))),
             Ok(_) => skip -= 1,
             Err(error) => last_error = Some(error),
@@ -297,7 +298,7 @@ fn execute(store: &Store, volume: &str, backend: Backend, state: &mut State) -> 
         store.commit_snapshot(&staged, &state.id)
     })();
     if let Err(error) = commit {
-        store.discard_staged(&staged);
+        store.discard_staged(staged);
         return Err(error);
     }
     state.elapsed_ms = start.elapsed().as_millis() as u64;
@@ -447,7 +448,7 @@ fn volume_error(volume: &str, error: io::Error) -> JobError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::index::{flags, Kind};
+    use crate::index::{flags, Kind, NodeId};
     use std::fs;
     use std::process::Command;
     use windows_sys::Win32::System::ProcessStatus::{
@@ -552,8 +553,25 @@ mod tests {
         let newest = store
             .publish(&fixture_index(&id_b, VOLUME_A, 2), &id_b)
             .unwrap();
+        let marker = store
+            .marker(&newest)
+            .expect("publication verification marker");
+        let verified = snapshot::Snapshot::open_verified(&newest, true, Some(&marker)).unwrap();
+        assert!(verified.children(NodeId::MAX).is_empty());
+        assert!(verified.child(NodeId::MAX, "a.bin").is_none());
+        assert!(verified.same_file(NodeId::MAX).is_empty());
+        drop(verified);
+        let original_write = fs::metadata(&newest).unwrap().modified().unwrap();
         snapshot::overwrite_first_child_for_test(&newest).unwrap();
-        let error = snapshot::Snapshot::open(&newest, true).err().unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&newest)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(original_write))
+            .unwrap();
+        let error = snapshot::Snapshot::open_verified(&newest, true, Some(&marker))
+            .err()
+            .unwrap();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         let prior = select_snapshot(&store, "D:", VOLUME_A, 0).unwrap().unwrap();
         assert_eq!(prior.meta().snapshot_id, id_a);
@@ -628,7 +646,7 @@ mod tests {
                 options.defer_extensions = true;
                 options.filename_reparse = true;
             }
-            "defer-async4" | "defer-async8" | "defer-async16" => {
+            "defer-async2" | "defer-async4" | "defer-async8" | "defer-async16" => {
                 let depth = mode.strip_prefix("defer-async").unwrap().parse().unwrap();
                 options.defer_extensions = true;
                 options.overlap = Some((4 << 20, depth));
@@ -637,6 +655,11 @@ mod tests {
                 options.defer_extensions = true;
                 options.filename_reparse = true;
                 options.overlap = Some((4 << 20, 8));
+            }
+            "defer-mux8" => {
+                options.defer_extensions = true;
+                options.overlap = Some((4 << 20, 8));
+                options.independent_handles = true;
             }
             _ => panic!("unknown MFT profiling mode"),
         }
@@ -702,6 +725,10 @@ mod tests {
             "{volume} {mode} reparse_filename_exact_mismatch_missing={:?}",
             stats.reparse_hint
         );
+        eprintln!(
+            "{volume} {mode} nonresident_links={}",
+            stats.nonresident_links
+        );
         let used_before = size - free_before;
         let used_after = index.meta().volume_size - index.meta().volume_free;
         let allocated = index.stat(index.root()).allocated;
@@ -753,6 +780,7 @@ mod tests {
         let ads = fixture.with_file_name("tsa-w1-ads.bin:fixture");
         let resident = fixture.with_file_name("tsa-w1-ads.bin:resident");
         let fixture_link = fixture.with_file_name("tsa-w1-ads-link.bin");
+        let synthetic_link = fixture.with_file_name("tsa-w1-long-symlink.bin");
         if !fixture.exists() {
             fs::write(&fixture, vec![1u8; 8192]).unwrap();
             fs::write(&ads, vec![2u8; 8192]).unwrap();
@@ -760,6 +788,14 @@ mod tests {
         }
         if !resident.exists() {
             fs::write(resident, [3u8; 53]).unwrap();
+        }
+        if synthetic_link.symlink_metadata().is_err() {
+            let mut target = fixtures.test_path().to_path_buf();
+            for _ in 0..24 {
+                target.push("unused-long-target-component");
+            }
+            target.push("never-created.bin");
+            std::os::windows::fs::symlink_file(target, &synthetic_link).unwrap();
         }
         let id = format!("{:032x}", time_since_epoch().as_nanos());
         let clock = Instant::now();
@@ -781,9 +817,14 @@ mod tests {
         let root = index.stat(index.root());
         let size = fs::metadata(&path).unwrap().len();
         let usage = index.meta().volume_size - index.meta().volume_free;
+        let unprefixed = |path: &std::path::Path| {
+            path.to_string_lossy()
+                .trim_start_matches(r"\\?\")
+                .to_owned()
+        };
         let ads_stat = index.stat(
             index
-                .resolve(&fixture.to_string_lossy())
+                .resolve(&unprefixed(&fixture))
                 .expect("ADS fixture missing"),
         );
         let mut gaps = std::collections::BTreeMap::<&str, usize>::new();
@@ -798,6 +839,17 @@ mod tests {
         assert_eq!(ads_stat.allocated, 16384);
         assert_eq!(ads_stat.links, 2);
         assert_eq!(index.same_file(ads_stat.id).len(), 2);
+        let link = index.stat(index.resolve(&unprefixed(&synthetic_link)).unwrap());
+        assert_eq!(link.kind, Kind::Link);
+        if backend == Backend::Mft {
+            let (tag, nonresident) = mft::test_reparse_tag("C:", link.file_id).unwrap();
+            eprintln!("long_symlink_tag={tag:#x} nonresident={nonresident}");
+            assert_eq!(tag, 0xa000_000c);
+            assert!(
+                nonresident,
+                "expected the long symlink to use a nonresident reparse attribute"
+            );
+        }
         for mode in ["map", "read"] {
             let mut results = Vec::new();
             for _ in 0..5 {

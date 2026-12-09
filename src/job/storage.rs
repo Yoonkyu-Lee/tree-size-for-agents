@@ -2,7 +2,7 @@ use super::JobError;
 use crate::index::{snapshot, MemoryIndex, Meta};
 use serde::{de::DeserializeOwned, Serialize};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use windows_sys::Win32::Storage::FileSystem::{
@@ -13,6 +13,11 @@ use windows_sys::Win32::Storage::FileSystem::{
 pub(super) struct Store {
     path: PathBuf,
     _directories: Vec<File>,
+}
+
+pub(super) struct StagedSnapshot {
+    path: PathBuf,
+    checked: snapshot::Snapshot,
 }
 
 pub(super) fn volume_key(volume: &str) -> Result<char, JobError> {
@@ -125,17 +130,26 @@ impl Store {
         result
     }
 
-    pub(super) fn stage_snapshot(&self, index: &MemoryIndex, id: &str) -> io::Result<PathBuf> {
+    pub(super) fn stage_snapshot(
+        &self,
+        index: &MemoryIndex,
+        id: &str,
+    ) -> io::Result<StagedSnapshot> {
         let temp = self.output(id, ".snapshot.tmp")?;
-        if let Err(error) = snapshot::write(index, &temp) {
-            let _ = self.remove(&temp);
-            return Err(error);
+        match snapshot::write(index, &temp).and_then(|()| snapshot::Snapshot::open(&temp, true)) {
+            Ok(checked) => Ok(StagedSnapshot {
+                path: temp,
+                checked,
+            }),
+            Err(error) => {
+                let _ = self.remove(&temp);
+                Err(error)
+            }
         }
-        Ok(temp)
     }
 
     // Callers hold the short volume lock across sequence allocation and rename.
-    pub(super) fn commit_snapshot(&self, temp: &Path, id: &str) -> io::Result<PathBuf> {
+    pub(super) fn commit_snapshot(&self, staged: &StagedSnapshot, id: &str) -> io::Result<PathBuf> {
         if !valid_id(id) {
             return Err(io::Error::other("invalid scan ID"));
         }
@@ -147,13 +161,18 @@ impl Store {
             .checked_add(1)
             .ok_or_else(|| io::Error::other("publication sequence exhausted"))?;
         let output = self.path.join(format!("{next:020}-{id}.tsa"));
-        self.replace(temp, &output)?;
+        self.replace(&staged.path, &output)?;
+        if let Ok(marker) = staged.checked.verification() {
+            let _ = self.write_marker(&output, id, &marker);
+        }
         for old in self.snapshots()?.into_iter().skip(2) {
             if let Err(error) = self.remove(&old) {
                 // A reader may still hold an older mapped snapshot.
                 if !matches!(error.raw_os_error(), Some(32 | 1224)) {
                     return Err(error);
                 }
+            } else {
+                let _ = self.remove(&old.with_extension("verified"));
             }
         }
         Ok(output)
@@ -165,8 +184,49 @@ impl Store {
         self.commit_snapshot(&staged, id)
     }
 
-    pub(super) fn discard_staged(&self, path: &Path) {
-        let _ = self.remove(path);
+    pub(super) fn discard_staged(&self, staged: StagedSnapshot) {
+        let path = staged.path;
+        drop(staged.checked);
+        let _ = self.remove(&path);
+    }
+
+    pub(super) fn marker(&self, file: &Path) -> Option<snapshot::Verification> {
+        let path = file.with_extension("verified");
+        self.verify_child(&path).ok()?;
+        regular(&path).ok()?;
+        let mut bytes = Vec::new();
+        File::open(path)
+            .ok()?
+            .take(4097)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        if bytes.len() > 4096 {
+            return None;
+        }
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    fn write_marker(
+        &self,
+        file: &Path,
+        id: &str,
+        marker: &snapshot::Verification,
+    ) -> io::Result<()> {
+        let temp = self.output(id, ".verify.tmp")?;
+        self.remove(&temp)?;
+        let result = (|| {
+            let mut file_handle = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp)?;
+            serde_json::to_writer(&mut file_handle, marker)?;
+            drop(file_handle);
+            self.replace(&temp, &file.with_extension("verified"))
+        })();
+        if result.is_err() {
+            let _ = self.remove(&temp);
+        }
+        result
     }
 
     pub(super) fn snapshots(&self) -> io::Result<Vec<PathBuf>> {
