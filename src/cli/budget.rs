@@ -33,7 +33,6 @@ pub(super) fn reduce_rest(rest: &mut Value) {
 
 pub(super) fn reduce_frame(frame: &mut Frame<'_>, level: usize) {
     let data = &mut frame.data;
-    data["details_truncated"] = json!(true);
     remove(
         data,
         &[
@@ -73,13 +72,13 @@ pub(super) fn reduce_frame(frame: &mut Frame<'_>, level: usize) {
             &mut frame.snapshot,
             &[
                 "id",
-                "volume",
-                "volume_guid",
+                "observed_at",
+                "observed_local",
                 "age_s",
                 "stale",
                 "hint",
-                "gaps",
-                "unobserved",
+                "refreshing",
+                "incomplete",
             ],
         );
         remove(
@@ -96,6 +95,10 @@ pub(super) fn reduce_frame(frame: &mut Frame<'_>, level: usize) {
     if let Some(summary) = data.get_mut("summary") {
         if is_diff {
             remove_sizes(summary);
+            remove(summary, &["available_baselines", "baseline_selection"]);
+            if level >= 2 {
+                remove(&mut summary["moves"], &["examples"]);
+            }
             if let Some(fields) = summary.as_object_mut() {
                 fields.retain(|_, value| !value.is_null());
             }
@@ -106,103 +109,33 @@ pub(super) fn reduce_frame(frame: &mut Frame<'_>, level: usize) {
 }
 
 fn reduce_summary(summary: &mut Value, level: usize) {
-    remove(summary, &["project_groups"]);
-    if level >= 2 {
-        remove_sizes(summary);
+    if level == 1 {
         remove(
-            summary,
-            &[
-                "target_candidates",
-                "top_findings",
-                "unexplained_top",
-                "largest_location",
-                "largest_file_location",
-                "largest_cleanup",
-                "largest_review",
-            ],
+            &mut summary["breakdown"],
+            &["project_groups", "rule_subtotals", "unexplained_note"],
         );
-        if let Some(categories) = summary.get_mut("categories").and_then(Value::as_array_mut) {
-            categories.sort_by_key(|group| std::cmp::Reverse(group["allocated"].as_u64()));
-            for category in categories {
-                remove_sizes(category);
-                if let Some(findings) = category
-                    .get_mut("top_findings")
-                    .and_then(Value::as_array_mut)
-                {
-                    for finding in findings {
-                        remove_sizes(finding);
-                    }
-                }
-            }
-        }
-        if let Some(sections) = summary.get_mut("sections").and_then(Value::as_object_mut) {
-            for section in sections.values_mut() {
-                remove(section, &["command"]);
-            }
-        }
-        if let Some(recommendations) = summary
-            .get_mut("recommendations")
-            .and_then(Value::as_object_mut)
-        {
-            for group in recommendations.values_mut() {
-                remove_sizes(group);
-            }
+        if let Some(categories) = summary["breakdown"]["categories"].as_array_mut() {
+            categories
+                .sort_unstable_by_key(|category| std::cmp::Reverse(category["allocated"].as_u64()));
         }
     } else {
-        if let Some(rows) = summary
-            .get_mut("top_findings")
-            .and_then(Value::as_array_mut)
-        {
-            rows.truncate(1);
-        }
+        remove(summary, &["breakdown", "highlights"]);
     }
     if level == 3 {
-        retain(
-            summary,
-            &[
-                "categories",
-                "total_reclaimable",
-                "total_allocated",
-                "has_unexplained",
-                "unexplained_count",
-                "unexplained_total_allocated",
-                "source_free_before",
-                "source_free_after_cleanup",
-                "review_max_possible_move",
-                "cleanup_requiring_review",
-                "recommendations",
-            ],
-        );
+        remove(&mut summary["headline"], &["text"]);
+        remove(summary, &["sections"]);
     }
 }
 
-pub(super) fn trim_category(summary: &mut Value, keep_one: bool) -> bool {
-    let minimum = usize::from(keep_one);
-    if let Some(categories) = summary.get_mut("categories").and_then(Value::as_array_mut) {
-        return categories.len() > minimum && categories.pop().is_some();
-    }
-    if let Some(groups) = summary
-        .get_mut("recommendations")
-        .and_then(Value::as_object_mut)
-    {
-        if groups.len() > minimum {
-            let name = groups
-                .iter()
-                .min_by_key(|(name, group)| {
-                    (name.as_str() == "cleanup", group["allocated"].as_u64())
-                })
-                .map(|(name, _)| name.clone());
-            return name.is_some_and(|name| groups.remove(&name).is_some());
-        }
-    }
-    false
+pub(super) fn trim_category(summary: &mut Value) -> bool {
+    summary["breakdown"]["categories"]
+        .as_array_mut()
+        .is_some_and(|categories| categories.len() > 1 && categories.pop().is_some())
 }
-
 pub(super) fn reduce_row(section: &str, row: &mut Value, level: usize) {
     if level == 0 {
         return;
     }
-    row["details_truncated"] = json!(true);
     match section {
         "findings" => {
             // The finding is still identified by its rule. Keep its aggregate loss
@@ -272,7 +205,7 @@ pub(super) fn reduce_row(section: &str, row: &mut Value, level: usize) {
                 "risk",
                 "count",
                 "total_allocated",
-                "total_reclaimable",
+                "reclaimable",
                 "allocated_delta",
                 "files_delta",
                 "old_allocated",
@@ -286,7 +219,6 @@ pub(super) fn reduce_row(section: &str, row: &mut Value, level: usize) {
                 "requires_review",
                 "blocked",
                 "incomplete",
-                "details_truncated",
             ],
         );
     }

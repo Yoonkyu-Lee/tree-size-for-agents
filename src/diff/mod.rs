@@ -12,6 +12,9 @@ pub struct Change {
     pub is_dir: bool,
     /// 고유 할당량의 변화. 하드링크를 추가한 것만으로는 0이다.
     pub allocated_delta: i64,
+    /// 이 행에 합친 파일 변화 개수. 개별 파일과 이동 행은 0이다.
+    /// 집계 행의 증감은 아래 파일 전부가 아닌 이 개수의 합이다.
+    pub rolled_up: u64,
     pub files_delta: i64,
     pub old_allocated: u64,
     pub new_allocated: u64,
@@ -65,7 +68,7 @@ pub struct Report {
     pub shrunk: Vec<Change>,
     /// 같은 볼륨 안에서 관측된 이동. grown/shrunk의 순증과 별도로 표시한다.
     pub moved: Vec<Change>,
-    /// 내지 않은 나머지의 개수와 증감 합.
+    /// 출력에서 생략한 증감의 개수와 합. scope 밖의 변화도 합에 포함한다.
     pub rest_count: u64,
     pub rest_delta: i64,
 }

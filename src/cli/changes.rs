@@ -1,13 +1,13 @@
 use serde_json::{json, Value};
 
-use crate::diff::{self, Change, Report, Summary};
+use crate::diff::{self, Change, Report};
 use crate::index::{flags, Index};
 use crate::job::{self, JobError, SnapshotInfo};
-use crate::query::presentation::{human, now, utc};
+use crate::query::presentation::{human, local_time, now, utc};
 
 use super::args::{Command, Options};
 use super::output::{Frame, Rows};
-use super::{job_error, query_cursor, refreshing, resolve_path, snapshot_json, Error};
+use super::{compact_snapshot, job_error, query_cursor, refreshing, resolve_path, Error};
 
 pub(super) fn catalog(volume: &str) -> Result<Vec<SnapshotInfo>, Error> {
     match job::snapshots(volume) {
@@ -18,12 +18,16 @@ pub(super) fn catalog(volume: &str) -> Result<Vec<SnapshotInfo>, Error> {
 }
 
 pub(super) fn catalog_json(snapshots: &[SnapshotInfo]) -> Value {
+    snapshot_choices(snapshots.iter())
+}
+
+fn snapshot_choices<'a>(snapshots: impl Iterator<Item = &'a SnapshotInfo>) -> Value {
     let reference = now();
     json!(snapshots
-        .iter()
         .map(|info| json!({
             "id": info.id,
             "observed_at": utc(info.observed_at),
+            "observed_local": (info.observed_at != 0).then(|| local_time(info.observed_at)).flatten(),
             "age_s": snapshot_age(info.observed_at, reference),
             "backend": info.backend,
             "stable_file_ids": info.stable_file_ids,
@@ -40,15 +44,20 @@ pub(super) fn execute(
     options: &Options,
     volume: &str,
     evidence_id: Option<&str>,
+    evidence_volume_guid: &mut String,
 ) -> Result<Vec<u8>, Error> {
     let Command::Diff { from, to, .. } = &options.command else {
         unreachable!("diff dispatch");
     };
     let snapshots = catalog(volume)?;
-    let baseline =
-        select(&snapshots, from, true).ok_or_else(|| no_baseline(volume, from, &snapshots))?;
     let comparison =
         select(&snapshots, to, false).ok_or_else(|| no_baseline(volume, to, &snapshots))?;
+    let baseline = if from == "auto" {
+        automatic_baseline(&snapshots, comparison)
+    } else {
+        select(&snapshots, from, true)
+    }
+    .ok_or_else(|| no_baseline(volume, from, &snapshots))?;
     let open = |info: &SnapshotInfo| match job::open(volume, &info.id) {
         Ok(index) => Ok(index),
         Err(JobError::NoSnapshot(_)) => Err(no_baseline(volume, &info.id, &catalog(volume)?)),
@@ -56,6 +65,9 @@ pub(super) fn execute(
     };
     let old = open(baseline)?;
     let new = open(comparison)?;
+    if evidence_id.is_some() {
+        evidence_volume_guid.clone_from(&new.meta().volume_guid);
+    }
     let status = job::status(volume).map_err(|error| job_error(error, volume, false))?;
     let is_refreshing =
         status.latest_snapshot_id.as_deref() == Some(&comparison.id) && refreshing(&status.phase);
@@ -65,7 +77,31 @@ pub(super) fn execute(
         options,
         is_refreshing,
         evidence_id,
+        &snapshots,
     )
+}
+
+fn automatic_baseline<'a>(
+    snapshots: &'a [SnapshotInfo],
+    comparison: &SnapshotInfo,
+) -> Option<&'a SnapshotInfo> {
+    const HOUR: i64 = 3600;
+    let previous = snapshots
+        .iter()
+        .skip_while(|info| info.id != comparison.id)
+        .skip(1);
+    let stable = previous.clone().any(|info| info.stable_file_ids);
+    let candidates = previous.filter(|info| !stable || info.stable_file_ids);
+    candidates
+        .clone()
+        .filter_map(|info| {
+            let interval = comparison.observed_at.saturating_sub(info.observed_at);
+            (info.observed_at != 0 && (12 * HOUR..=36 * HOUR).contains(&interval))
+                .then_some((interval.abs_diff(24 * HOUR), info))
+        })
+        .min_by_key(|(distance, _)| *distance)
+        .map(|(_, info)| info)
+        .or_else(|| candidates.last())
 }
 
 fn select<'a>(
@@ -107,7 +143,11 @@ fn no_baseline(volume: &str, selector: &str, snapshots: &[SnapshotInfo]) -> Erro
     };
     Error::new(
         "NO_BASELINE",
-        format!("No retained snapshot matches {selector} on {volume}."),
+        if selector == "auto" {
+            format!("No earlier retained baseline is available on {volume}.")
+        } else {
+            format!("No retained snapshot matches {selector} on {volume}.")
+        },
         format!("Retained snapshots: {available}. Select a retained pair, or run tsa scan {volume} and wait for the next snapshot."),
     )
 }
@@ -118,9 +158,13 @@ pub(super) fn report_page(
     options: &Options,
     is_refreshing: bool,
     evidence_id: Option<&str>,
+    snapshots: &[SnapshotInfo],
 ) -> Result<Vec<u8>, Error> {
     let Command::Diff {
-        min_delta, limit, ..
+        ref from,
+        min_delta,
+        limit,
+        ..
     } = options.command
     else {
         return Err(Error::bad("A diff query is required."));
@@ -186,15 +230,27 @@ pub(super) fn report_page(
         "moved": [],
     });
     if cursor.offset == 0 {
-        data["summary"] = summary_json(&report.summary);
-        data["note"] = json!("Only retained snapshots can be compared.");
+        data["summary"] = summary_json(&report);
+        if from == "auto" {
+            let interval = data["summary"]["interval_s"].as_i64().unwrap_or_default();
+            data["summary"]["baseline_selection"] =
+                json!(if (43_200..=129_600).contains(&interval) {
+                    "Auto selected the comparable baseline closest to 24 hours."
+                } else {
+                    "Auto selected the oldest available comparable baseline."
+                });
+        }
+        data["summary"]["available_baselines"] =
+            snapshot_choices(snapshots.iter().filter(|info| {
+                info.id != old.meta().snapshot_id && info.id != new.meta().snapshot_id
+            }));
     }
     if incomplete {
         data["incomplete"] = json!(true);
     }
     let rows = ChangeRows::new(&report);
     Frame {
-        snapshot: snapshot_json(new, is_refreshing),
+        snapshot: compact_snapshot(new, is_refreshing),
         data,
         max_bytes: options.max_bytes,
         pretty: options.pretty,
@@ -286,7 +342,7 @@ mod tests {
         let mut seen = Vec::new();
         loop {
             let bytes =
-                report_page(&older, &newer, &request, false, Some("ev-0123456789")).unwrap();
+                report_page(&older, &newer, &request, false, Some("ev-0123456789"), &[]).unwrap();
             assert!(bytes.len() <= 1024);
             let page: Value = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(page["evidence_id"], "ev-0123456789");
@@ -297,18 +353,18 @@ mod tests {
                 assert_eq!(old_age - new_age, 300);
                 assert_eq!(page["data"]["summary"]["free_delta"], -4096);
                 assert_eq!(page["data"]["summary"]["observed_allocated_delta"], 4096);
-                assert_eq!(page["data"]["summary"]["moved_bytes"], 8192);
+                assert_eq!(page["data"]["summary"]["moves"]["count"], 1);
             }
             for section in ["grown", "shrunk", "moved"] {
                 for item in page["data"][section].as_array().unwrap() {
                     seen.push((section, item.clone()));
                 }
             }
-            if let Some(cursor) = page["next_cursor"].as_str() {
+            if let Some(cursor) = page["page"]["next_cursor"].as_str() {
                 assert_ne!(request.cursor.as_deref(), Some(cursor));
                 request.cursor = Some(cursor.to_owned());
                 let wrong_baseline =
-                    report_page(&newer, &newer, &request, false, None).unwrap_err();
+                    report_page(&newer, &newer, &request, false, None, &[]).unwrap_err();
                 assert_eq!(wrong_baseline.code, "CURSOR_STALE");
             } else {
                 assert_eq!(page["rest"]["allocated_delta"], 0);
@@ -327,11 +383,31 @@ mod tests {
     }
 
     #[test]
+    fn serialized_roll_ups_include_the_number_of_file_changes() {
+        let old = fixture("older", false);
+        let new = fixture("newer", true);
+        let mut report = diff::compare(
+            &old,
+            &new,
+            &diff::Options {
+                scope: None,
+                min_delta: 0,
+                limit: 15,
+            },
+        )
+        .unwrap();
+        report.grown[0].rolled_up = 3;
+        let rows = ChangeRows::new(&report);
+        assert_eq!(rows.row(0, 0).1["rolled_up"], 3);
+        assert!(rows.row(1, 0).1.get("rolled_up").is_none());
+    }
+
+    #[test]
     fn selected_path_can_exist_only_in_the_baseline() {
         let old = fixture("older", false);
         let new = fixture("newer", true);
         let request = options(&["diff", "C:/original.dat", "--min-delta", "0"]);
-        let bytes = report_page(&old, &new, &request, false, None).unwrap();
+        let bytes = report_page(&old, &new, &request, false, None, &[]).unwrap();
         let page: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(page["data"]["path"], "C:\\original.dat");
         assert_eq!(page["data"]["summary"]["scope_allocated_delta"], -8192);
@@ -343,11 +419,68 @@ mod tests {
         let unstable = fixture_with_ids("unstable", true, false);
         let request = options(&["diff", "C:/"]);
         for (old, new) in [(&stable, &unstable), (&unstable, &stable)] {
-            let error = report_page(old, new, &request, false, None).unwrap_err();
+            let error = report_page(old, new, &request, false, None, &[]).unwrap_err();
             assert_eq!(error.code, "UNSTABLE_BASELINE");
             assert!(error.hint.contains("two snapshots"));
             assert!(error.hint.contains("tsa scan C: --backend mft"));
         }
+    }
+
+    #[test]
+    fn automatic_diff_prefers_daily_distance_then_oldest_earlier_baseline() {
+        let latest_time = 1_797_000_000;
+        let row = |id: &str, offset: i64, stable| SnapshotInfo {
+            id: id.to_owned(),
+            observed_at: latest_time - offset,
+            backend: "mft".to_owned(),
+            stable_file_ids: stable,
+            roles: Vec::new(),
+        };
+        let snapshots = [
+            row("latest", 0, true),
+            row("recent", 15, true),
+            row("unstable-exact", 86_400, false),
+            row("daily", 90_000, true),
+            row("oldest", 3 * 86_400, true),
+        ];
+        assert_eq!(
+            automatic_baseline(&snapshots, &snapshots[0]).unwrap().id,
+            "daily"
+        );
+        assert_eq!(
+            automatic_baseline(&snapshots, &snapshots[3]).unwrap().id,
+            "oldest"
+        );
+        assert!(automatic_baseline(&snapshots, &snapshots[4]).is_none());
+
+        let no_daily = [
+            row("latest", 0, true),
+            row("previous", 15, true),
+            row("earlier", 3600, true),
+        ];
+        assert_eq!(
+            automatic_baseline(&no_daily, &no_daily[0]).unwrap().id,
+            "earlier"
+        );
+    }
+
+    #[test]
+    fn short_diff_notes_the_interval_and_omits_empty_moves_from_summary() {
+        let old = fixture("older", false);
+        let report = diff::compare(
+            &old,
+            &old,
+            &diff::Options {
+                scope: None,
+                min_delta: 100,
+                limit: 10,
+            },
+        )
+        .unwrap();
+        let summary = summary_json(&report);
+        assert!(summary["note"].as_str().unwrap().contains("five minutes"));
+        assert!(summary.get("moved_bytes").is_none());
+        assert!(summary.get("moves").is_none());
     }
 
     #[test]
@@ -404,8 +537,12 @@ fn size_fields(value: &mut Value, field: &str, bytes: Option<i64>) {
     value[format!("{field}_h")] = json!(bytes.map(signed_human));
 }
 
-fn summary_json(summary: &Summary) -> Value {
+fn summary_json(report: &Report) -> Value {
+    let summary = &report.summary;
     let reference = now();
+    let interval = summary
+        .new_observed_at
+        .saturating_sub(summary.old_observed_at);
     let mut value = json!({
         "old_snapshot_id": summary.old_snapshot_id,
         "new_snapshot_id": summary.new_snapshot_id,
@@ -413,10 +550,19 @@ fn summary_json(summary: &Summary) -> Value {
         "new_observed_at": utc(summary.new_observed_at),
         "old_age_s": snapshot_age(summary.old_observed_at, reference),
         "new_age_s": snapshot_age(summary.new_observed_at, reference),
-        "interval_s": summary.new_observed_at.saturating_sub(summary.old_observed_at),
-        "moved_bytes": summary.moved_bytes,
-        "moved_bytes_h": human(summary.moved_bytes),
+        "interval_s": interval,
     });
+    if interval.unsigned_abs() < 300 {
+        value["note"] = json!("These snapshots are less than five minutes apart. Choose an older retained baseline for a longer view.");
+    }
+    if !report.moved.is_empty() {
+        value["moves"] = json!({
+            "count": report.moved.len(),
+            "examples": report.moved.iter().take(2).map(|movement| json!({
+                "from": movement.moved_from, "to": movement.moved_to,
+            })).collect::<Vec<_>>(),
+        });
+    }
     for (field, bytes) in [
         ("free_delta", Some(summary.free_delta)),
         (
@@ -507,6 +653,9 @@ impl Rows for ChangeRows<'_> {
             "incomplete": change.incomplete,
         });
         size_fields(&mut item, "allocated_delta", Some(change.allocated_delta));
+        if change.rolled_up != 0 {
+            item["rolled_up"] = json!(change.rolled_up);
+        }
         if let Some(from) = &change.moved_from {
             item["moved_from"] = json!(from);
         }

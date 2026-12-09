@@ -159,7 +159,7 @@ fn adding_an_alias_changes_the_folder_stat_but_never_the_volume_total() {
 }
 
 #[test]
-fn replacement_uses_the_net_delta_and_flags_incomplete_evidence() {
+fn replacement_keeps_file_identities_separate_and_flags_incomplete_evidence() {
     let mut old = Fixture::new("old", 42, None);
     let a = old.add(0, "a", 2, Kind::Dir, 0, flags::INCOMPLETE, 1);
     old.add(a, "payload", 4, Kind::File, 8, flags::INCOMPLETE, 1);
@@ -170,11 +170,90 @@ fn replacement_uses_the_net_delta_and_flags_incomplete_evidence() {
     assert_eq!(report.grown.len(), 1);
     let change = &report.grown[0];
     assert_eq!(change.path, r"C:\a\payload");
-    assert_eq!((change.allocated_delta, change.files_delta), (12, 0));
-    assert_eq!((change.old_allocated, change.new_allocated), (8, 20));
-    assert!(change.incomplete && change.existed_before && change.exists_now);
+    assert_eq!((change.allocated_delta, change.files_delta), (20, 1));
+    assert_eq!((change.old_allocated, change.new_allocated), (0, 20));
+    assert!(change.incomplete && !change.existed_before && change.exists_now);
+    assert_eq!(report.shrunk[0].allocated_delta, -8);
+    assert!(report.shrunk[0].existed_before && !report.shrunk[0].exists_now);
     assert_eq!(report.summary.observed_allocated_delta, 12);
     assert_eq!(report.summary.unexplained_delta, 15);
+}
+
+fn assert_conserved(report: &tsa::diff::Report) {
+    let visible = report
+        .grown
+        .iter()
+        .chain(&report.shrunk)
+        .chain(&report.moved)
+        .map(|row| row.allocated_delta)
+        .sum::<i64>();
+    assert_eq!(
+        visible + report.rest_delta,
+        report.summary.observed_allocated_delta
+    );
+}
+
+#[test]
+fn file_replaced_by_directory_keeps_the_deleted_file_and_conserves_the_total() {
+    let mut old = Fixture::new("old", 42, None);
+    old.file(0, "x", 2, 2 * GIB);
+    let mut new = Fixture::new("new", 42, None);
+    let folder = new.dir(0, "x", 3);
+    new.file(folder, "y", 4, GIB);
+    let (old, new) = (old.finish(), new.finish());
+    let report = compare(&old, &new, &options()).unwrap();
+    assert_eq!(report.grown[0].path, r"C:\x\y");
+    let removed = &report.shrunk[0];
+    assert_eq!(removed.path, r"C:\x");
+    assert!(!removed.is_dir && removed.existed_before && !removed.exists_now);
+    assert_eq!(removed.old_allocated, 2 * GIB);
+    assert_eq!(report.summary.observed_allocated_delta, -(GIB as i64));
+    assert_conserved(&report);
+    for query in [
+        Options {
+            limit: 0,
+            ..options()
+        },
+        Options {
+            min_delta: 2 * GIB,
+            ..options()
+        },
+        Options {
+            scope: Some("C:/x/y"),
+            ..options()
+        },
+    ] {
+        assert_conserved(&compare(&old, &new, &query).unwrap());
+    }
+    assert_conserved(&compare(&new, &old, &options()).unwrap());
+}
+
+#[test]
+fn a_move_of_a_scope_ancestor_is_visible_from_either_endpoint() {
+    let snapshot = |id, path| {
+        let mut snapshot = Fixture::new(id, 42, None);
+        let top = snapshot.dir(0, path, 2);
+        let sub = snapshot.dir(top, "sub", 3);
+        snapshot.file(sub, "payload", 4, GIB);
+        snapshot.finish()
+    };
+    let (old, new) = (snapshot("old", "A"), snapshot("new", "B"));
+    for (scope, expected) in [("C:/A/sub", -(GIB as i64)), ("C:/B/sub", GIB as i64)] {
+        let report = compare(
+            &old,
+            &new,
+            &Options {
+                scope: Some(scope),
+                ..options()
+            },
+        )
+        .unwrap();
+        assert_eq!(report.summary.scope_allocated_delta, Some(expected));
+        assert_eq!(report.moved.len(), 1);
+        assert_eq!(report.moved[0].moved_from.as_deref(), Some(r"C:\A"));
+        assert_eq!(report.moved[0].moved_to.as_deref(), Some(r"C:\B"));
+        assert_conserved(&report);
+    }
 }
 
 #[test]
@@ -232,6 +311,172 @@ fn output_limits_count_the_omitted_disjoint_changes() {
     .unwrap();
     assert_eq!(report.grown[0].path, r"C:\large");
     assert_eq!((report.rest_count, report.rest_delta), (1, 18));
+}
+
+#[test]
+fn subthreshold_changes_roll_up_to_the_nearest_directory_by_sign() {
+    let mut old = Fixture::new("old", 90, None);
+    let workspace = old.dir(0, "work", 2);
+    let cache = old.dir(workspace, "cache", 3);
+    old.file(cache, "old-large", 7, 72);
+    old.file(cache, "old-small", 8, 38);
+
+    let mut new = Fixture::new("new", 90, None);
+    let workspace = new.dir(0, "work", 2);
+    let cache = new.dir(workspace, "cache", 3);
+    new.file(cache, "new-large", 4, 85);
+    new.file(cache, "new-small", 5, 45);
+    new.file(cache, "shown-directly", 6, 101);
+    new.file(workspace, "loose", 9, 7);
+
+    let old = old.finish();
+    let new = new.finish();
+    let report = compare(
+        &old,
+        &new,
+        &Options {
+            min_delta: 100,
+            ..options()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        report
+            .grown
+            .iter()
+            .map(|row| (&*row.path, row.allocated_delta, row.rolled_up))
+            .collect::<Vec<_>>(),
+        [
+            (r"C:\work\cache", 130, 2),
+            (r"C:\work\cache\shown-directly", 101, 0)
+        ]
+    );
+    assert_eq!(report.shrunk[0].path, r"C:\work\cache");
+    assert_eq!(
+        (report.shrunk[0].allocated_delta, report.shrunk[0].rolled_up),
+        (-110, 2)
+    );
+    assert_eq!((report.rest_count, report.rest_delta), (1, 7));
+    assert_conserved(&report);
+    let scoped = compare(
+        &old,
+        &new,
+        &Options {
+            scope: Some(r"C:\work\cache"),
+            min_delta: 100,
+            limit: 1,
+        },
+    )
+    .unwrap();
+    assert_eq!(scoped.grown[0].path, r"C:\work\cache");
+    assert_eq!(scoped.rest_delta, 108);
+    assert_conserved(&scoped);
+}
+
+#[test]
+fn small_changes_can_roll_up_to_the_volume_root_or_remain_below_the_threshold() {
+    let old = Fixture::new("old", 90, None).finish();
+    let mut new = Fixture::new("new", 90, None);
+    let a = new.dir(0, "a", 2);
+    let b = new.dir(0, "b", 3);
+    new.file(a, "payload", 4, 60);
+    new.file(b, "payload", 5, 40);
+    let new = new.finish();
+    let report = compare(
+        &old,
+        &new,
+        &Options {
+            min_delta: 100,
+            ..options()
+        },
+    )
+    .unwrap();
+    assert_eq!(report.grown[0].path, "C:\\");
+    assert_eq!(report.grown[0].rolled_up, 2);
+    assert_eq!(report.rest_delta, 0);
+    assert_conserved(&report);
+    let report = compare(
+        &old,
+        &new,
+        &Options {
+            min_delta: 101,
+            ..options()
+        },
+    )
+    .unwrap();
+    assert!(report.grown.is_empty());
+    assert_eq!((report.rest_count, report.rest_delta), (2, 100));
+    assert_conserved(&report);
+}
+
+#[test]
+fn a_qualifying_roll_up_can_absorb_small_changes_at_its_nearest_shared_parent() {
+    let mut old = Fixture::new("old", 90, None);
+    old.file(0, "removed", 2, 150);
+    let mut new = Fixture::new("new", 90, None);
+    let work = new.dir(0, "work", 3);
+    let cache = new.dir(work, "cache", 4);
+    new.file(cache, "medium", 5, 75);
+    new.file(cache, "small", 6, 45);
+    new.file(work, "loose", 7, 19);
+    new.file(0, "direct", 8, 101);
+    let report = compare(
+        &old.finish(),
+        &new.finish(),
+        &Options {
+            min_delta: 100,
+            ..options()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        (report.summary.observed_allocated_delta, report.rest_delta),
+        (90, 0)
+    );
+    assert_eq!(report.grown[0].path, r"C:\work");
+    assert_eq!(
+        (report.grown[0].allocated_delta, report.grown[0].rolled_up),
+        (139, 3)
+    );
+    assert_eq!(
+        (report.grown[1].allocated_delta, report.grown[1].rolled_up),
+        (101, 0)
+    );
+    assert_conserved(&report);
+}
+
+#[test]
+fn zero_net_change_can_require_roll_ups_in_both_directions() {
+    let mut old = Fixture::new("old", 90, None);
+    let gone = old.dir(0, "gone", 2);
+    old.file(gone, "one", 3, 63);
+    old.file(gone, "two", 4, 62);
+    old.file(0, "loose-old", 5, 50);
+    let mut new = Fixture::new("new", 90, None);
+    let added = new.dir(0, "added", 6);
+    new.file(added, "one", 7, 54);
+    new.file(added, "two", 8, 61);
+    new.file(0, "loose-new", 9, 60);
+    let report = compare(
+        &old.finish(),
+        &new.finish(),
+        &Options {
+            min_delta: 100,
+            ..options()
+        },
+    )
+    .unwrap();
+    assert_eq!(report.summary.observed_allocated_delta, 0);
+    assert_eq!(report.rest_delta, 0);
+    assert_eq!(
+        (report.grown[0].allocated_delta, report.grown[0].rolled_up),
+        (175, 3)
+    );
+    assert_eq!(
+        (report.shrunk[0].allocated_delta, report.shrunk[0].rolled_up),
+        (-175, 3)
+    );
+    assert_conserved(&report);
 }
 
 #[test]

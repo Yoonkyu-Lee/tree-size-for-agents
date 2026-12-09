@@ -74,7 +74,12 @@ pub(super) fn serve(options: Options) -> io::Result<i32> {
         Err(error) if handshake.is_some() => {
             announce(
                 handshake,
-                Reply::error(500, "INTERNAL", &error.to_string()).body,
+                Reply::error(
+                    super::HttpStatus::InternalServerError,
+                    "INTERNAL",
+                    &error.to_string(),
+                )
+                .body,
             )?;
             Ok(1)
         }

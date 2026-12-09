@@ -295,14 +295,19 @@ pub fn parse(args: &[String]) -> Result<Options, Error> {
                 return Err(Error::bad("The target must differ from the source."));
             }
             let only = section(named.remove("--only"), true)?;
-            let item = named.remove("--item").map(|id| {
-                if id.len() != 16 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-                    return Err(Error::bad("--item expects a placement item ID."));
-                }
-                Ok(id.to_ascii_lowercase())
-            }).transpose()?;
+            let item = named
+                .remove("--item")
+                .map(|id| {
+                    if id.len() != 16 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                        return Err(Error::bad("--item expects a placement item ID."));
+                    }
+                    Ok(id.to_ascii_lowercase())
+                })
+                .transpose()?;
             if item.is_some() && (only.is_some() || cursor.is_some()) {
-                return Err(Error::bad("--item cannot be combined with --only or --cursor."));
+                return Err(Error::bad(
+                    "--item cannot be combined with --only or --cursor.",
+                ));
             }
             Command::Placement {
                 min_size: size(named.remove("--min-size").unwrap_or("1GB"))?,
@@ -312,7 +317,7 @@ pub fn parse(args: &[String]) -> Result<Options, Error> {
             }
         }
         "diff" => Command::Diff {
-            from: named.remove("--from").unwrap_or("previous").to_owned(),
+            from: named.remove("--from").unwrap_or("auto").to_owned(),
             to: named.remove("--to").unwrap_or("latest").to_owned(),
             min_delta: size(named.remove("--min-delta").unwrap_or("100MB"))?,
             limit: limit(named.remove("-n"), 15)?,

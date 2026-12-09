@@ -36,6 +36,10 @@ pub(super) fn excluded(entry: &Entry, response: &Value, exclude: &[String]) -> b
     excluded_arg
         || volume(&response["snapshot"]["volume"]).is_some_and(excluded)
         || volume(&response["data"]["volume"]).is_some_and(excluded)
+        || response["data"]["path"]
+            .as_str()
+            .and_then(path_volume)
+            .is_some_and(excluded)
         || (drive_results
             && array(&response["data"]["items"])
                 .any(|row| volume(&row["letter"]).is_some_and(excluded)))
@@ -76,8 +80,9 @@ fn current(
     response: &Value,
     resolve: impl Fn(Option<char>, &str) -> Option<Mounted>,
 ) -> Current {
-    let source_letter =
-        volume(&response["snapshot"]["volume"]).or_else(|| volume(&response["data"]["volume"]));
+    let source_letter = volume(&response["snapshot"]["volume"])
+        .or_else(|| volume(&response["data"]["volume"]))
+        .or_else(|| response["data"]["path"].as_str().and_then(path_volume));
     let source_guid = entry.volume_guid.as_str();
     let source = if source_letter.is_some() || !source_guid.is_empty() {
         resolve(source_letter, source_guid)
@@ -181,6 +186,7 @@ fn targets(response: &Value) -> impl Iterator<Item = &Value> {
                 .into_iter()
                 .chain(array(&item["alternatives"]).map(|option| &option["target"]))
         })
+        .chain(array(&response["target_candidates"]))
         .chain(array(&data["target_candidates"]))
 }
 

@@ -16,7 +16,8 @@ impl Cursor {
     }
 
     pub fn decode(token: &str) -> Result<Self, Error> {
-        let invalid = || Error::bad("Invalid cursor. Copy next_cursor from a successful page.");
+        let invalid =
+            || Error::bad("Invalid cursor. Copy page.next_cursor from a successful page.");
         let mut parts = token.rsplitn(3, '.');
         let offset = parts
             .next()
@@ -166,6 +167,15 @@ impl Page<'_> {
                 .expect("declared result section")
                 .push(row.clone());
         }
+        let summary_view = self
+            .fields
+            .get("view")
+            .is_some_and(|view| view == "summary");
+        if summary_view {
+            data.as_object_mut()
+                .unwrap()
+                .retain(|_, value| !value.as_array().is_some_and(Vec::is_empty));
+        }
         let next = self.start + count;
         let omitted_allocated =
             self.remaining_allocated - count.checked_sub(1).map_or(0, |last| self.cached[last].2);
@@ -178,28 +188,56 @@ impl Page<'_> {
         if self.budget_level != 0 {
             budget::reduce_rest(&mut rest);
         }
-        let mut value = json!({
-            "ok": true,
-            "snapshot": self.frame.snapshot,
-            "data": data,
-            "rest": rest,
-            "truncated": next < self.end,
-            "evidence_id": self.frame.evidence_id,
-        });
+        let mut value = json!({"ok": true});
+        if summary_view {
+            value["view"] = json!("summary");
+            if self.budget_level <= 1 {
+                value["next"] = self.fields["next"].clone();
+            } else if self.fields["next"][0].is_object() {
+                value["next"] = json!([self.fields["next"][0]]);
+            }
+        }
+        value["snapshot"] = self.frame.snapshot.clone();
+        value["data"] = data;
+        value["rest"] = rest;
+        value["evidence_id"] = json!(self.frame.evidence_id);
         if self.budget_level == 0 {
-            value.as_object_mut().unwrap().extend(self.fields.clone());
+            value.as_object_mut().unwrap().extend(
+                self.fields
+                    .iter()
+                    .filter(|(key, _)| !matches!(key.as_str(), "view" | "next"))
+                    .map(|(key, value)| (key.clone(), value.clone())),
+            );
+        }
+        let items_left = self.end - next;
+        let shortened = self.budget_level != 0 || self.compact;
+        let mut page = json!({
+            "truncated": items_left != 0 || shortened,
+            "items_left": items_left,
+            "pages_left": 0,
+        });
+        if shortened {
+            page["details_omitted"] = json!(true);
+        }
+        if summary_view {
+            if let Some((_, section)) = self.fields["next"][0]["command"]
+                .as_str()
+                .and_then(|command| command.rsplit_once(" --only "))
+            {
+                page["shortcut"] = json!(format!("--only {section}"));
+            }
         }
         if next < self.end {
             self.cursor.offset = next + usize::from(self.summary_paging);
-            value["next_cursor"] = json!(self.cursor.encode());
-            value["remaining_count"] = json!(self.end - next);
+            page["next_cursor"] = json!(self.cursor.encode());
             let rows_per_page = if count == 0 {
                 self.estimate_rows()
             } else {
                 count
             };
-            value["pages_left"] = json!((self.end - next).div_ceil(rows_per_page));
+            page["pages_left"] = json!(items_left.div_ceil(rows_per_page));
         }
+        value["page"] = page;
         value
     }
 
@@ -224,6 +262,13 @@ impl Page<'_> {
     }
 
     fn best(mut self) -> Result<Vec<u8>, Error> {
+        if self
+            .fields
+            .get("view")
+            .is_some_and(|view| view == "summary")
+        {
+            return self.best_small(0);
+        }
         let min_rows = usize::from(self.start < self.end);
         let limit = self.frame.max_bytes;
         let mut best = serialize(&self.render(min_rows), false)?;
@@ -278,9 +323,6 @@ impl Page<'_> {
     fn best_small(mut self, min_rows: usize) -> Result<Vec<u8>, Error> {
         let has_summary = self.frame.data.get("summary").is_some();
         let count = if has_summary { 0 } else { min_rows };
-        if has_summary && min_rows != 0 {
-            self.frame.data["summary_only"] = json!(true);
-        }
         for level in 0..=3 {
             self.budget_level = level;
             if level != 0 {
@@ -288,8 +330,14 @@ impl Page<'_> {
                 self.cached.clear();
             }
             loop {
-                let page = self.render(count);
-                let bytes = serialize(&page, false)?;
+                let mut page = self.render(count);
+                let mut bytes = serialize(&page, false)?;
+                if bytes.len() > self.frame.max_bytes
+                    && level == 3
+                    && page.as_object_mut().unwrap().remove("next").is_some()
+                {
+                    bytes = serialize(&page, false)?;
+                }
                 if bytes.len() <= self.frame.max_bytes {
                     return if self.frame.pretty {
                         serialize(&page, true)
@@ -298,8 +346,8 @@ impl Page<'_> {
                     };
                 }
                 if !has_summary
-                    || level < 2
-                    || !budget::trim_category(&mut self.frame.data["summary"], level == 2)
+                    || level != 1
+                    || !budget::trim_category(&mut self.frame.data["summary"])
                 {
                     break;
                 }

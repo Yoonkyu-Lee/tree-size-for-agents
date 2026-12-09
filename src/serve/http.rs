@@ -23,7 +23,11 @@ pub(super) fn read(stream: &mut TcpStream) -> Result<Vec<u8>, Reply> {
     while bytes.len() < MAX_REQUEST {
         let window = deadline.saturating_duration_since(Instant::now());
         if window.is_zero() || stream.set_read_timeout(Some(window)).is_err() {
-            return Err(Reply::error(408, "BAD_ARGS", "HTTP request timed out."));
+            return Err(Reply::error(
+                Status::RequestTimeout,
+                "BAD_ARGS",
+                "HTTP request timed out.",
+            ));
         }
         let size = buffer.len().min(MAX_REQUEST - bytes.len());
         let size = match stream.read(&mut buffer[..size]) {
@@ -35,7 +39,11 @@ pub(super) fn read(stream: &mut TcpStream) -> Result<Vec<u8>, Reply> {
                     io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
                 ) =>
             {
-                return Err(Reply::error(408, "BAD_ARGS", "HTTP request timed out."));
+                return Err(Reply::error(
+                    Status::RequestTimeout,
+                    "BAD_ARGS",
+                    "HTTP request timed out.",
+                ));
             }
             Err(_) => return Err(Reply::bad("Unable to read HTTP request.")),
         };
@@ -50,7 +58,7 @@ pub(super) fn read(stream: &mut TcpStream) -> Result<Vec<u8>, Reply> {
         }
     }
     Err(Reply::error(
-        431,
+        Status::RequestHeaderFieldsTooLarge,
         "BAD_ARGS",
         "HTTP request headers are too large.",
     ))
@@ -123,7 +131,7 @@ impl<'a> Request<'a> {
     pub(super) fn authorize(&self, port: u16, token: &str) -> Result<(), Reply> {
         if self.host != format!("127.0.0.1:{port}") && self.host != format!("localhost:{port}") {
             return Err(Reply::error(
-                403,
+                Status::Forbidden,
                 "FORBIDDEN",
                 "Host must match the loopback server.",
             ));
@@ -133,14 +141,14 @@ impl<'a> Request<'a> {
             .is_some_and(|origin| origin != format!("http://{}", self.host))
         {
             return Err(Reply::error(
-                403,
+                Status::Forbidden,
                 "FORBIDDEN",
                 "Origin must match the loopback server.",
             ));
         }
         if self.method != "GET" {
             return Err(Reply::error(
-                405,
+                Status::MethodNotAllowed,
                 "METHOD_NOT_ALLOWED",
                 "Only GET is supported.",
             ));
@@ -154,7 +162,7 @@ impl<'a> Request<'a> {
                 .and_then(|value| value.strip_prefix("Bearer "));
             if !candidate.is_some_and(|candidate| equal(candidate.as_bytes(), token.as_bytes())) {
                 return Err(Reply::error(
-                    401,
+                    Status::Unauthorized,
                     "UNAUTHORIZED",
                     "Supply the server's bearer token.",
                 ));
@@ -180,18 +188,49 @@ fn equal(left: &[u8], right: &[u8]) -> bool {
 }
 
 #[derive(Debug)]
+pub(super) enum Status {
+    Ok,
+    BadRequest,
+    Unauthorized,
+    Forbidden,
+    NotFound,
+    MethodNotAllowed,
+    RequestTimeout,
+    Conflict,
+    RequestHeaderFieldsTooLarge,
+    InternalServerError,
+}
+
+impl Status {
+    fn line(&self) -> &'static str {
+        match self {
+            Self::Ok => "200 OK",
+            Self::BadRequest => "400 Bad Request",
+            Self::Unauthorized => "401 Unauthorized",
+            Self::Forbidden => "403 Forbidden",
+            Self::NotFound => "404 Not Found",
+            Self::MethodNotAllowed => "405 Method Not Allowed",
+            Self::RequestTimeout => "408 Request Timeout",
+            Self::Conflict => "409 Conflict",
+            Self::RequestHeaderFieldsTooLarge => "431 Request Header Fields Too Large",
+            Self::InternalServerError => "500 Internal Server Error",
+        }
+    }
+}
+
+#[derive(Debug)]
 pub(super) struct Reply {
-    pub status: u16,
+    pub status: Status,
     pub content_type: &'static str,
     pub body: Vec<u8>,
 }
 
 impl Reply {
-    pub(super) fn json(status: u16, value: Value) -> Self {
+    pub(super) fn json(status: Status, value: Value) -> Self {
         Self::encoded(status, value.to_string().into_bytes())
     }
 
-    pub(super) fn encoded(status: u16, body: Vec<u8>) -> Self {
+    pub(super) fn encoded(status: Status, body: Vec<u8>) -> Self {
         Self {
             status,
             content_type: "application/json; charset=utf-8",
@@ -200,14 +239,14 @@ impl Reply {
     }
 
     pub(super) fn ok(data: Value) -> Self {
-        Self::json(200, json!({"ok": true, "data": data}))
+        Self::json(Status::Ok, json!({"ok": true, "data": data}))
     }
 
     pub(super) fn bad(message: &str) -> Self {
-        Self::error(400, "BAD_ARGS", message)
+        Self::error(Status::BadRequest, "BAD_ARGS", message)
     }
 
-    pub(super) fn error(status: u16, code: &str, message: &str) -> Self {
+    pub(super) fn error(status: Status, code: &str, message: &str) -> Self {
         Self::json(
             status,
             json!({
@@ -218,21 +257,10 @@ impl Reply {
     }
 
     pub(super) fn write(self, stream: &mut TcpStream) -> io::Result<()> {
-        let status = match self.status {
-            200 => "200 OK",
-            400 => "400 Bad Request",
-            401 => "401 Unauthorized",
-            403 => "403 Forbidden",
-            404 => "404 Not Found",
-            405 => "405 Method Not Allowed",
-            408 => "408 Request Timeout",
-            431 => "431 Request Header Fields Too Large",
-            503 => "503 Service Unavailable",
-            _ => "500 Internal Server Error",
-        };
+        let status = self.status.line();
         let extra = match self.status {
-            401 => "WWW-Authenticate: Bearer\r\n",
-            405 => "Allow: GET\r\n",
+            Status::Unauthorized => "WWW-Authenticate: Bearer\r\n",
+            Status::MethodNotAllowed => "Allow: GET\r\n",
             _ => "",
         };
         stream.set_write_timeout(Some(Duration::from_secs(2)))?;
@@ -243,5 +271,24 @@ impl Reply {
             self.body.len(),
         )?;
         stream.write_all(&self.body)
+    }
+}
+
+#[test]
+fn every_response_status_has_its_wire_status_code() {
+    use Status::*;
+    for (status, expected) in [
+        (Ok, "200"),
+        (BadRequest, "400"),
+        (Unauthorized, "401"),
+        (Forbidden, "403"),
+        (NotFound, "404"),
+        (MethodNotAllowed, "405"),
+        (RequestTimeout, "408"),
+        (Conflict, "409"),
+        (RequestHeaderFieldsTooLarge, "431"),
+        (InternalServerError, "500"),
+    ] {
+        assert_eq!(status.line().split_once(' ').unwrap().0, expected);
     }
 }

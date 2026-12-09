@@ -88,6 +88,23 @@ impl Journal {
             .ok_or_else(|| io::Error::other("journal sequence exhausted"))?;
         let pending = self.path.join(PENDING);
         remove(&pending)?;
+        let publish = (|| {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&pending)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(
+                &pending,
+                self.path.join(format!("{sequence:020}-{}.json", entry.id)),
+            )
+        })();
+        if let Err(error) = publish {
+            let _ = remove(&pending);
+            return Err(error);
+        }
         let mut total = items
             .iter()
             .fold(size, |sum, item| sum.saturating_add(item.bytes));
@@ -100,17 +117,7 @@ impl Journal {
             total -= item.bytes;
             remaining -= 1;
         }
-        {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&pending)?;
-            file.write_all(&bytes)?;
-        }
-        fs::rename(
-            &pending,
-            self.path.join(format!("{sequence:020}-{}.json", entry.id)),
-        )
+        Ok(())
     }
 
     pub(super) fn list_matching(
@@ -202,6 +209,27 @@ mod tests {
             volume_guid: "sample-volume".into(),
             response: format!("{{\"message\":\"{}\"}}", "a".repeat(bytes)),
         }
+    }
+
+    #[test]
+    fn a_failed_publication_does_not_evict_evidence_at_the_byte_limit() {
+        let journal = temporary();
+        let first = entry(1, 3 * 1024 * 1024);
+        let second = entry(2, 3 * 1024 * 1024);
+        let third = entry(3, 3 * 1024 * 1024);
+        journal.record(&first).unwrap();
+        journal.record(&second).unwrap();
+        let occupied = journal.path.join(format!("{:020}-{}.json", 3, third.id));
+        fs::create_dir(&occupied).unwrap();
+        assert!(journal.record(&third).is_err());
+        assert!(journal.get(&first.id).is_some());
+        assert!(journal.get(&second.id).is_some());
+        assert!(journal.get(&third.id).is_none());
+        fs::remove_dir(occupied).unwrap();
+        journal.record(&third).unwrap();
+        assert!(journal.get(&first.id).is_none());
+        assert!(journal.get(&third.id).is_some());
+        done(journal);
     }
 
     #[test]

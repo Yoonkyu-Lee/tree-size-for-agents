@@ -9,6 +9,8 @@ use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::ERROR_JOURNAL_NOT_ACTIVE;
 use windows_sys::Win32::System::Ioctl::{
     FSCTL_QUERY_USN_JOURNAL, FSCTL_READ_USN_JOURNAL, READ_USN_JOURNAL_DATA_V1, USN_JOURNAL_DATA_V0,
+    USN_REASON_FILE_CREATE, USN_REASON_FILE_DELETE, USN_REASON_RENAME_NEW_NAME,
+    USN_REASON_RENAME_OLD_NAME,
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
 
@@ -71,12 +73,18 @@ pub(super) fn query(volume: &File) -> Result<Journal, String> {
     })
 }
 
+#[derive(Default)]
+pub(super) struct Changes {
+    pub records: HashSet<Reference>,
+    pub parents: HashSet<Reference>,
+}
+
 pub(super) fn changes(
     volume: &File,
     base: &UsnCheckpoint,
     high: Journal,
     limit: usize,
-) -> Result<Vec<Reference>, String> {
+) -> Result<Changes, String> {
     high.validate(base)?;
     let mut request = READ_USN_JOURNAL_DATA_V1 {
         StartUsn: base.next_usn,
@@ -89,7 +97,7 @@ pub(super) fn changes(
         MaxMajorVersion: 4,
     };
     let mut buffer = vec![0u8; 1024 * 1024];
-    let mut refs = HashSet::new();
+    let mut changes = Changes::default();
     while request.StartUsn < high.next {
         let mut returned = 0;
         let ok = unsafe {
@@ -113,18 +121,16 @@ pub(super) fn changes(
         let bytes = buffer
             .get(..returned as usize)
             .ok_or("invalid_journal_buffer")?;
-        request.StartUsn = read_batch(bytes, request.StartUsn, high.next, &mut refs, limit)?;
+        request.StartUsn = read_batch(bytes, request.StartUsn, high.next, &mut changes, limit)?;
     }
-    let mut refs: Vec<_> = refs.into_iter().collect();
-    refs.sort_unstable_by_key(|reference| (reference.index(), reference.0));
-    Ok(refs)
+    Ok(changes)
 }
 
 pub(super) fn read_batch(
     bytes: &[u8],
     cursor: i64,
     high: i64,
-    refs: &mut HashSet<Reference>,
+    changes: &mut Changes,
     limit: usize,
 ) -> Result<i64, String> {
     let (next, mut records) = bytes
@@ -147,12 +153,13 @@ pub(super) fn read_batch(
         if len < 8 || len % 8 != 0 {
             return Err("invalid_journal_record_length".into());
         }
-        let at = match major {
-            2 if len >= 60 => i64::from_le_bytes(record[24..32].try_into().unwrap()),
-            3 if len >= 76 => i64::from_le_bytes(record[40..48].try_into().unwrap()),
+        let (cursor_offset, parent_offset, reason_offset) = match major {
+            2 if len >= 60 => (24, 16, 40),
+            3 if len >= 76 => (40, 24, 56),
             2 | 3 => return Err("short_journal_record".into()),
             _ => return Err(format!("unsupported_journal_record_version: {major}")),
         };
+        let at = i64::from_le_bytes(record[cursor_offset..cursor_offset + 8].try_into().unwrap());
         if at < lower || at >= next {
             return Err("invalid_journal_record_cursor".into());
         }
@@ -163,9 +170,31 @@ pub(super) fn read_batch(
             return Err("unsupported_journal_file_id_width".into());
         }
         let file = Reference(u64::from_le_bytes(record[8..16].try_into().unwrap()));
-        refs.insert(file);
-        if refs.len() > limit {
+        changes.records.insert(file);
+        if changes.records.len() > limit {
             return Err("too_many_changed_records".into());
+        }
+        let reason =
+            u32::from_le_bytes(record[reason_offset..reason_offset + 4].try_into().unwrap());
+        if reason
+            & (USN_REASON_FILE_CREATE
+                | USN_REASON_FILE_DELETE
+                | USN_REASON_RENAME_NEW_NAME
+                | USN_REASON_RENAME_OLD_NAME)
+            != 0
+        {
+            if major == 3 && record[32..40] != [0; 8] {
+                return Err("unsupported_journal_parent_id_width".into());
+            }
+            let parent = Reference(u64::from_le_bytes(
+                record[parent_offset..parent_offset + 8].try_into().unwrap(),
+            ));
+            if parent.0 != 0 {
+                changes.parents.insert(parent);
+                if changes.parents.len() > limit {
+                    return Err("too_many_changed_records".into());
+                }
+            }
         }
         lower = at.checked_add(1).ok_or("invalid_journal_record_cursor")?;
         records = rest;
@@ -192,16 +221,16 @@ mod tests {
         batch.extend_from_slice(&v2(15, 100));
         batch.extend_from_slice(&v2(15, 101));
         batch.extend_from_slice(&v2(30, 200));
-        let mut refs = HashSet::new();
-        let next = read_batch(&batch, 100, 200, &mut refs, 1).unwrap();
+        let mut changes = Changes::default();
+        let next = read_batch(&batch, 100, 200, &mut changes, 1).unwrap();
         assert_eq!(next, 200);
-        assert_eq!(refs, HashSet::from([Reference(15)]));
+        assert_eq!(changes.records, HashSet::from([Reference(15)]));
         assert_eq!(
-            read_batch(&batch, 100, 300, &mut refs, 1).unwrap_err(),
+            read_batch(&batch, 100, 300, &mut changes, 1).unwrap_err(),
             "too_many_changed_records"
         );
         batch[12] = 4;
-        assert!(read_batch(&batch, 100, 200, &mut refs, 10)
+        assert!(read_batch(&batch, 100, 200, &mut changes, 10)
             .unwrap_err()
             .contains("unsupported"));
     }
@@ -215,12 +244,12 @@ mod tests {
         record[8..16].copy_from_slice(&Reference::of(37, 46).0.to_le_bytes());
         record[40..48].copy_from_slice(&240i64.to_le_bytes());
         bytes.extend_from_slice(&record);
-        let mut refs = HashSet::new();
-        assert_eq!(read_batch(&bytes, 180, 300, &mut refs, 1).unwrap(), 300);
-        assert_eq!(refs, HashSet::from([Reference::of(37, 46)]));
+        let mut changes = Changes::default();
+        assert_eq!(read_batch(&bytes, 180, 300, &mut changes, 1).unwrap(), 300);
+        assert_eq!(changes.records, HashSet::from([Reference::of(37, 46)]));
         bytes[8 + 16] = 1;
         assert_eq!(
-            read_batch(&bytes, 180, 300, &mut refs, 1).unwrap_err(),
+            read_batch(&bytes, 180, 300, &mut changes, 1).unwrap_err(),
             "unsupported_journal_file_id_width"
         );
     }
@@ -249,8 +278,41 @@ mod tests {
         let mut record = v2(42, 200);
         record[40..44].copy_from_slice(&0x8000_0000u32.to_le_bytes());
         bytes.extend_from_slice(&record);
-        let mut refs = HashSet::new();
-        read_batch(&bytes, 100, 300, &mut refs, 1).unwrap();
-        assert_eq!(refs, HashSet::from([Reference(42)]));
+        let mut changes = Changes::default();
+        read_batch(&bytes, 100, 300, &mut changes, 1).unwrap();
+        assert_eq!(changes.records, HashSet::from([Reference(42)]));
+        assert!(changes.parents.is_empty());
+    }
+
+    #[test]
+    fn creation_deletion_and_both_rename_records_schedule_their_parent() {
+        let mut bytes = 400i64.to_le_bytes().to_vec();
+        for (index, reason) in [
+            USN_REASON_FILE_CREATE,
+            USN_REASON_FILE_DELETE,
+            USN_REASON_RENAME_OLD_NAME,
+            USN_REASON_RENAME_NEW_NAME,
+            1,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut record = v2(42, 100 + index as i64);
+            record[16..24].copy_from_slice(&(70u64 + index as u64).to_le_bytes());
+            record[40..44].copy_from_slice(&reason.to_le_bytes());
+            bytes.extend_from_slice(&record);
+        }
+        let mut v3 = [0u8; 80];
+        v3[..4].copy_from_slice(&80u32.to_le_bytes());
+        v3[4..6].copy_from_slice(&3u16.to_le_bytes());
+        v3[8..16].copy_from_slice(&42u64.to_le_bytes());
+        v3[24..32].copy_from_slice(&90u64.to_le_bytes());
+        v3[40..48].copy_from_slice(&105i64.to_le_bytes());
+        v3[56..60].copy_from_slice(&USN_REASON_FILE_CREATE.to_le_bytes());
+        bytes.extend_from_slice(&v3);
+        let mut changes = Changes::default();
+        read_batch(&bytes, 100, 400, &mut changes, 5).unwrap();
+        assert_eq!(changes.records, HashSet::from([Reference(42)]));
+        assert_eq!(changes.parents, [70, 71, 72, 73, 90].map(Reference).into());
     }
 }

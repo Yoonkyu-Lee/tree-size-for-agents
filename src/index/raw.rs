@@ -1,6 +1,11 @@
 use bytemuck::{bytes_of, cast_slice, pod_read_unaligned, try_cast_slice, Pod, Zeroable};
 use std::io;
 use std::mem::size_of;
+#[cfg(windows)]
+use std::path::Path;
+
+#[cfg(windows)]
+use super::{snapshot, Meta};
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -46,6 +51,84 @@ pub(crate) struct Image {
     pub names: Vec<Name>,
     pub extensions: Vec<u64>,
     pub text: String,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq, Pod, Zeroable)]
+struct Binding {
+    magic: [u8; 8],
+    snapshot_id: [u8; 32],
+    volume: [u8; 16],
+    journal_id: u64,
+    next_usn: i64,
+}
+
+#[cfg(windows)]
+impl Binding {
+    fn new(meta: &Meta) -> io::Result<Self> {
+        let checkpoint = meta
+            .usn
+            .as_ref()
+            .ok_or_else(|| invalid("missing USN checkpoint"))?;
+        Ok(Self {
+            magic: *b"TSARAW01",
+            snapshot_id: meta
+                .snapshot_id
+                .as_bytes()
+                .try_into()
+                .map_err(|_| invalid("invalid snapshot identity for raw MFT"))?,
+            volume: xxhash_rust::xxh3::xxh3_128(meta.volume_guid.as_bytes()).to_le_bytes(),
+            journal_id: checkpoint.journal_id,
+            next_usn: checkpoint.next_usn,
+        })
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn write(image: &Image, meta: &Meta, path: &Path) -> io::Result<()> {
+    let header = image.header()?;
+    let binding = Binding::new(meta)?;
+    snapshot::write_sections(
+        path,
+        [bytes_of(&binding)]
+            .into_iter()
+            .chain(image.sections(&header)),
+    )
+}
+
+#[cfg(windows)]
+pub(crate) struct ImageFile {
+    map: memmap2::Mmap,
+    _file: std::fs::File,
+}
+
+#[cfg(windows)]
+impl ImageFile {
+    pub fn open(path: &Path, meta: &Meta) -> io::Result<Self> {
+        let file = snapshot::open_file(path)?;
+        // Deny concurrent writes for the lifetime of the mapping.
+        let map = unsafe { memmap2::Mmap::map(&file)? };
+        let (payload, checksum) = map
+            .split_at_checked(map.len().saturating_sub(snapshot::CHECKSUM_BYTES))
+            .ok_or_else(|| invalid("truncated raw MFT file"))?;
+        let (binding, _) = payload
+            .split_first_chunk::<{ size_of::<Binding>() }>()
+            .ok_or_else(|| invalid("truncated raw MFT binding"))?;
+        if pod_read_unaligned::<Binding>(binding) != Binding::new(meta)? {
+            return Err(invalid("raw MFT file belongs to another snapshot"));
+        }
+        if xxhash_rust::xxh3::xxh3_128(payload).to_le_bytes() != checksum {
+            return Err(invalid("raw MFT checksum mismatch"));
+        }
+        let image = Self { map, _file: file };
+        image.view()?;
+        Ok(image)
+    }
+
+    pub fn view(&self) -> io::Result<View<'_>> {
+        View::decode(&self.map[size_of::<Binding>()..self.map.len() - snapshot::CHECKSUM_BYTES])
+    }
 }
 
 impl Image {

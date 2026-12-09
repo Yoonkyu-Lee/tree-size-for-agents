@@ -27,16 +27,16 @@ versions = "Windows 10/11 or Windows Server with Robocopy and PowerShell"
 backend = "Local NTFS filesystem"
 docs = "https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/robocopy"
 undo = ["While the original remains, switch consumers back to it.","After approved source removal, restore from the verified copy and verify again."]
-preconditions = ["Use a new destination path and stop writers before copying.","Verify that junctions, links, permissions, and alternate streams are handled as required for this subject."]
+preconditions = ["Stop writers and use a new NTFS destination whose parent grants access only to authorized users.", "Run with permission to read source DACLs and set destination DACLs (READ_CONTROL and WRITE_DAC). Verify link and stream handling."]
 
 [[method.steps]]
 do = "Copy the folder to a new destination directory."
-command = "robocopy \"$source\" \"$destination\" /E /COPY:DAT /DCOPY:DAT /XJ /SL /R:1 /W:1"
+command = "robocopy \"$source\" \"$destination\" /E /COPY:DATS /DCOPY:DAT /XJ /SL /R:1 /W:1"
 verify = "Check the exit code, the skipped file list, and every copy error."
 
 [[method.steps]]
 do = "Compare source and destination before changing the source."
-verify = "Compare relative paths and SHA-256 for all files and named streams. Verify timestamps, attributes and any required ACLs."
+verify = "Compare paths, SHA-256, streams, timestamps and attributes. Use icacls on the source and destination roots and their trees (/T /L). Compare matching paths, DACL entries and inheritance. Stop on differences or ACL read errors."
 
 [[method.steps]]
 do = "After verification, make any source removal a separate explicit decision."
@@ -48,16 +48,16 @@ versions = "Windows 10/11 or Windows Server with Robocopy and PowerShell"
 backend = "Local NTFS filesystem"
 docs = "https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/robocopy"
 undo = ["Restore from the verified copy if the original was removed."]
-preconditions = ["Use a new destination and ensure the source file is closed."]
+preconditions = ["Close the source file and use a new NTFS directory whose permissions already restrict access to authorized users.", "Run with permission to read the source DACL and set the destination DACL (READ_CONTROL and WRITE_DAC)."]
 
 [[method.steps]]
 do = "Copy the source file to a new destination directory."
-command = "robocopy \"$sourceParent\" \"$destination\" \"$sourceName\" /COPY:DAT /R:1 /W:1"
+command = "robocopy \"$sourceParent\" \"$destination\" \"$sourceName\" /COPY:DATS /R:1 /W:1"
 verify = "Check the exit code and that the file was copied."
 
 [[method.steps]]
 do = "Compare the original and the copy."
-verify = "Compare SHA-256, named data streams, and required file attributes before approving source removal."
+verify = "Compare SHA-256, streams and attributes. Use icacls on the source file and copied file (/L). Compare DACL entries and inheritance before approving source removal. Stop on differences or ACL read errors."
 
 [[method.steps]]
 do = "After verification, make any source removal a separate explicit decision."

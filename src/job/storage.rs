@@ -18,6 +18,7 @@ pub(super) struct Store {
 pub(super) struct StagedSnapshot {
     path: PathBuf,
     checked: snapshot::Snapshot,
+    raw: Option<PathBuf>,
 }
 
 pub(super) fn volume_key(volume: &str) -> Result<char, JobError> {
@@ -120,22 +121,49 @@ impl Store {
         raw: Option<&raw::Image>,
     ) -> io::Result<StagedSnapshot> {
         let temp = self.output(id, ".snapshot.tmp")?;
-        match snapshot::write(index, &temp, raw)
-            .and_then(|()| snapshot::Snapshot::open(&temp, true))
-        {
+        let raw = raw.filter(|_| index.meta().usn.is_some());
+        let raw_temp = raw.map(|_| self.output(id, ".raw.tmp")).transpose()?;
+        let write_body = || {
+            snapshot::write(index, &temp)?;
+            snapshot::Snapshot::open(&temp, true)
+        };
+        let result = if let Some((image, path)) = raw.zip(raw_temp.as_ref()) {
+            std::thread::scope(|scope| {
+                let writer = scope.spawn(|| {
+                    raw::write(image, index.meta(), path)?;
+                    raw::ImageFile::open(path, index.meta()).map(drop)
+                });
+                let body = write_body();
+                writer
+                    .join()
+                    .map_err(|_| io::Error::other("raw MFT writer panicked"))??;
+                body
+            })
+        } else {
+            write_body()
+        };
+        match result {
             Ok(checked) => Ok(StagedSnapshot {
                 path: temp,
                 checked,
+                raw: raw_temp,
             }),
             Err(error) => {
                 let _ = self.remove(&temp);
+                if let Some(path) = raw_temp {
+                    let _ = self.remove(&path);
+                }
                 Err(error)
             }
         }
     }
 
     // Callers hold the short volume lock across sequence allocation and rename.
-    pub(super) fn commit_snapshot(&self, staged: &StagedSnapshot, id: &str) -> io::Result<PathBuf> {
+    pub(super) fn commit_snapshot(
+        &self,
+        staged: &StagedSnapshot,
+        id: &str,
+    ) -> io::Result<(PathBuf, Option<String>)> {
         if !valid_id(id) {
             return Err(io::Error::other("invalid scan ID"));
         }
@@ -147,12 +175,35 @@ impl Store {
             .checked_add(1)
             .ok_or_else(|| io::Error::other("publication sequence exhausted"))?;
         let output = self.path.join(format!("{next:020}-{id}.tsa"));
-        self.replace(&staged.path, &output)?;
+        let raw_output = output.with_extension("raw");
+        if let Some(source) = &staged.raw {
+            self.replace(source, &raw_output)?;
+        }
+        // The body rename commits the pair. Before it, readers still see the
+        // previous body and its original incremental base.
+        if let Err(error) = self.replace(&staged.path, &output) {
+            if staged.raw.is_some() {
+                let _ = self.remove(&raw_output);
+            }
+            return Err(error);
+        }
         if let Ok(marker) = staged.checked.verification() {
             let _ = self.write_marker(&output, id, &marker);
         }
-        self.prune(&staged.checked.meta().volume_guid, id)?;
-        Ok(output)
+        self.cleanup_unreferenced(Some(&output));
+        let warning = self
+            .prune(&staged.checked.meta().volume_guid, id)
+            .and_then(|()| {
+                for path in self.snapshots()? {
+                    if path != output && snapshot::has_embedded_raw(&path)? {
+                        self.compact_legacy(&path, id)?;
+                    }
+                }
+                Ok(())
+            })
+            .err()
+            .map(|error| format!("Snapshot published with a retention cleanup error ({error})"));
+        Ok((output, warning))
     }
 
     fn prune(&self, volume_guid: &str, id: &str) -> io::Result<()> {
@@ -206,6 +257,85 @@ impl Store {
         Ok(())
     }
 
+    fn compact_legacy(&self, path: &Path, id: &str) -> io::Result<()> {
+        let temp = self.output(id, ".compact.tmp")?;
+        self.remove(&temp)?;
+        let result = (|| {
+            let marker = self.marker(path);
+            let original = snapshot::Snapshot::open_verified(path, true, marker.as_ref())?;
+            original.write_without_embedded_raw(&temp)?;
+            drop(original);
+            let body = snapshot::Snapshot::open(&temp, true)?;
+            self.replace(&temp, path)?;
+            if let Ok(marker) = body.verification() {
+                let _ = self.write_marker(path, id, &marker);
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = self.remove(&temp);
+        }
+        result
+    }
+
+    pub(super) fn cleanup_interrupted(&self) {
+        let Ok(snapshots) = self.snapshots() else {
+            return;
+        };
+        self.cleanup_unreferenced(snapshots.first().map(PathBuf::as_path));
+        let Ok(entries) = fs::read_dir(&self.path) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some((id, extension)) = name.to_str().and_then(|name| name.split_once('.')) else {
+                continue;
+            };
+            if valid_id(id)
+                && matches!(
+                    extension,
+                    "snapshot.tmp"
+                        | "raw.tmp"
+                        | "state.tmp"
+                        | "verify.tmp"
+                        | "retention.tmp"
+                        | "compact.tmp"
+                )
+            {
+                let _ = self.remove(&entry.path());
+            }
+        }
+    }
+
+    fn cleanup_unreferenced(&self, latest: Option<&Path>) {
+        let Ok(entries) = fs::read_dir(&self.path) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let body = path.with_extension("tsa");
+            if body
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(publication_sequence)
+                .is_none()
+            {
+                continue;
+            }
+            let remove = match path.extension().and_then(|value| value.to_str()) {
+                Some("raw") => latest != Some(body.as_path()),
+                Some("verified") => {
+                    matches!(regular(&body), Err(error) if error.kind() == io::ErrorKind::NotFound)
+                        || entry.metadata().is_ok_and(|meta| meta.len() == 0)
+                }
+                _ => false,
+            };
+            if remove {
+                let _ = self.remove(&path);
+            }
+        }
+    }
+
     fn read_retention(&self, path: &Path) -> Option<Retention> {
         self.verify_child(path).ok()?;
         regular(path).ok()?;
@@ -223,13 +353,16 @@ impl Store {
     #[cfg(test)]
     pub(super) fn publish(&self, index: &MemoryIndex, id: &str) -> io::Result<PathBuf> {
         let staged = self.stage_snapshot(index, id, None)?;
-        self.commit_snapshot(&staged, id)
+        self.commit_snapshot(&staged, id).map(|(path, _)| path)
     }
 
     pub(super) fn discard_staged(&self, staged: StagedSnapshot) {
         let path = staged.path;
         drop(staged.checked);
         let _ = self.remove(&path);
+        if let Some(path) = staged.raw {
+            let _ = self.remove(&path);
+        }
     }
 
     pub(super) fn marker(&self, file: &Path) -> Option<snapshot::Verification> {
@@ -341,12 +474,19 @@ impl Store {
     pub(super) fn incremental_base(
         &self,
         volume_guid: &str,
-    ) -> io::Result<Option<snapshot::Snapshot>> {
+    ) -> io::Result<Option<(snapshot::Snapshot, Option<raw::ImageFile>)>> {
         let Some((path, _)) = self.catalog(volume_guid)?.into_iter().next() else {
             return Ok(None);
         };
         let marker = self.marker(&path);
-        snapshot::Snapshot::open_verified(&path, true, marker.as_ref()).map(Some)
+        let body = snapshot::Snapshot::open_verified(&path, true, marker.as_ref())?;
+        let raw = path.with_extension("raw");
+        let image = match regular(&raw) {
+            Ok(()) => Some(raw::ImageFile::open(&raw, body.meta())?),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        Ok(Some((body, image)))
     }
 
     fn output(&self, id: &str, suffix: &str) -> io::Result<PathBuf> {

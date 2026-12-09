@@ -65,6 +65,26 @@ fn help_aliases_provide_the_same_small_plain_text_guide() {
         );
         assert!(detail.contains("data."), "{detail}");
     }
+    let output = Command::new(binary)
+        .args(["help", "fields"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let glossary = String::from_utf8(output.stdout).unwrap();
+    for term in [
+        "allocated:",
+        "reclaimable:",
+        "risk caution:",
+        "regenerable:",
+        "likely_recreated:",
+        "requires_review:",
+        "unobserved:",
+        "volume_used:",
+        "scope_allocated:",
+        "physical_used:",
+    ] {
+        assert!(glossary.contains(term), "{term}");
+    }
 }
 
 #[test]

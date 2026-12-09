@@ -58,6 +58,9 @@ impl Method {
         })];
         steps.extend(self.steps.iter().map(|step| json!(step)));
         let mut preconditions = self.preconditions.clone();
+        if let Some(warning) = destination.drive.and_then(super::targets::acl_warning) {
+            preconditions.push(warning);
+        }
         if destination.has_stale_health() {
             preconditions.push(
                 "Re-read device health with an elevated tsa drives before writing.".to_owned(),

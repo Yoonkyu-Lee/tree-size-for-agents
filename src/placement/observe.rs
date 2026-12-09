@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use serde_json::{json, Value};
 
@@ -68,10 +68,12 @@ pub(super) fn review_context(
     reference: i64,
     evidence: &mut Value,
 ) -> Option<String> {
-    let mut counts = BTreeMap::<String, u64>::new();
+    let mut counts = BTreeMap::<String, (u64, u64)>::new();
+    let mut seen_links = HashSet::new();
     let mut oldest = None::<i64>;
     let mut newest = 0;
     let mut files = 0;
+    let mut allocated = 0_u64;
     let mut pending = vec![root];
     while let Some(stat) = pending.pop() {
         if exclusions.contains(&stat.id) {
@@ -80,9 +82,14 @@ pub(super) fn review_context(
         if stat.kind == Kind::Dir {
             pending.extend(children_stats(index, stat.id));
         } else if stat.kind == Kind::File {
-            *counts
+            let (count, bytes) = counts
                 .entry(extension(index.name(stat.id)).to_ascii_lowercase())
-                .or_default() += 1;
+                .or_default();
+            *count += 1;
+            if stat.links == 1 || seen_links.insert(stat.file_id) {
+                *bytes += stat.allocated;
+                allocated += stat.allocated;
+            }
             files += 1;
             if stat.modified != 0 {
                 oldest = Some(oldest.map_or(stat.modified, |old| old.min(stat.modified)));
@@ -90,20 +97,26 @@ pub(super) fn review_context(
             }
         }
     }
-    let fraction = |count| if files == 0 { 0 } else { count * 100 / files };
+    let fraction =
+        |amount: u64, total: u64| amount.saturating_mul(100).checked_div(total).unwrap_or(0);
     let archives = counts
         .iter()
         .filter(|(ext, _)| {
             ["tar", "gz", "zip", "rar", "7z", "xz", "tgz", "zst", "bz2"].contains(&ext.as_str())
         })
-        .map(|(_, &count)| count)
+        .map(|(_, &(count, _))| count)
         .sum::<u64>();
     let installers = ["msi", "msix", "iso", "cab"]
         .iter()
-        .filter_map(|ext| counts.get(*ext))
+        .filter_map(|ext| counts.get(*ext).map(|(count, _)| count))
         .sum::<u64>();
     let mut ranked: Vec<_> = counts.into_iter().collect();
-    ranked.sort_unstable_by_key(|(name, count)| (std::cmp::Reverse(*count), name.clone()));
+    ranked.sort_unstable_by(|(a, (a_count, a_bytes)), (b, (b_count, b_bytes))| {
+        b_bytes
+            .cmp(a_bytes)
+            .then_with(|| b_count.cmp(a_count))
+            .then_with(|| a.cmp(b))
+    });
     let extensions = ranked
         .iter()
         .filter(|(ext, _)| !ext.is_empty())
@@ -115,8 +128,10 @@ pub(super) fn review_context(
     evidence["top_extensions"] = json!(ranked
         .iter()
         .take(3)
-        .map(|(ext, count)| json!({
-            "extension": ext, "files": count, "share_of_files_percent": fraction(*count)
+        .map(|(ext, (count, bytes))| json!({
+            "extension": ext, "files": count, "allocated": bytes,
+            "share_of_files_percent": fraction(*count, files),
+            "share_of_allocated_percent": fraction(*bytes, allocated),
         }))
         .collect::<Vec<_>>());
     evidence["oldest_modified_age_days"] = json!(oldest.and_then(|time| age_days(time, reference)));
@@ -129,9 +144,9 @@ pub(super) fn review_context(
         .unwrap_or_default());
     if evidence.get("policy").is_some() || evidence.get("registered_known_folder").is_some() {
         None
-    } else if fraction(archives) >= 50 {
+    } else if fraction(archives, files) >= 50 {
         Some(format!("Most files are archives. Common extensions: {extensions}. Can they be stored offline after verifying a copy?"))
-    } else if fraction(installers) >= 50 {
+    } else if fraction(installers, files) >= 50 {
         Some(format!("Most files look like installation packages. Common extensions: {extensions}. Can they be stored offline between installs?"))
     } else if age_days(newest, reference).is_some_and(|days| days > 90) {
         Some(

@@ -42,6 +42,8 @@ struct State {
     #[serde(default)]
     incremental_fallback: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    storage_warning: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     incremental_profile: Option<IncrementalProfile>,
 }
 
@@ -53,8 +55,14 @@ struct IncrementalProfile {
     resolve_ms: u64,
     assemble_ms: u64,
     build_ms: u64,
+    #[serde(default)]
+    compact_names_ms: u64,
     publish_ms: u64,
     slots_read: usize,
+    #[serde(default)]
+    parent_slots: usize,
+    #[serde(default)]
+    parent_lookup_us: u64,
 }
 
 impl State {
@@ -72,18 +80,21 @@ pub(super) fn start(volume: &str, backend: Backend, mode: ScanMode) -> Result<Ti
     let volume_guid = win::volume_guid(&volume).map_err(|error| volume_error(&volume, error))?;
     let store = Store::open(key, true).map_err(job_io)?;
     let _lock = store.lock().map_err(job_io)?;
-    if let Some(state) = store
-        .state::<State>()
-        .map_err(job_io)?
-        .filter(|state| same_guid(&state.volume_guid, &volume_guid) && state.running())
+    let previous = store.state::<State>().map_err(job_io)?;
+    if let Some(state) = previous
+        .as_ref()
+        .filter(|state| state.running() && same_guid(&state.volume_guid, &volume_guid))
     {
         return Ok(Ticket {
-            scan_id: state.id,
+            scan_id: state.id.clone(),
             already_running: true,
         });
     }
     if backend == Backend::Mft {
         win::volume_handle(&volume).map_err(|error| volume_error(&volume, error))?;
+    }
+    if previous.as_ref().is_none_or(|state| !state.running()) {
+        store.cleanup_interrupted();
     }
 
     let time = time_since_epoch();
@@ -107,6 +118,7 @@ pub(super) fn start(volume: &str, backend: Backend, mode: ScanMode) -> Result<Ti
                 progress: None,
                 mode,
                 incremental_fallback: None,
+                storage_warning: None,
                 incremental_profile: None,
             },
         )
@@ -395,7 +407,7 @@ fn execute(store: &Store, volume: &str, backend: Backend, state: &mut State) -> 
     check_volume(volume, &state.volume_guid)?;
     let build_start = Instant::now();
     let raw = obs.raw.take();
-    let index = build_index(
+    let mut index = build_index(
         obs,
         volume,
         &state.volume_guid,
@@ -407,6 +419,11 @@ fn execute(store: &Store, volume: &str, backend: Backend, state: &mut State) -> 
     if let Some(profile) = &mut state.incremental_profile {
         profile.build_ms = ms(build_start.elapsed());
     }
+    let compact_start = Instant::now();
+    index.compact_names();
+    if let Some(profile) = &mut state.incremental_profile {
+        profile.compact_names_ms = ms(compact_start.elapsed());
+    }
     let publish_start = Instant::now();
     let staged = store.stage_snapshot(&index, &state.id, raw.as_ref())?;
     let commit = (|| {
@@ -415,10 +432,14 @@ fn execute(store: &Store, volume: &str, backend: Backend, state: &mut State) -> 
         check_volume(volume, &state.volume_guid)?;
         store.commit_snapshot(&staged, &state.id)
     })();
-    if let Err(error) = commit {
-        store.discard_staged(staged);
-        return Err(error);
-    }
+    let (_, warning) = match commit {
+        Ok(publication) => publication,
+        Err(error) => {
+            store.discard_staged(staged);
+            return Err(error);
+        }
+    };
+    state.storage_warning = warning;
     if let Some(profile) = &mut state.incremental_profile {
         profile.publish_ms = ms(publish_start.elapsed());
     }
@@ -439,7 +460,7 @@ fn try_incremental(
         return Err("backend_not_mft".into());
     }
     let base_open = Instant::now();
-    let baseline = store
+    let (baseline, raw) = store
         .incremental_base(guid)
         .map_err(|error| format!("incremental_baseline_open_failed: {error}"))?
         .ok_or("incremental_baseline_missing")?;
@@ -451,10 +472,12 @@ fn try_incremental(
     {
         return Err("incremental_baseline_incomplete".into());
     }
-    let image = baseline
-        .raw()
-        .map_err(|error| format!("incremental_baseline_invalid: {error}"))?
-        .ok_or("incremental_baseline_format_unsupported")?;
+    let image = match &raw {
+        Some(image) => image.view().map(Some),
+        None => baseline.embedded_raw(),
+    }
+    .map_err(|error| format!("incremental_baseline_invalid: {error}"))?
+    .ok_or("incremental_baseline_format_unsupported")?;
     let checkpoint = meta.usn.as_ref().ok_or("incremental_checkpoint_missing")?;
     let chain = meta
         .incremental
@@ -497,8 +520,11 @@ fn try_incremental(
         resolve_ms: ms(stages.resolve),
         assemble_ms: ms(stages.assemble),
         build_ms: 0,
+        compact_names_ms: 0,
         publish_ms: 0,
         slots_read: stages.slots_read,
+        parent_slots: stages.parent_slots,
+        parent_lookup_us: stages.parent_lookup_us,
     };
     Ok((observations, profile))
 }
@@ -826,7 +852,8 @@ mod tests {
         let prior = store
             .stage_snapshot(&make_index(&prior_id, 100), &prior_id, Some(&raw))
             .unwrap();
-        let prior_path = store.commit_snapshot(&prior, &prior_id).unwrap();
+        let (prior_path, warning) = store.commit_snapshot(&prior, &prior_id).unwrap();
+        assert!(warning.is_none());
         drop(prior);
         let prior_bytes = fs::read(&prior_path).unwrap();
         let unpublished = store
@@ -834,13 +861,125 @@ mod tests {
             .unwrap();
         drop(unpublished);
 
-        let reopened = store.incremental_base(VOLUME_A).unwrap().unwrap();
+        let (reopened, raw_file) = store.incremental_base(VOLUME_A).unwrap().unwrap();
         assert_eq!(reopened.meta().snapshot_id, prior_id);
         assert_eq!(reopened.meta().usn.as_ref().unwrap().next_usn, 100);
-        assert_eq!(reopened.raw().unwrap().unwrap().records[0].reference, 5);
+        assert!(reopened.embedded_raw().unwrap().is_none());
+        assert_eq!(raw_file.unwrap().view().unwrap().records[0].reference, 5);
         assert_eq!(fs::read(&prior_path).unwrap(), prior_bytes);
-        assert_eq!(store.snapshots().unwrap(), vec![prior_path]);
-        fs::remove_file(store.test_path().join(format!("{next_id}.snapshot.tmp"))).unwrap();
+        assert_eq!(store.snapshots().unwrap(), vec![prior_path.clone()]);
+        // Simulate a worker dying after moving the new raw file into place.
+        let uncommitted_raw = store.test_path().join(format!("{:020}-{next_id}.raw", 2));
+        fs::rename(
+            store.test_path().join(format!("{next_id}.raw.tmp")),
+            &uncommitted_raw,
+        )
+        .unwrap();
+        let orphan_marker = uncommitted_raw.with_extension("verified");
+        fs::write(&orphan_marker, b"").unwrap();
+        store.cleanup_interrupted();
+        assert!(!uncommitted_raw.exists());
+        assert!(!orphan_marker.exists());
+        assert!(!store
+            .test_path()
+            .join(format!("{next_id}.snapshot.tmp"))
+            .exists());
+        assert!(prior_path.with_extension("raw").exists());
+        let next = store
+            .stage_snapshot(&make_index(&next_id, 200), &next_id, Some(&raw))
+            .unwrap();
+        let (next_path, warning) = store.commit_snapshot(&next, &next_id).unwrap();
+        assert!(warning.is_none());
+        assert!(!prior_path.with_extension("raw").exists());
+        assert!(prior_path.with_extension("verified").exists());
+        let previous = store.marker(&prior_path);
+        assert!(snapshot::Snapshot::open_verified(&prior_path, true, previous.as_ref()).is_ok());
+        assert!(next_path.with_extension("raw").exists());
+        fs::write(next_path.with_extension("raw"), b"invalid").unwrap();
+        assert!(store.incremental_base(VOLUME_A).is_err());
+        assert_eq!(
+            store.latest_meta(VOLUME_A).unwrap().unwrap().snapshot_id,
+            next_id
+        );
+    }
+
+    #[test]
+    fn publication_compacts_v3_history_and_prunes_v2_with_its_marker() {
+        let store = Store::test_store().unwrap();
+        let _lock = store.lock().unwrap();
+        let raw = crate::index::raw::Image {
+            full_started_at: 1,
+            slots: 6,
+            records: Vec::new(),
+            names: Vec::new(),
+            extensions: Vec::new(),
+            text: "old raw".repeat(1024),
+        };
+        let publish = |number, observed_at| {
+            let id = format!("{number:032x}");
+            store
+                .publish(&fixture_index(&id, VOLUME_A, observed_at), &id)
+                .unwrap()
+        };
+        let old = publish(1, 1);
+        let recent = publish(2, 2);
+        let convert = |path: &std::path::Path, image| {
+            let temp = path.with_extension("fixture");
+            snapshot::write_legacy_for_test(path, &temp, image).unwrap();
+            fs::rename(temp, path).unwrap();
+        };
+        convert(&old, None);
+        convert(&recent, Some(&raw));
+        assert!(snapshot::has_embedded_raw(&recent).unwrap());
+        let legacy_size = fs::metadata(&recent).unwrap().len();
+
+        publish(3, 3);
+        let original = snapshot::Snapshot::open(&recent, true).unwrap();
+        assert!(!snapshot::has_embedded_raw(&recent).unwrap());
+        assert!(fs::metadata(&recent).unwrap().len() + 7_000 < legacy_size);
+        assert_eq!(original.children(original.root()).len(), 2);
+        assert!(store.marker(&recent).is_some());
+        assert!(snapshot::Snapshot::open(&old, true).is_ok());
+        let old_marker = old.with_extension("verified");
+        assert!(old_marker.exists());
+        // The daily candidate initially retains the oldest snapshot. Make it
+        // too old for that role before checking snapshot and marker removal.
+        publish(4, 40 * 3600);
+        assert!(!old.exists());
+        assert!(!old_marker.exists());
+        assert!(fs::read_dir(store.test_path())
+            .unwrap()
+            .flatten()
+            .any(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("retention-")
+            }));
+    }
+
+    #[test]
+    fn blocking_retention_cleanup_keeps_the_new_publication_and_returns_a_warning() {
+        let store = Store::test_store().unwrap();
+        let _lock = store.lock().unwrap();
+        let hash = xxhash_rust::xxh3::xxh3_128(VOLUME_A.to_ascii_lowercase().as_bytes());
+        fs::create_dir(
+            store
+                .test_path()
+                .join(format!("retention-{hash:032x}.json")),
+        )
+        .unwrap();
+        let id = format!("{:032x}", 1);
+        let staged = store
+            .stage_snapshot(&fixture_index(&id, VOLUME_A, 1), &id, None)
+            .unwrap();
+        let (path, warning) = store.commit_snapshot(&staged, &id).unwrap();
+        assert!(warning.unwrap().contains("retention cleanup error"));
+        assert!(snapshot::Snapshot::open(&path, true).is_ok());
+        assert_eq!(
+            store.latest_meta(VOLUME_A).unwrap().unwrap().snapshot_id,
+            id
+        );
     }
 
     #[test]
@@ -1026,8 +1165,11 @@ mod tests {
         assert!(!scan_excluded(volume).unwrap());
         let guid = win::volume_guid(volume).unwrap();
         let store = Store::open('C', false).unwrap();
-        let baseline = store.incremental_base(&guid).unwrap().unwrap();
-        let raw = baseline.raw().unwrap().unwrap();
+        let (baseline, file) = store.incremental_base(&guid).unwrap().unwrap();
+        let raw = match &file {
+            Some(file) => file.view().unwrap(),
+            None => baseline.embedded_raw().unwrap().unwrap(),
+        };
         mft::profile_live_records(volume, &raw, &[256, 1024, 2048, 4096]);
     }
 
@@ -1044,10 +1186,17 @@ mod tests {
         let full = open(&snapshots[0].0);
         let incremental = open(&snapshots[1].0);
         assert!(full.meta().incremental.is_none() && incremental.meta().incremental.is_some());
+        let (Some(before), Some(after)) = (
+            incremental.embedded_raw().unwrap(),
+            full.embedded_raw().unwrap(),
+        ) else {
+            eprintln!("the pair does not retain both legacy embedded images");
+            return;
+        };
         mft::audit_live_allocation_changes(
             "C:",
-            &incremental.raw().unwrap().unwrap(),
-            &full.raw().unwrap().unwrap(),
+            &before,
+            &after,
             incremental.meta().usn.as_ref().unwrap(),
             full.meta().usn.as_ref().unwrap(),
         )
@@ -1055,7 +1204,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "compares fresh cached top queries on retained V2 and V3 C: snapshots"]
+    #[ignore = "compares fresh cached top queries on newest and oldest retained C: snapshots"]
     fn profile_top_before_and_after_raw_section() {
         let guid = win::volume_guid("C:").unwrap();
         let store = Store::open('C', false).unwrap();
@@ -1076,22 +1225,14 @@ mod tests {
             );
             return;
         }
-        let mut samples = [None, None];
-        for (path, meta) in store.catalog(&guid).unwrap() {
-            let marker = store.marker(&path);
-            let index = snapshot::Snapshot::open_verified(&path, true, marker.as_ref()).unwrap();
-            if index.meta().backend == "mft" {
-                let kind = usize::from(index.raw().unwrap().is_some());
-                if samples[kind].is_none() {
-                    samples[kind] = Some((meta.id, fs::metadata(&path).unwrap().len()));
-                }
-            }
-        }
-        for (kind, sample) in samples.into_iter().enumerate() {
-            let Some((id, bytes)) = sample else {
-                eprintln!("no retained MFT snapshot with raw={}", kind == 1);
-                continue;
-            };
+        let samples: Vec<_> = store
+            .catalog(&guid)
+            .unwrap()
+            .into_iter()
+            .filter(|(_, info)| info.backend == "mft")
+            .collect();
+        for (path, info) in [samples.first().unwrap(), samples.last().unwrap()] {
+            let bytes = fs::metadata(path).unwrap().len();
             let mut times = Vec::new();
             for _ in 0..5 {
                 let start = Instant::now();
@@ -1101,7 +1242,7 @@ mod tests {
                         "job::lifecycle::tests::profile_top_before_and_after_raw_section",
                         "--ignored",
                     ])
-                    .env(PROBE_ID, &id)
+                    .env(PROBE_ID, &info.id)
                     .output()
                     .unwrap();
                 assert!(
@@ -1112,8 +1253,8 @@ mod tests {
                 times.push(start.elapsed().as_secs_f64() * 1000.0);
             }
             eprintln!(
-                "raw={} snapshot_bytes={bytes} fresh_top_ms={times:.2?}",
-                kind == 1
+                "id={} snapshot_bytes={bytes} fresh_top_ms={times:.2?}",
+                info.id
             );
         }
     }

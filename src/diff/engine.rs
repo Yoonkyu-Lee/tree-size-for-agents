@@ -67,6 +67,22 @@ impl<'a> Side<'a> {
             .is_none_or(|members| members.get(id as usize).copied().unwrap_or(false))
     }
 
+    fn overlaps(&self, id: NodeId) -> bool {
+        if self.contains(id) {
+            return true;
+        }
+        let mut current = self.scope;
+        while let Some(ancestor) = current {
+            if ancestor == id {
+                return true;
+            }
+            current = self
+                .node(ancestor)
+                .and_then(|node| (node.parent != NONE).then_some(node.parent));
+        }
+        false
+    }
+
     fn scope_allocation(&self) -> u64 {
         self.scope
             .and_then(|id| self.node(id))
@@ -123,6 +139,31 @@ struct Move {
 struct Delta {
     bytes: i128,
     files: i64,
+    count: u64,
+}
+
+impl Delta {
+    fn add(&mut self, other: Self) {
+        self.bytes += other.bytes;
+        self.files += other.files;
+        self.count += other.count;
+    }
+}
+
+#[derive(Default)]
+struct PathChanges {
+    total: Delta,
+    leaves: Vec<(u64, Delta)>,
+    positive: bool,
+    negative: bool,
+}
+
+impl PathChanges {
+    fn add(&mut self, delta: Delta) {
+        self.total.add(delta);
+        self.positive |= delta.bytes > 0;
+        self.negative |= delta.bytes < 0;
+    }
 }
 
 pub(super) fn compare(
@@ -159,6 +200,7 @@ pub(super) fn compare(
     let identities = match_identities(&old, &new);
     let mut moves = locate_moves(&old, &new, &identities);
     let mut rows = HashMap::new();
+    let mut outside = Delta::default();
     for identity in &identities {
         let before = old.node(identity.old.id);
         let after = new.node(identity.new.id);
@@ -168,9 +210,11 @@ pub(super) fn compare(
         };
         let files =
             |node: Option<Node>| i64::from(node.is_some_and(|node| node.kind == Kind::File));
+        let bytes = difference(bytes(after), bytes(before));
         let difference = Delta {
-            bytes: difference(bytes(after), bytes(before)),
+            bytes,
             files: files(after) - files(before),
+            count: u64::from(bytes != 0),
         };
         if difference.bytes == 0 && difference.files == 0 {
             continue;
@@ -181,15 +225,17 @@ pub(super) fn compare(
         } else {
             (&old, identity.old.id)
         };
-        if id != NONE && side.contains(id) {
+        if side.contains(id) {
             propagate(&mut rows, side, id, difference);
+        } else if difference.bytes != 0 {
+            outside.add(difference);
         }
     }
     let moved_bytes = moved_sizes(&old, &new, &identities, &mut moves);
     let mut moved: Vec<_> = moves
         .into_iter()
         .filter(|movement| {
-            (old.contains(movement.before) || new.contains(movement.after))
+            (old.overlaps(movement.before) || new.overlaps(movement.after))
                 && movement.bytes >= options.min_delta
         })
         .map(|movement| movement_row(&old, &new, movement))
@@ -200,15 +246,12 @@ pub(super) fn compare(
             .cmp(&a.old_allocated.min(a.new_allocated))
             .then_with(|| a.path.cmp(&b.path))
     });
-    let (grown, shrunk, rest_count, rest_delta) = rank(&old, &new, rows, options);
-    let mut summary = summary(
-        old.index.meta(),
-        new.index.meta(),
-        difference(
-            new.nodes[new.index.root() as usize].allocated,
-            old.nodes[old.index.root() as usize].allocated,
-        ),
+    let observed = difference(
+        new.nodes[new.index.root() as usize].allocated,
+        old.nodes[old.index.root() as usize].allocated,
     );
+    let (grown, shrunk, rest) = rank(&old, &new, rows, options, outside, observed);
+    let mut summary = summary(old.index.meta(), new.index.meta(), observed);
     summary.moved_bytes = moved_bytes;
     summary.scope_allocated_delta = options
         .scope
@@ -218,8 +261,8 @@ pub(super) fn compare(
         grown,
         shrunk,
         moved,
-        rest_count,
-        rest_delta,
+        rest_count: rest.count,
+        rest_delta: narrow(rest.bytes),
     })
 }
 
@@ -416,6 +459,7 @@ fn movement_row(old: &Side<'_>, new: &Side<'_>, movement: Move) -> Change {
         path: to.clone(),
         is_dir: after.kind == Kind::Dir,
         allocated_delta: 0,
+        rolled_up: 0,
         files_delta: 0,
         old_allocated: before.allocated,
         new_allocated: after.allocated,
@@ -427,111 +471,264 @@ fn movement_row(old: &Side<'_>, new: &Side<'_>, movement: Move) -> Change {
     }
 }
 
-fn propagate(rows: &mut HashMap<String, Delta>, side: &Side<'_>, id: NodeId, delta: Delta) {
+fn propagate(rows: &mut HashMap<String, PathChanges>, side: &Side<'_>, id: NodeId, delta: Delta) {
     let path = side.index.path(id);
     let mut path = relative(&path);
+    let leaf = rows.entry(path.to_owned()).or_default();
+    leaf.leaves.push((side.nodes[id as usize].file_id, delta));
+    leaf.add(delta);
     let mut id = id;
-    loop {
+    while Some(id) != side.scope && !path.is_empty() {
+        path = parent_path(path);
+        id = side.nodes[id as usize].parent;
         let row = match rows.get_mut(path) {
             Some(row) => row,
             None => rows.entry(path.to_owned()).or_default(),
         };
-        row.bytes += delta.bytes;
-        row.files += delta.files;
-        if Some(id) == side.scope || path.is_empty() {
-            break;
-        }
-        path = parent_path(path);
-        id = side.nodes[id as usize].parent;
+        row.add(delta);
     }
 }
 
-#[derive(Default)]
-struct ChildChanges {
-    positive: i128,
-    negative: i128,
-    largest: i128,
+struct Candidate<'a> {
+    path: &'a str,
+    delta: Delta,
+    file_id: Option<u64>,
+}
+
+#[derive(Clone, Copy)]
+struct RollUp<'a> {
+    directory: &'a str,
+    delta: Delta,
+}
+
+fn accumulate<'a>(slot: &mut Option<RollUp<'a>>, group: RollUp<'a>) {
+    if let Some(current) = slot {
+        current.directory = common_directory(current.directory, group.directory);
+        current.delta.add(group.delta);
+    } else {
+        *slot = Some(group);
+    }
+}
+
+fn roll_up<'a>(
+    candidates: Vec<Candidate<'a>>,
+    paths: &[&'a str],
+    rows: &HashMap<String, PathChanges>,
+    minimum: i128,
+) -> ([Vec<Candidate<'a>>; 2], [Option<RollUp<'a>>; 2]) {
+    let mut ranked = [Vec::new(), Vec::new()];
+    let mut pending: HashMap<&str, [Option<RollUp<'_>>; 2]> = HashMap::new();
+    let mut leftovers = [None, None];
+    let mut defer = |path, sign, group, pending: &mut HashMap<&'a str, _>| {
+        let parent = parent_path(path);
+        // Propagation stops at the selected scope, or at the volume root.
+        let target = if parent != path && rows.contains_key(parent) {
+            pending.entry(parent).or_default()
+        } else {
+            &mut leftovers
+        };
+        accumulate(&mut target[sign], group);
+    };
+    for candidate in candidates {
+        let sign = usize::from(candidate.delta.bytes < 0);
+        if candidate.delta.bytes.abs() >= minimum {
+            ranked[sign].push(candidate);
+        } else {
+            let directory = if candidate.file_id.is_some() {
+                parent_path(candidate.path)
+            } else {
+                candidate.path
+            };
+            defer(
+                candidate.path,
+                sign,
+                RollUp {
+                    directory,
+                    delta: candidate.delta,
+                },
+                &mut pending,
+            );
+        }
+    }
+    // The reverse path order visits children before their directory. Once a
+    // group reaches the threshold, higher directories receive no part of it.
+    for &path in paths.iter().rev() {
+        if let Some(changes) = pending.remove(path) {
+            for (sign, group) in changes
+                .into_iter()
+                .enumerate()
+                .filter_map(|(sign, group)| group.map(|group| (sign, group)))
+            {
+                if group.delta.bytes.abs() >= minimum {
+                    ranked[sign].push(Candidate {
+                        path,
+                        delta: group.delta,
+                        file_id: None,
+                    });
+                } else {
+                    defer(path, sign, group, &mut pending);
+                }
+            }
+        }
+    }
+    (ranked, leftovers)
+}
+
+fn widen_roll_ups<'a>(
+    ranked: &mut [Vec<Candidate<'a>>; 2],
+    leftovers: &mut [Option<RollUp<'a>>; 2],
+    rows: &HashMap<String, PathChanges>,
+    omitted: i128,
+    target: i128,
+) {
+    let amounts = leftovers.map(|group| group.map_or(0, |group| group.delta.bytes));
+    let current = omitted + amounts.iter().sum::<i128>();
+    if current.abs() <= target {
+        return;
+    }
+    // Pick an already qualifying directory in the same sign. Prefer the
+    // deepest shared directory, keeping separately reported files intact.
+    let anchors = std::array::from_fn::<_, 2, _>(|sign| {
+        let group = leftovers[sign]?;
+        ranked[sign]
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.file_id.is_none())
+            .map(|(index, row)| (index, common_directory(row.path, group.directory), row))
+            .filter(|(_, path, _)| rows.contains_key(*path))
+            .max_by_key(|(_, path, row)| (path.len(), *path == row.path, row.path.len()))
+            .map(|(index, path, _)| (index, path))
+    });
+    // Try both signs as well as either one. Absorbing one side alone can
+    // uncover a larger signed remainder when the two sides mostly cancel.
+    let Some(mask) = (1u32..=3)
+        .filter(|mask| (0..2).all(|sign| mask & (1 << sign) == 0 || anchors[sign].is_some()))
+        .filter_map(|mask| {
+            let absorbed = (0..2)
+                .filter(|sign| mask & (1 << sign) != 0)
+                .map(|sign| amounts[sign])
+                .sum::<i128>();
+            let residual = (current - absorbed).abs();
+            (residual < current.abs()).then_some((
+                mask,
+                (
+                    residual > target,
+                    if residual <= target {
+                        mask.count_ones()
+                    } else {
+                        0
+                    },
+                    residual,
+                ),
+            ))
+        })
+        .min_by_key(|(_, key)| *key)
+        .map(|(mask, _)| mask)
+    else {
+        return;
+    };
+    for sign in (0..2).filter(|sign| mask & (1 << sign) != 0) {
+        let (index, path) = anchors[sign].unwrap();
+        let row = &mut ranked[sign][index];
+        row.path = path;
+        row.delta.add(leftovers[sign].take().unwrap().delta);
+    }
 }
 
 fn rank(
     old: &Side<'_>,
     new: &Side<'_>,
-    rows: HashMap<String, Delta>,
+    rows: HashMap<String, PathChanges>,
     options: &Options<'_>,
-) -> (Vec<Change>, Vec<Change>, u64, i64) {
-    let mut children = HashMap::<&str, ChildChanges>::new();
+    mut rest: Delta,
+    observed: i128,
+) -> (Vec<Change>, Vec<Change>, Delta) {
+    let mut children = HashMap::<&str, i128>::new();
     for (path, delta) in &rows {
         if path.is_empty() {
             continue;
         }
-        let change = children.entry(parent_path(path)).or_default();
-        change.positive += delta.bytes.max(0);
-        change.negative += (-delta.bytes).max(0);
-        change.largest = change.largest.max(delta.bytes.abs());
+        let largest = children.entry(parent_path(path)).or_default();
+        *largest = (*largest).max(delta.total.bytes.abs());
     }
     let mut paths: Vec<_> = rows.keys().map(String::as_str).collect();
     paths.sort_unstable_by(|a, b| a.split('\\').cmp(b.split('\\')));
     let mut selected_dir = None;
-    let (mut grown, mut shrunk) = (Vec::new(), Vec::new());
-    let (mut omitted, mut rest) = (0u64, 0i128);
+    let mut candidates = Vec::new();
     let old_scope = old.scope.map(|id| old.index.path(id));
     let new_scope = new.scope.map(|id| new.index.path(id));
-    for path in paths {
+    let is_scope = |path| {
+        [old_scope.as_deref(), new_scope.as_deref()]
+            .into_iter()
+            .flatten()
+            .any(|scope| relative(scope) == path)
+    };
+    let mut add = |path, delta: Delta, file_id| {
+        if delta.count != 0 {
+            candidates.push(Candidate {
+                path,
+                delta,
+                file_id,
+            });
+        }
+    };
+    for &path in &paths {
         if selected_dir.is_some_and(|parent| descendant(path, parent)) {
             continue;
         }
-        let delta = rows[path];
-        if delta.bytes == 0 {
+        let row = &rows[path];
+        if row.leaves.is_empty()
+            && !is_scope(path)
+            && !(row.positive && row.negative)
+            && children
+                .get(path)
+                .is_some_and(|largest| largest * 2 <= row.total.bytes.abs())
+        {
+            selected_dir = Some(path);
+            add(path, row.total, None);
             continue;
         }
-        if let Some(children) = children.get(path) {
-            if old_scope
-                .as_deref()
-                .is_some_and(|scope| relative(scope) == path)
-                || new_scope
-                    .as_deref()
-                    .is_some_and(|scope| relative(scope) == path)
-                || (children.positive > 0 && children.negative > 0)
-                || children.largest * 2 > delta.bytes.abs()
-            {
-                continue;
-            }
-            selected_dir = Some(path);
-        }
-        if delta.bytes.abs() < i128::from(options.min_delta) {
-            omitted += 1;
-            rest += delta.bytes;
-        } else if delta.bytes > 0 {
-            grown.push((path, delta));
-        } else {
-            shrunk.push((path, delta));
+        for &(file_id, delta) in &row.leaves {
+            add(path, delta, Some(file_id));
         }
     }
-    let mut changes = |mut candidates: Vec<(&str, Delta)>, growing: bool| {
+    let (mut ranked, mut leftovers) =
+        roll_up(candidates, &paths, &rows, i128::from(options.min_delta));
+    let sort = |candidates: &mut Vec<Candidate<'_>>| {
         candidates.sort_unstable_by(|a, b| {
-            let by_bytes = if growing {
-                b.1.bytes.cmp(&a.1.bytes)
-            } else {
-                a.1.bytes.cmp(&b.1.bytes)
-            };
-            by_bytes.then_with(|| a.0.cmp(b.0))
+            b.delta
+                .bytes
+                .abs()
+                .cmp(&a.delta.bytes.abs())
+                .then_with(|| a.path.cmp(b.path))
+                .then_with(|| a.file_id.cmp(&b.file_id))
         });
-        for (_, delta) in candidates.iter().skip(options.limit) {
-            omitted += 1;
-            rest += delta.bytes;
+    };
+    for candidates in &mut ranked {
+        sort(candidates);
+        for candidate in candidates.drain(options.limit.min(candidates.len())..) {
+            rest.bytes += candidate.delta.bytes;
+            rest.count += 1;
         }
+    }
+    widen_roll_ups(
+        &mut ranked,
+        &mut leftovers,
+        &rows,
+        rest.bytes,
+        observed.abs() / 10,
+    );
+    for group in leftovers.into_iter().flatten() {
+        rest.add(group.delta);
+    }
+    let [grown, shrunk] = ranked.map(|mut candidates| {
+        sort(&mut candidates);
         candidates
             .into_iter()
-            .take(options.limit)
-            .map(|(path, delta)| change_row(old, new, path, delta))
+            .map(|candidate| change_row(old, new, candidate))
             .collect()
-    };
-    (
-        changes(grown, true),
-        changes(shrunk, false),
-        omitted,
-        narrow(rest),
-    )
+    });
+    (grown, shrunk, rest)
 }
 
 fn descendant(path: &str, parent: &str) -> bool {
@@ -541,6 +738,13 @@ fn descendant(path: &str, parent: &str) -> bool {
 
 fn parent_path(path: &str) -> &str {
     path.rsplit_once('\\').map_or("", |(parent, _)| parent)
+}
+
+fn common_directory<'a>(mut a: &'a str, b: &str) -> &'a str {
+    while !a.is_empty() && a != b && !descendant(b, a) {
+        a = parent_path(a);
+    }
+    a
 }
 
 fn relative(path: &str) -> &str {
@@ -568,13 +772,25 @@ fn path_stat(index: &dyn Index, path: &str) -> (Option<crate::index::Stat>, bool
     (Some(stat), stat.flags & flags::INCOMPLETE != 0)
 }
 
-fn change_row(old: &Side<'_>, new: &Side<'_>, path: &str, delta: Delta) -> Change {
+fn change_row(
+    old: &Side<'_>,
+    new: &Side<'_>,
+    Candidate {
+        path,
+        delta,
+        file_id,
+    }: Candidate<'_>,
+) -> Change {
     let (before, old_gap) = path_stat(old.index, path);
     let (after, new_gap) = path_stat(new.index, path);
+    let same_file =
+        |stat: &crate::index::Stat| file_id.map_or(stat.kind == Kind::Dir, |id| stat.file_id == id);
+    let (before, after) = (before.filter(same_file), after.filter(same_file));
     Change {
         path: full_path(new.index, path),
-        is_dir: after.or(before).is_some_and(|stat| stat.kind == Kind::Dir),
+        is_dir: file_id.is_none() || after.or(before).is_some_and(|stat| stat.kind == Kind::Dir),
         allocated_delta: narrow(delta.bytes),
+        rolled_up: if file_id.is_none() { delta.count } else { 0 },
         files_delta: delta.files,
         old_allocated: before.map_or(0, |stat| stat.allocated),
         new_allocated: after.map_or(0, |stat| stat.allocated),

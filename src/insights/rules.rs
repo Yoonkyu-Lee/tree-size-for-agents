@@ -260,6 +260,17 @@ impl RuleSet {
 }
 
 impl Rule {
+    pub(crate) fn active_disk_image(&self) -> bool {
+        matches!(self.id.as_str(), "wsl-disk" | "docker-desktop-disk")
+    }
+
+    pub(crate) fn suggested_reclaimable(&self, bytes: u64) -> u64 {
+        if self.active_disk_image() {
+            0
+        } else {
+            bytes
+        }
+    }
     pub fn content_evidence(&self, index: &dyn Index, id: u32) -> Option<&str> {
         self.content_any
             .iter()

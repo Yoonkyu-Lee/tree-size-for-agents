@@ -125,7 +125,7 @@ fn rust_workspace_groups_targets_and_uses_observed_timestamps() {
     assert_eq!(items.len(), 1);
     let found = &items[0];
     assert_eq!(found["rule"], "rust-target");
-    assert_eq!(found["total_reclaimable"], 470 * MIB);
+    assert_eq!(found["reclaimable"], 470 * MIB);
     assert_eq!(found["count"], 3);
     assert_eq!(found["evidence"]["project_count"], 2);
     assert_eq!(found["action"]["command"], "cargo clean");
@@ -190,18 +190,21 @@ fn unexplained_descends_using_remaining_bytes_instead_of_raw_folder_sizes() {
     let findings = insights::collect(&index, index.root(), None, 100 * MIB, OBSERVED).unwrap();
     assert_eq!(findings.unexplained.len(), 3);
     let summary = findings.summary(&index);
-    assert_eq!(summary["unexplained_total_allocated"], 1_950 * MIB);
+    assert_eq!(summary["headline"]["unexplained_allocated"], 1_950 * MIB);
     assert_eq!(
-        summary["unexplained_top"][0]["path"],
+        summary["highlights"]["unexplained_top"][0]["path"],
         "C:\\Users\\fixture\\AppData\\Dataset"
     );
-    assert_eq!(summary["unexplained_top"][0]["allocated"], 900 * MIB);
     assert_eq!(
-        summary["unexplained_top"][1]["path"],
+        summary["highlights"]["unexplained_top"][0]["allocated"],
+        900 * MIB
+    );
+    assert_eq!(
+        summary["highlights"]["unexplained_top"][1]["path"],
         "C:\\Users\\fixture\\Offline"
     );
     assert_eq!(
-        summary["unexplained_top"][2]["path"],
+        summary["highlights"]["unexplained_top"][2]["path"],
         "C:\\Users\\fixture\\Transfer"
     );
 }
@@ -235,10 +238,14 @@ fn unexplained_excludes_all_aliases_of_storage_accounted_for_by_a_rule() {
     let index = fixture.finish();
     let findings = insights::collect(&index, index.root(), None, 100 * MIB, OBSERVED).unwrap();
     let summary = findings.summary(&index);
-    assert_eq!(summary["unexplained_top"][0]["path"], "C:\\Archive");
-    assert_eq!(summary["unexplained_total_allocated"], 100 * MIB);
-    assert_eq!(summary["total_allocated"], 500 * MIB);
-    assert_eq!(summary["total_reclaimable"], 0);
+    assert_eq!(
+        summary["highlights"]["unexplained_top"][0]["path"],
+        "C:\\Archive"
+    );
+    assert_eq!(summary["headline"]["unexplained_allocated"], 100 * MIB);
+    assert_eq!(summary["breakdown"]["classified_allocated"], 500 * MIB);
+    assert_eq!(summary["headline"]["reclaimable_safe"], 0);
+    assert_eq!(summary["headline"]["reclaimable_needs_review"], 0);
 }
 
 #[test]
@@ -257,7 +264,7 @@ fn overlapping_rules_claim_bytes_once_across_categories() {
     let matched = findings(&index, index.root());
     assert_eq!(matched.len(), 1);
     assert_eq!(matched[0]["rule"], "rust-target");
-    assert_eq!(matched[0]["total_reclaimable"], 180 * MIB);
+    assert_eq!(matched[0]["reclaimable"], 180 * MIB);
     assert!(
         insights::collect(&index, index.root(), Some("node"), 0, OBSERVED)
             .unwrap()
@@ -361,9 +368,12 @@ fn finding_reclaims_a_hardlink_only_when_all_locations_are_selected() {
     assert_eq!(whole.findings.len(), 1);
     assert_eq!(whole.findings[0].allocated, 200 * MIB);
     assert_eq!(whole.findings[0].reclaimable, 200 * MIB);
-    assert_eq!(whole.summary(&index)["total_allocated"], 200 * MIB);
+    assert_eq!(
+        whole.summary(&index)["breakdown"]["classified_allocated"],
+        200 * MIB
+    );
     let one = findings(&index, targets[0]);
-    assert_eq!(one[0]["total_reclaimable"], 0);
+    assert_eq!(one[0]["reclaimable"], 0);
 }
 
 #[test]
@@ -399,8 +409,8 @@ fn summary_counts_a_file_shared_between_two_findings_once() {
         .iter()
         .all(|finding| finding.allocated == 200 * MIB && finding.reclaimable == 0));
     let summary = whole.summary(&index);
-    assert_eq!(summary["total_allocated"], 200 * MIB);
-    let categories = summary["categories"].as_array().unwrap();
+    assert_eq!(summary["breakdown"]["classified_allocated"], 200 * MIB);
+    let categories = summary["breakdown"]["categories"].as_array().unwrap();
     assert_eq!(
         categories
             .iter()
@@ -588,6 +598,11 @@ fn embedded_rules_match_their_minimal_paths() {
         let matched = findings(&index, parent);
         assert_eq!(matched.len(), 1, "{rule}: {matched:?}");
         assert_eq!(matched[0]["rule"], rule);
-        assert_eq!(matched[0]["total_reclaimable"], 100 * MIB);
+        let expected = if matches!(rule, "wsl-disk" | "docker-desktop-disk") {
+            0
+        } else {
+            100 * MIB
+        };
+        assert_eq!(matched[0]["reclaimable"], expected, "{rule}");
     }
 }

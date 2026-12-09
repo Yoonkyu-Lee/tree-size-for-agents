@@ -46,14 +46,14 @@ pub struct Report {
 
 pub fn source_matches(index: &dyn Index, drives: &[Drive]) -> bool {
     let meta = index.meta();
-    !meta.volume_guid.is_empty()
-        && drives.iter().any(|drive| {
-            drive.letter.eq_ignore_ascii_case(&meta.volume)
-                && drive
-                    .volume_guid
-                    .trim_end_matches(['\\', '/'])
-                    .eq_ignore_ascii_case(meta.volume_guid.trim_end_matches(['\\', '/']))
-        })
+    target_is_source(index, drives, &meta.volume)
+}
+
+pub(crate) fn target_is_source(index: &dyn Index, drives: &[Drive], letter: &str) -> bool {
+    drives.iter().any(|drive| {
+        drive.letter.eq_ignore_ascii_case(letter)
+            && targets::same_guid(&drive.volume_guid, &index.meta().volume_guid)
+    })
 }
 
 struct Context<'a> {
@@ -80,14 +80,20 @@ pub fn plan(index: &dyn Index, drives: &[Drive], options: Options<'_>) -> Result
         return Err("The source snapshot does not match the mounted volume GUID.".to_owned());
     }
     if let Some(target) = options.target {
-        if targets::excluded(target, options.exclude) || target.eq_ignore_ascii_case(volume) {
+        if targets::excluded(target, options.exclude) || target_is_source(index, drives, target) {
             return Err(
                 "The requested target must differ from the source and cannot be excluded."
                     .to_owned(),
             );
         }
     }
-    let eligible = candidates(drives, volume, options.exclude, options.target);
+    let eligible = candidates(
+        drives,
+        volume,
+        &index.meta().volume_guid,
+        options.exclude,
+        options.target,
+    );
     let target_candidates: Vec<Value> = eligible.iter().filter(|drive| {
         options.target.is_none_or(|target| target.eq_ignore_ascii_case(&drive.letter))
             && (options.target.is_some() || drive.free >= options.min_size)
@@ -100,7 +106,11 @@ pub fn plan(index: &dyn Index, drives: &[Drive], options: Options<'_>) -> Result
         } else {
             "Separate non-system volume with observed free space."
         });
-        value["blocked_reason"] = json!(targets::health_problem(drive));
+        let acl_warning = targets::acl_warning(drive);
+        value["blocked_reason"] = json!(targets::health_problem(drive).or(acl_warning.as_deref()));
+        if let Some(warning) = acl_warning {
+            value["warning"] = json!(warning);
+        }
         value["suitability"] = json!(targets::suitability(drive));
         value
     }).collect();
@@ -374,6 +384,7 @@ fn summary(
     let largest_cleanup = work.iter().filter(cleanup).max_by_key(|item| number(item, "frees_on_source")).map(|item| json!({
         "id": item["id"], "path": item["subject"]["path"], "title": item["title"], "frees_on_source_h": item["frees_on_source_h"],
         "requires_review": item["requires_review"] == true, "source_age_days": item["evidence"]["source_age_days"],
+        "coverage_note": item["coverage_note"],
     }));
     let largest_review = work.iter().filter(|item| item["recommendation"] == "review")
         .max_by_key(|item| number(item, "potential_move_reclaimable"))
@@ -390,13 +401,6 @@ fn summary(
             )
         })
         .collect();
-    let targets: Vec<_> = candidates.iter().map(|target| json!({
-        "letter": target["letter"], "free_h": target["free_h"], "media": target["media"],
-        "bus": target["bus"], "detachable": target["detachable"], "blocked": target["blocked_reason"].is_string(),
-        "device_info_observed_at": target["device_info_observed_at"],
-        "device_info_age_s": target["device_info_age_s"],
-        "suitability": target["suitability"],
-    })).collect();
     let target_capacity = candidates
         .iter()
         .filter(|target| !target["blocked_reason"].is_string())
@@ -414,7 +418,8 @@ fn summary(
         .sum();
     let category_breakdown: Vec<_> = by_cleanup_category.into_iter()
         .map(|(category, bytes)| json!({"category": category, "frees_on_source": bytes, "frees_on_source_h": human(bytes)})).collect();
-    let free_after = free.saturating_add(cleanup_frees);
+    let safe_cleanup = cleanup_frees.saturating_sub(cleanup_review);
+    let free_after_safe = free.saturating_add(safe_cleanup);
     let project_groups: Vec<_> = observations.iter().filter(|row| row["kind"] == "project_group").take(3).map(|row| json!({
         "path": row["path"], "projects": row["detail"]["projects"], "allocated_h": row["allocated_h"],
     })).collect();
@@ -431,21 +436,27 @@ fn summary(
         .saturating_sub(project_groups.len());
     let unassigned = scope_allocated.saturating_sub(planned);
     json!({
-        "recommendations": by_recommendation, "target_candidates": targets,
-        "largest_cleanup": largest_cleanup, "largest_review": largest_review,
-        "cleanup_requiring_review": cleanup_review, "cleanup_requiring_review_h": human(cleanup_review),
-        "cleanup_breakdown": {"frees_on_source": cleanup_frees, "frees_on_source_h": human(cleanup_frees),
-            "eligible_insights_categories": category_breakdown,
-            "verified_parts_of_mixed_targets": mixed_target_reclaimable,
-            "verified_parts_of_mixed_targets_h": human(mixed_target_reclaimable),
-            "basis": "Eligible insights rules at the placement group threshold plus verified subfolders of mixed targets. Insights also counts review findings. Placement partitions shared files across work."},
-        "review_max_possible_move": review_max, "review_max_possible_move_h": human(review_max),
-        "source_free_before": free, "source_free_before_h": human(free),
-        "source_free_after_cleanup": free_after, "source_free_after_cleanup_h": human(free_after),
-        "total_frees": total_frees,
-        "planned_allocated": planned, "planned_allocated_h": human(planned),
-        "outside_work_allocated": unassigned, "outside_work_allocated_h": human(unassigned),
-        "project_groups": project_groups, "other_project_locations": other_groups, "other_projects": other_projects,
+        "headline": {
+            "cleanup_safe": safe_cleanup, "cleanup_needing_review": cleanup_review,
+            "review_max_possible_move": review_max,
+            "source_free": {"before": free, "after_safe_cleanup": free_after_safe},
+            "text": format!("Safe cleanup could free {}. Cleanup needing review could free {}. Up to {} could move after the questions are answered. Free space after safe cleanup would go from {} to {}.",
+                human(safe_cleanup), human(cleanup_review), human(review_max), human(free), human(free_after_safe)),
+        },
+        "highlights": {"largest_cleanup": largest_cleanup, "largest_review": largest_review},
+        "breakdown": {
+            "recommendations": by_recommendation,
+            "cleanup": {"frees_on_source": cleanup_frees, "frees_on_source_h": human(cleanup_frees),
+                "eligible_insights_categories": category_breakdown,
+                "verified_parts_of_mixed_targets": mixed_target_reclaimable,
+                "basis": "Eligible insights rules at the placement group threshold plus verified subfolders of mixed targets. Placement partitions shared files across work."},
+            "source_free_after_all_cleanup": free.saturating_add(cleanup_frees),
+            "total_frees": total_frees,
+            "planned_allocated": planned, "planned_allocated_h": human(planned),
+            "scope_allocated": scope_allocated, "scope_allocated_h": human(scope_allocated),
+            "outside_work_allocated": unassigned,
+            "project_groups": project_groups, "other_project_locations": other_groups, "other_projects": other_projects,
+        },
     })
 }
 
@@ -622,6 +633,13 @@ impl Context<'_> {
                 "Windows or boot depends on this path.",
             )));
         }
+        if self.profile_tool_state(stat) {
+            return Ok(Some(Profile::keep(
+                "tool_state",
+                "random",
+                "Developer tool state and configuration must remain available in the owning profile. Only separately recognized caches are considered for cleanup.",
+            )));
+        }
         if let Some(rule) = insights::storage_rule(index, stat, self.reference)? {
             let profile = self.from_rule(stat, rule);
             return Ok(Some(profile));
@@ -689,6 +707,36 @@ impl Context<'_> {
             )));
         }
         Ok(None)
+    }
+
+    fn profile_tool_state(&self, mut stat: Stat) -> bool {
+        let Some(users) = self.users else {
+            return false;
+        };
+        while let Some(parent) = stat.parent {
+            if self.index.stat(parent).parent == Some(users) {
+                return stat.kind == Kind::Dir
+                    && [
+                        ".claude",
+                        ".codex",
+                        ".vscode",
+                        ".vscode-insiders",
+                        ".cargo",
+                        ".rustup",
+                        ".nuget",
+                        ".gradle",
+                        ".docker",
+                        ".ssh",
+                        ".gnupg",
+                        ".npm",
+                        ".m2",
+                    ]
+                    .iter()
+                    .any(|name| self.index.name(stat.id).eq_ignore_ascii_case(name));
+            }
+            stat = self.index.stat(parent);
+        }
+        false
     }
 
     fn project_profile(&self, stat: Stat) -> Option<Profile> {
@@ -821,7 +869,7 @@ impl Context<'_> {
             }),
             _ => None,
         };
-        if policy != Policy::Eligible {
+        if policy != Policy::Eligible && !rule.active_disk_image() {
             profile.recommendation = Recommendation::Review;
             if profile.kind == "active_build_tree" {
                 profile.kind = "build_tree";
@@ -930,7 +978,7 @@ impl Context<'_> {
                         .into_iter().flatten().filter_map(|row| row["extension"].as_str())
                         .filter(|ext| !ext.is_empty()).collect::<Vec<_>>().join(", ");
                     if !extensions.is_empty() {
-                        return Some(format!("The largest file groups by count are {extensions}. Can this data be stored offline without disrupting its current consumers?"));
+                        return Some(format!("Can the {extensions} files be stored offline without disrupting their consumers?"));
                     }
                 }
                 profile.question.map(str::to_owned)
@@ -998,6 +1046,7 @@ impl Context<'_> {
             output
         });
         let mut potential_move = 0;
+        let mut review_blocked_reason = None;
         let if_yes = if mode == Recommendation::Review {
             let blocked = if source_gap {
                 Some("Source scope is incomplete.")
@@ -1008,24 +1057,18 @@ impl Context<'_> {
                     target.blocked_reason
                 })
             };
-            if blocked.is_none() {
-                potential_move = total.reclaimable;
-            }
-            let mut plan = json!({
-                "recommendation": "move", "target": destination.map(Destination::json),
-                "method": transfer_method,
-                "frees_on_source": potential_move, "frees_on_source_h": human(potential_move),
-                "needs_on_target": needs, "needs_on_target_h": human(needs),
-            });
-            if plan["method"].is_null() {
-                plan["recommendation"] = json!("archive_copy");
-                plan["method_note"] = json!("No supported relocation known; copy-and-verify applies only to independent data with the owner's approval.");
-            }
             if let Some(reason) = blocked {
-                plan["blocked"] = json!(true);
-                plan["blocked_reason"] = json!(reason);
+                review_blocked_reason = Some(reason);
+                None
+            } else {
+                potential_move = total.reclaimable;
+                Some(json!({
+                    "recommendation": "move", "target": destination.map(Destination::json),
+                    "method": transfer_method,
+                    "frees_on_source": potential_move, "frees_on_source_h": human(potential_move),
+                    "needs_on_target": needs, "needs_on_target_h": human(needs),
+                }))
             }
-            Some(plan)
         } else {
             None
         };
@@ -1114,7 +1157,12 @@ impl Context<'_> {
         }
         if let Some(plan) = if_yes {
             item["if_yes"] = plan;
+        }
+        if mode == Recommendation::Review {
             item["requires_review"] = json!(true);
+        }
+        if let Some(reason) = review_blocked_reason {
+            item["review_blocked_reason"] = json!(reason);
         }
         if let Some(question) = question {
             item["question"] = json!(question);

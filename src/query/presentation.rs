@@ -24,6 +24,50 @@ pub fn utc(seconds: i64) -> Option<String> {
         .map(|time| time.to_rfc3339_opts(SecondsFormat::Secs, true))
 }
 
+#[cfg(windows)]
+pub fn local_time(seconds: i64) -> Option<String> {
+    use chrono::{Datelike, FixedOffset, NaiveDate, Timelike};
+    use windows_sys::Win32::Foundation::SYSTEMTIME;
+    use windows_sys::Win32::System::Time::SystemTimeToTzSpecificLocalTimeEx;
+
+    let time = DateTime::from_timestamp(seconds, 0)?;
+    let utc = SYSTEMTIME {
+        wYear: time.year().try_into().ok()?,
+        wMonth: time.month() as u16,
+        wDayOfWeek: 0,
+        wDay: time.day() as u16,
+        wHour: time.hour() as u16,
+        wMinute: time.minute() as u16,
+        wSecond: time.second() as u16,
+        wMilliseconds: 0,
+    };
+    let mut local = std::mem::MaybeUninit::<SYSTEMTIME>::uninit();
+    if unsafe { SystemTimeToTzSpecificLocalTimeEx(std::ptr::null(), &utc, local.as_mut_ptr()) } == 0
+    {
+        return None;
+    }
+    let local = unsafe { local.assume_init() };
+    let wall_time =
+        NaiveDate::from_ymd_opt(local.wYear.into(), local.wMonth.into(), local.wDay.into())?
+            .and_hms_opt(
+                local.wHour.into(),
+                local.wMinute.into(),
+                local.wSecond.into(),
+            )?;
+    let offset = wall_time.and_utc().timestamp().checked_sub(seconds)?;
+    let offset = FixedOffset::east_opt(offset.try_into().ok()?)?;
+    Some(
+        time.with_timezone(&offset)
+            .to_rfc3339_opts(SecondsFormat::Secs, false),
+    )
+}
+
+#[cfg(not(windows))]
+pub fn local_time(seconds: i64) -> Option<String> {
+    DateTime::from_timestamp(seconds, 0)
+        .map(|time| time.to_rfc3339_opts(SecondsFormat::Secs, false))
+}
+
 pub fn age_days(seconds: i64, reference: i64) -> Option<u64> {
     (seconds != 0).then(|| reference.saturating_sub(seconds).max(0) as u64 / 86_400)
 }

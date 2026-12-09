@@ -9,8 +9,9 @@ use std::path::Path;
 use xxhash_rust::xxh3::{xxh3_128, Xxh3};
 
 const MAGIC: [u8; 8] = *b"TSAINDEX";
-const VERSION: u32 = 3;
-const CHECKSUM_BYTES: usize = size_of::<u128>();
+const EMBEDDED_RAW_VERSION: u32 = 3;
+const VERSION: u32 = 4;
+pub(super) const CHECKSUM_BYTES: usize = size_of::<u128>();
 
 // All integers are little-endian. The header and arrays are naturally aligned.
 #[repr(C)]
@@ -60,7 +61,7 @@ impl Layout {
             let groups = section(u64::from(header.groups) * 4)?;
             let names = section(u64::from(header.names))?;
             let meta = section(header.meta_len)?;
-            let raw = if header.version == VERSION {
+            let raw = if header.version == EMBEDDED_RAW_VERSION {
                 let padding = section(pad8(meta.end) as u64)?;
                 let end = usize::try_from(len).ok()?.checked_sub(CHECKSUM_BYTES)?;
                 let range = section(end.checked_sub(padding.end)? as u64)?;
@@ -151,7 +152,7 @@ struct MetaValue {
     stable_file_ids: Option<bool>,
 }
 
-pub(crate) fn write(index: &MemoryIndex, path: &Path, raw: Option<&raw::Image>) -> io::Result<()> {
+pub(crate) fn write(index: &MemoryIndex, path: &Path) -> io::Result<()> {
     if !cfg!(target_endian = "little") {
         return Err(invalid("snapshot format requires little-endian byte order"));
     }
@@ -169,29 +170,27 @@ pub(crate) fn write(index: &MemoryIndex, path: &Path, raw: Option<&raw::Image>) 
         names: index.names.len() as u32,
         meta_len: meta.len() as u64,
     };
+    write_sections(
+        path,
+        [
+            bytemuck::bytes_of(&header),
+            cast_slice(&index.nodes),
+            cast_slice(&index.children),
+            cast_slice(&index.groups),
+            index.names.as_bytes(),
+            &meta,
+        ],
+    )
+}
+
+pub(super) fn write_sections<'a>(
+    path: &Path,
+    sections: impl IntoIterator<Item = &'a [u8]>,
+) -> io::Result<()> {
     let file = OpenOptions::new().write(true).create_new(true).open(path)?;
     let mut writer = BufWriter::new(file);
     let mut hash = Xxh3::new();
-    let prefix = [
-        bytemuck::bytes_of(&header),
-        cast_slice(&index.nodes),
-        cast_slice(&index.children),
-        cast_slice(&index.groups),
-        index.names.as_bytes(),
-        &meta,
-    ];
-    let padding = [0; 8];
-    let raw_header = raw.map(raw::Image::header).transpose()?;
-    let raw_sections = raw
-        .zip(raw_header.as_ref())
-        .into_iter()
-        .flat_map(|(image, header)| image.sections(header));
-    let length = prefix.iter().map(|section| section.len()).sum();
-    for bytes in prefix
-        .into_iter()
-        .chain([&padding[..pad8(length)]])
-        .chain(raw_sections)
-    {
+    for bytes in sections {
         hash.update(bytes);
         writer.write_all(bytes)?;
     }
@@ -200,7 +199,7 @@ pub(crate) fn write(index: &MemoryIndex, path: &Path, raw: Option<&raw::Image>) 
     writer.get_ref().sync_all()
 }
 
-fn open_file(path: &Path) -> io::Result<File> {
+pub(super) fn open_file(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(windows)]
@@ -222,6 +221,13 @@ pub(crate) fn read_meta(path: &Path) -> io::Result<Meta> {
     file.take(layout.meta.len() as u64)
         .read_to_end(&mut metadata)?;
     decode_meta(&metadata, header.nodes)
+}
+
+pub(crate) fn has_embedded_raw(path: &Path) -> io::Result<bool> {
+    let mut file = open_file(path)?;
+    let mut header = Header::zeroed();
+    file.read_exact(bytemuck::bytes_of_mut(&mut header))?;
+    Ok(Layout::new(header, file.metadata()?.len())?.raw.is_some())
 }
 
 fn decode_meta(metadata: &[u8], nodes: u32) -> io::Result<Meta> {
@@ -305,12 +311,25 @@ impl Data {
 }
 
 impl Snapshot {
-    pub(crate) fn raw(&self) -> io::Result<Option<raw::View<'_>>> {
+    pub(crate) fn embedded_raw(&self) -> io::Result<Option<raw::View<'_>>> {
         self.layout
             .raw
             .clone()
             .map(|span| raw::View::decode(&self.data.bytes()[span]))
             .transpose()
+    }
+
+    pub(crate) fn write_without_embedded_raw(&self, path: &Path) -> io::Result<()> {
+        let bytes = self.data.bytes();
+        let mut header: Header = bytemuck::pod_read_unaligned(&bytes[..size_of::<Header>()]);
+        header.version = VERSION;
+        write_sections(
+            path,
+            [
+                bytemuck::bytes_of(&header),
+                &bytes[size_of::<Header>()..self.layout.meta.end],
+            ],
+        )
     }
 
     pub(crate) fn open(path: &Path, mmap: bool) -> io::Result<Self> {
@@ -474,4 +493,35 @@ pub(crate) fn overwrite_first_child_for_test(path: &Path) -> io::Result<()> {
     }
     file.seek(SeekFrom::Start(layout.children.start as u64))?;
     file.write_all(&NodeId::MAX.to_le_bytes())
+}
+
+#[cfg(test)]
+pub(crate) fn write_legacy_for_test(
+    current: &Path,
+    path: &Path,
+    raw: Option<&raw::Image>,
+) -> io::Result<()> {
+    let body = Snapshot::open(current, true)?;
+    let bytes = body.data.bytes();
+    let mut header: Header = bytemuck::pod_read_unaligned(&bytes[..size_of::<Header>()]);
+    header.version = if raw.is_some() {
+        EMBEDDED_RAW_VERSION
+    } else {
+        2
+    };
+    let rest = &bytes[size_of::<Header>()..body.layout.meta.end];
+    let prefix = [bytemuck::bytes_of(&header), rest];
+    if let Some(raw) = raw {
+        let header = raw.header()?;
+        let padding = [0u8; 8];
+        write_sections(
+            path,
+            prefix
+                .into_iter()
+                .chain([&padding[..pad8(body.layout.meta.end)]])
+                .chain(raw.sections(&header)),
+        )
+    } else {
+        write_sections(path, prefix)
+    }
 }

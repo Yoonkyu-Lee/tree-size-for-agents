@@ -1,6 +1,6 @@
 use super::*;
 use crate::index::{Index, IndexBuilder, Meta};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 
 const SIZE: usize = 1024;
 
@@ -224,7 +224,9 @@ fn update(parser: &mut Mft, disk: &[[u8; SIZE]], slot: u64) -> io::Result<Update
     };
     let mut bytes = *bytes;
     let record = parser
-        .parse(&mut bytes, slot, Some(cache), None, false)?
+        .parse(&mut bytes, slot, None, false, |parser, extension, _| {
+            parser.record(extension.index(), Purpose::Extension, Some(cache))
+        })?
         .unwrap();
     assert_eq!(record.reference, reply.reference);
     Ok(Update::Record(record))
@@ -255,12 +257,99 @@ fn journal(slots: &[u64]) -> BTreeSet<u64> {
         put(&mut record, 24, (100i64 + ordinal as i64).to_le_bytes());
         bytes.extend(record);
     }
-    let mut refs = HashSet::new();
+    let mut changes = usn::Changes::default();
     assert_eq!(
-        usn::read_batch(&bytes, 100, 500, &mut refs, 12).unwrap(),
+        usn::read_batch(&bytes, 100, 500, &mut changes, 12).unwrap(),
         500
     );
-    refs.into_iter().map(Reference::index).collect()
+    changes.records.into_iter().map(Reference::index).collect()
+}
+
+#[test]
+fn incremental_extension_uses_kernel_bytes_even_when_raw_identity_matches() {
+    let stale = disk_image(1);
+    let current = disk_image(2);
+    let mut parser = parser();
+    let Update::Record(stale_base) = update(&mut parser, &stale, 20).unwrap() else {
+        panic!()
+    };
+    assert_eq!(stale_base.details.allocated, 4 * 4096);
+    let mut base = current[20];
+    let record = parser
+        .parse(&mut base, 20, None, false, |disk, extension, owner| {
+            let mut reply = fixture_reply(extension.index(), &current[24]);
+            let decoded = file_record_reply(extension.index(), &reply)?;
+            assert_eq!(decoded.as_ref().unwrap().reference, extension);
+            assert!(disk
+                .kernel_extension(None, extension, owner, &mut reply)
+                .is_err());
+            disk.kernel_extension(decoded, extension, owner, &mut reply)
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.details.allocated, 6 * 4096);
+}
+
+#[test]
+fn stale_kernel_fixup_backups_require_matching_restored_raw_attributes() {
+    let mut current = disk_image(2)[24];
+    let mut kernel = current;
+    kernel[510..512].copy_from_slice(&current[50..52]);
+    kernel[1022..1024].copy_from_slice(&current[52..54]);
+    put(&mut kernel, 50, 0x1234u16.to_le_bytes());
+    assert!(ntfs::prepare_kernel_record(&mut kernel).is_err());
+    let mut stale = disk_image(1)[24];
+    assert!(ntfs::verify_restored_kernel_record(&mut kernel, &mut stale).is_err());
+    ntfs::verify_restored_kernel_record(&mut kernel, &mut current).unwrap();
+    let segment = Segment::open(&mut kernel).unwrap().unwrap();
+    assert_eq!(segment.reference(24), reference(24));
+    assert_eq!(segment.base, reference(20));
+}
+
+#[test]
+fn a_child_creation_refreshes_parent_index_allocation_without_a_parent_event() {
+    let mut parser = parser();
+    let disk = disk_image(0);
+    let image = pack(&full(&mut parser, &disk), 0).unwrap();
+    let mut disk = disk;
+    disk[16] = record(
+        true,
+        1,
+        0,
+        &[(5, "a")],
+        vec![allocated_attr(0xa0, 1, "", 3)],
+    );
+    disk[25] = record(
+        false,
+        1,
+        0,
+        &[(16, "new")],
+        vec![allocated_attr(DATA, 1, "", 1)],
+    );
+    let journal = usn::Changes {
+        records: [reference(25)].into(),
+        parents: [reference(16)].into(),
+    };
+    let (mut pending, parent_only) = changed_slots(&journal, &[]);
+    assert_eq!(parent_only, BTreeSet::from([16]));
+    // The fixture has no live fixed metadata beyond the root.
+    pending.retain(|slot| *slot >= 16);
+    let base = image.view();
+    let edits = apply_changes(
+        base.slots,
+        &extension_owners(&base).unwrap(),
+        pending,
+        2,
+        |slot| update(&mut parser, &disk, slot),
+    )
+    .unwrap();
+    let image = merge_edits(&base, base.slots, edits).unwrap();
+    let parent = image
+        .records
+        .iter()
+        .find(|row| row.reference == reference(16).0)
+        .unwrap();
+    assert_eq!(parent.metadata_clusters, 3);
 }
 
 fn index(entries: Vec<Entry>, optimized: bool) -> impl Index {

@@ -7,20 +7,21 @@ mod evidence;
 mod exclusion;
 mod help;
 mod output;
+mod placement_view;
 
 use std::io::Write;
 use std::panic::{self, AssertUnwindSafe};
 use std::thread;
 use std::time::Duration;
 
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 use crate::drives::{self, Drive};
 use crate::index::{flags, Index, NodeId};
 use crate::insights;
 use crate::job::{self, JobError, Phase, Status};
 use crate::placement;
-use crate::query::presentation::{age_days, human, now, utc};
+use crate::query::presentation::{age_days, human, local_time, now, utc};
 use crate::query::{self, NodeRow, TypeRow};
 use args::{Command, Options, Section};
 use output::{Cursor, Frame, Rows};
@@ -138,7 +139,7 @@ pub fn run_readonly(args: &[String], exclude: &[String]) -> (i32, Vec<u8>) {
                 "--max-bytes must not exceed 262144 for the read-only API.",
             ));
         }
-        execute(options, None, exclude)
+        execute(options, None, exclude, &mut String::new())
     }))
     .unwrap_or_else(|_| Err(Error::internal("The read-only query panicked.")));
     response(result, args.iter().any(|arg| arg == "--pretty"), None)
@@ -148,6 +149,7 @@ fn execute(
     mut options: Options,
     evidence_id: Option<&str>,
     additional_exclusions: &[String],
+    evidence_volume_guid: &mut String,
 ) -> Result<Vec<u8>, Error> {
     exclusion::apply(&mut options, additional_exclusions)?;
     let volume = format!("{}:", options.volume);
@@ -201,10 +203,15 @@ fn execute(
                 evidence_id,
             );
         }
-        Command::Diff { .. } => return changes::execute(&options, &volume, evidence_id),
+        Command::Diff { .. } => {
+            return changes::execute(&options, &volume, evidence_id, evidence_volume_guid)
+        }
         _ => {}
     }
     let index = job::open_latest(&volume).map_err(|error| job_error(error, &volume, false))?;
+    if evidence_id.is_some() {
+        evidence_volume_guid.clone_from(&index.meta().volume_guid);
+    }
     let status = job::status(&volume).map_err(|error| job_error(error, &volume, false))?;
     if matches!(options.command, Command::Placement { .. }) {
         let previous =
@@ -315,10 +322,40 @@ fn status_json(status: &Status) -> Value {
         "entries_seen": status.entries_seen,
         "progress": status.progress,
         "failure": failure,
-        "incremental_fallback": status.incremental_fallback,
+        "incremental_fallback": status.incremental_fallback.as_ref().map(|reason| format!(
+            "{}. A full scan was used instead. The fallback does not affect the published result.",
+            reason.trim().trim_end_matches('.')
+        )),
+        "query_note": "Queries read the last fully published snapshot. Refreshing means a newer snapshot is being prepared.",
         "latest_snapshot_id": status.latest_snapshot_id,
         "latest_snapshot_at": status.latest_snapshot_at.and_then(utc),
     })
+}
+
+#[cfg(test)]
+#[test]
+fn status_explains_queries_and_incremental_fallback() {
+    let value = status_json(&Status {
+        volume: "C:".into(),
+        scan_id: Some("incoming".into()),
+        phase: Phase::Scanning,
+        backend: Some("mft".into()),
+        started_at: 0,
+        elapsed_ms: 0,
+        entries_seen: 0,
+        progress: None,
+        latest_snapshot_id: Some("published".into()),
+        latest_snapshot_at: None,
+        incremental_fallback: Some("The USN journal was replaced.".into()),
+    });
+    assert_eq!(value["latest_snapshot_id"], "published");
+    assert!(value["query_note"]
+        .as_str()
+        .unwrap()
+        .contains("last fully published snapshot"));
+    let fallback = value["incremental_fallback"].as_str().unwrap();
+    assert!(fallback.contains("The USN journal was replaced. A full scan was used instead."));
+    assert!(fallback.contains("does not affect the published result"));
 }
 
 fn refreshing(phase: &Phase) -> bool {
@@ -329,6 +366,7 @@ fn set_freshness(snapshot: &mut Value, observed_at: Option<i64>, volume: &str, r
     let observed_at = observed_at.filter(|&timestamp| timestamp != 0);
     let age_s = observed_at.map(|timestamp| now().saturating_sub(timestamp).max(0));
     snapshot["observed_at"] = json!(observed_at.and_then(utc));
+    snapshot["observed_local"] = json!(observed_at.and_then(local_time));
     snapshot["age_s"] = json!(age_s);
     snapshot["refreshing"] = json!(refreshing);
     if age_s.is_some_and(|age| age >= 86_400) {
@@ -341,8 +379,6 @@ fn set_freshness(snapshot: &mut Value, observed_at: Option<i64>, volume: &str, r
 fn snapshot_json(index: &dyn Index, is_refreshing: bool) -> Value {
     let meta = index.meta();
     let volume_used = meta.volume_size.saturating_sub(meta.volume_free);
-    let allocated = index.stat(index.root()).allocated;
-    let mut unobserved = i128::from(volume_used) - i128::from(allocated);
     let mut snapshot = json!({
         "id": meta.snapshot_id,
         "volume": meta.volume,
@@ -359,9 +395,6 @@ fn snapshot_json(index: &dyn Index, is_refreshing: bool) -> Value {
         snapshot["incremental"] = json!(incremental);
     }
     if let Some(accounting) = &meta.accounting {
-        unobserved = i128::from(accounting.physical_used_bytes)
-            - i128::from(allocated)
-            - i128::from(accounting.non_data_metadata_bytes);
         for (field, bytes) in [
             ("physical_used", accounting.physical_used_bytes),
             ("reserved_free", accounting.reserved_free_bytes),
@@ -372,7 +405,7 @@ fn snapshot_json(index: &dyn Index, is_refreshing: bool) -> Value {
         }
         snapshot["accounting_observed_at"] = json!(utc(accounting.observed_at));
     }
-    let unobserved = unobserved.max(0) as u64;
+    let unobserved = unobserved_bytes(index);
     snapshot["unobserved"] = json!(unobserved);
     snapshot["unobserved_h"] = json!(human(unobserved));
     set_freshness(
@@ -381,6 +414,41 @@ fn snapshot_json(index: &dyn Index, is_refreshing: bool) -> Value {
         &meta.volume,
         is_refreshing,
     );
+    snapshot
+}
+
+fn unobserved_bytes(index: &dyn Index) -> u64 {
+    let meta = index.meta();
+    let usage = meta.accounting.as_ref().map_or_else(
+        || meta.volume_size.saturating_sub(meta.volume_free),
+        |accounting| {
+            accounting
+                .physical_used_bytes
+                .saturating_sub(accounting.non_data_metadata_bytes)
+        },
+    );
+    usage.saturating_sub(index.stat(index.root()).allocated)
+}
+
+fn compact_snapshot(index: &dyn Index, is_refreshing: bool) -> Value {
+    let meta = index.meta();
+    let mut snapshot = json!({"id": meta.snapshot_id});
+    set_freshness(
+        &mut snapshot,
+        Some(meta.finished_at),
+        &meta.volume,
+        is_refreshing,
+    );
+    // A small accounting residual is expected on a live volume.
+    let incomplete = index.stat(index.root()).flags & flags::INCOMPLETE != 0
+        || !meta.gaps.is_empty()
+        || unobserved_bytes(index) >= 256 << 20;
+    if !is_refreshing {
+        snapshot.as_object_mut().unwrap().remove("refreshing");
+    }
+    if incomplete {
+        snapshot["incomplete"] = json!(true);
+    }
     snapshot
 }
 
@@ -521,7 +589,7 @@ fn execute_query(
     } else {
         meta.finished_at
     };
-    let snapshot = snapshot_json(index, is_refreshing);
+    let snapshot = compact_snapshot(index, is_refreshing);
     let stat = index.stat(scope);
     let mut data = json!({
         "path": index.path(scope),
@@ -532,6 +600,7 @@ fn execute_query(
     if stat.flags & flags::INCOMPLETE != 0 {
         data["incomplete"] = json!(true);
     }
+    let mut fields = Map::new();
     let (rows, limit) = match &options.command {
         Command::Top { limit, order, kind } => {
             let children_allocated: u64 = query::children_stats(index, scope)
@@ -590,9 +659,9 @@ fn execute_query(
             min_size,
             only,
         } => {
-            data.as_object_mut()
-                .expect("query data is an object")
-                .remove("items");
+            for field in ["items", "scope_allocated", "scope_allocated_h"] {
+                data.as_object_mut().unwrap().remove(field);
+            }
             data["findings"] = json!([]);
             data["unexplained"] = json!([]);
             let mut findings =
@@ -605,18 +674,20 @@ fn execute_query(
                     .filter(|finding| finding.cleanup())
                     .count();
                 let review = findings.findings.len() - cleanup;
-                let sections = report_sections(
+                data["summary"] = findings.summary(index);
+                data["summary"]["breakdown"]["min_size"] = json!(min_size);
+                data["summary"]["breakdown"]["scope_allocated"] = json!(stat.allocated);
+                data["summary"]["breakdown"]["scope_allocated_h"] = json!(human(stat.allocated));
+                report_navigation(
+                    &mut data,
+                    &mut fields,
                     options,
-                    data["path"].as_str().unwrap(),
                     &[
                         ("cleanup", cleanup),
                         ("review", review),
                         ("unexplained", findings.unexplained.len()),
                     ],
                 );
-                data["summary"] = findings.summary(index);
-                data["summary"]["min_size"] = json!(min_size);
-                data["summary"]["sections"] = sections;
             }
             if let Some(section) = only {
                 findings.findings.retain(|finding| match section {
@@ -634,9 +705,18 @@ fn execute_query(
             min_size,
             target,
             only,
+            item,
         } => {
             let input = placement
                 .ok_or_else(|| Error::bad("Placement requires connected drive information."))?;
+            if target
+                .as_deref()
+                .is_some_and(|letter| placement::target_is_source(index, input.drives, letter))
+            {
+                return Err(Error::bad(
+                    "The target drive letter identifies the source volume.",
+                ));
+            }
             let mut report = placement::plan(
                 index,
                 input.drives,
@@ -650,34 +730,31 @@ fn execute_query(
                 },
             )
             .map_err(Error::internal)?;
-            data.as_object_mut()
-                .expect("query data is an object")
-                .remove("items");
+            let mut candidates = placement_view::candidates(&report, target.as_deref());
+            if let Some(id) = item {
+                let (data, fields) =
+                    placement_view::detail(&report, candidates, id, &data["path"])?;
+                return Frame {
+                    snapshot,
+                    data,
+                    max_bytes: options.max_bytes,
+                    pretty: options.pretty,
+                    evidence_id,
+                }
+                .encode_with(fields);
+            }
+            if matches!(only, Some(section) if !matches!(section, Section::Summary)) {
+                placement_view::compact_candidates(&mut candidates);
+            }
+            for field in ["items", "scope_allocated", "scope_allocated_h"] {
+                data.as_object_mut().unwrap().remove(field);
+            }
             data["work"] = json!([]);
             data["kept"] = json!([]);
             data["observations"] = json!([]);
-            let mut candidates: Vec<_> = report.candidates.iter().map(|candidate| json!({
-                "letter": candidate["letter"], "volume_guid": candidate["volume_guid"],
-                "free": candidate["free"], "free_h": candidate["free_h"],
-                "detachable": candidate["detachable"], "model": candidate["model"],
-                "media": candidate["media"], "bus": candidate["bus"], "health": candidate["health"],
-                "rotation_rpm": candidate["rotation_rpm"], "suitability": candidate["suitability"],
-                "blocked_reason": candidate["blocked_reason"],
-                "device_info_observed_at": candidate["device_info_observed_at"],
-                "device_info_age_s": candidate["device_info_age_s"],
-            })).collect();
-            if candidates.is_empty() {
-                if let Some(target) = target {
-                    candidates.push(json!({
-                        "letter": target, "volume_guid": null, "free": null,
-                        "device_info_observed_at": null, "device_info_age_s": null,
-                    }));
-                }
+            if !matches!(only, Some(Section::Kept | Section::Observations)) {
+                fields.insert("target_candidates".to_owned(), json!(candidates));
             }
-            data["target_candidate_count"] = json!(candidates.len());
-            data["target_candidates"] = json!(candidates);
-            data["total_frees"] = json!(report.total_frees);
-            data["total_frees_h"] = json!(human(report.total_frees));
             if cursor.offset == 0 && matches!(only, None | Some(Section::Summary)) {
                 let count = |recommendation: &str| {
                     report
@@ -686,9 +763,12 @@ fn execute_query(
                         .filter(|item| item["recommendation"] == recommendation)
                         .count()
                 };
-                let sections = report_sections(
+                data["summary"] = report.summary.clone();
+                data["summary"]["breakdown"]["cleanup"]["min_size"] = json!(min_size);
+                report_navigation(
+                    &mut data,
+                    &mut fields,
                     options,
-                    data["path"].as_str().unwrap(),
                     &[
                         ("cleanup", count("cleanup")),
                         ("review", count("review")),
@@ -696,32 +776,7 @@ fn execute_query(
                         ("observations", report.observations.len()),
                     ],
                 );
-                data["summary"] = report.summary.clone();
-                data["summary"]["cleanup_breakdown"]["min_size"] = json!(min_size);
-                data["summary"]["sections"] = sections;
             }
-            if let Some(churn) = &report.churn {
-                data["churn"] = churn.clone();
-            }
-            data["work_count"] = json!(report.work.len());
-            data["observation_count"] = json!(report.observations.len());
-            let mut recommendations = std::collections::BTreeMap::new();
-            for item in &report.work {
-                if let Some(kind) = item["recommendation"].as_str() {
-                    *recommendations.entry(kind).or_insert(0) += 1;
-                }
-            }
-            if !report.kept.is_empty() {
-                recommendations.insert("keep_on_ssd", report.kept.len());
-            }
-            data["recommendation_counts"] = json!(recommendations);
-            let mut observation_counts = std::collections::BTreeMap::new();
-            for item in &report.observations {
-                if let Some(kind) = item["kind"].as_str() {
-                    *observation_counts.entry(kind).or_insert(0) += 1;
-                }
-            }
-            data["observation_counts"] = json!(observation_counts);
             if let Some(section) = only {
                 report.work.retain(|item| match section {
                     Section::Cleanup => item["recommendation"] == "cleanup",
@@ -753,10 +808,15 @@ fn execute_query(
         pretty: options.pretty,
         evidence_id,
     }
-    .paginate_with_summary(&rows, rows.len().min(limit), cursor, summary_paging)
+    .paginate_with_fields(&rows, rows.len().min(limit), cursor, summary_paging, fields)
 }
 
-fn report_sections(options: &Options, path: &str, sections: &[(&str, usize)]) -> Value {
+fn report_navigation(
+    data: &mut Value,
+    fields: &mut Map<String, Value>,
+    options: &Options,
+    sections: &[(&str, usize)],
+) {
     let (command, qualifiers, min_size, default_min_size) = match &options.command {
         Command::Insights {
             category, min_size, ..
@@ -776,6 +836,7 @@ fn report_sections(options: &Options, path: &str, sections: &[(&str, usize)]) ->
         ),
         _ => unreachable!("report sections"),
     };
+    let path = data["path"].as_str().unwrap();
     let mut command = format!("tsa {command} '{}'", path.replace('\'', "''"));
     if let Some(qualifiers) = qualifiers {
         command.push_str(&qualifiers);
@@ -783,19 +844,25 @@ fn report_sections(options: &Options, path: &str, sections: &[(&str, usize)]) ->
     if min_size != default_min_size {
         command.push_str(&format!(" --min-size {min_size}"));
     }
-    for volume in &options.exclude {
-        command.push_str(&format!(" --exclude {volume}"));
-    }
-    let fields = sections
-        .iter()
+    data["summary"]["sections"] = Value::Object(
+        sections
+            .iter()
+            .map(|&(name, count)| (name.to_owned(), json!({"count": count})))
+            .collect(),
+    );
+    fields.insert("view".into(), json!("summary"));
+    fields.insert("next".into(), json!(sections.iter().filter(|(_, count)| *count > 0)
         .map(|&(name, count)| {
-            (
-                name,
-                json!({"count": count, "command": format!("{command} --only {name}")}),
-            )
-        })
-        .collect::<std::collections::BTreeMap<_, _>>();
-    json!(fields)
+            let purpose = match name {
+                "cleanup" => "Inspect cleanup candidates and approval conditions",
+                "review" => "Read the questions and any conditional plans",
+                "kept" => "See what should stay available on this volume",
+                "observations" => "Inspect project and profile observations",
+                "unexplained" => "Inspect the largest unexplained paths",
+                _ => unreachable!("report section"),
+            };
+            json!({"why": format!("{purpose} ({count} items)."), "command": format!("{command} --only {name}")})
+        }).collect::<Vec<_>>()));
 }
 
 enum ResultRows {
@@ -858,10 +925,16 @@ impl Rows for QueryRows<'_> {
                 .iter()
                 .map(|finding| finding.summary_allocated)
                 .sum();
-            let reclaimable: u64 = findings.iter().map(|finding| finding.reclaimable).sum();
+            let (safe, review) = findings.iter().fold((0, 0), |(safe, review), finding| {
+                if finding.cleanup() {
+                    (safe + finding.reclaimable, review)
+                } else {
+                    (safe, review + finding.reclaimable)
+                }
+            });
             let unexplained_allocated: u64 = unexplained.iter().map(|row| row.allocated).sum();
-            rest["reclaimable"] = json!(reclaimable);
-            rest["reclaimable_h"] = json!(human(reclaimable));
+            rest["reclaimable_safe"] = json!(safe);
+            rest["reclaimable_needs_review"] = json!(review);
             rest["findings"] = json!({"count": findings.len(), "allocated": allocated, "allocated_h": human(allocated)});
             rest["unexplained"] = json!({"count": unexplained.len(), "allocated": unexplained_allocated, "allocated_h": human(unexplained_allocated)});
         }
@@ -920,24 +993,17 @@ impl Rows for QueryRows<'_> {
             }
             ResultRows::Placement(report) => {
                 if let Some(item) = report.work.get(position) {
-                    let mut item = item.clone();
-                    if location_limit < 3 {
-                        if let Some(locations) = item["locations"].as_array_mut() {
-                            let truncated = locations.len() > location_limit;
-                            locations.truncate(location_limit);
-                            if truncated {
-                                item["details_truncated"] = json!(true);
-                            }
-                        }
-                    }
-                    return ("work", item);
+                    return ("work", placement_view::row("work", item));
                 }
                 let position = position - report.work.len();
                 if let Some(item) = report.kept.get(position) {
-                    return ("kept", item.clone());
+                    return ("kept", placement_view::row("kept", item));
                 }
                 let position = position - report.kept.len();
-                ("observations", report.observations[position].clone())
+                (
+                    "observations",
+                    placement_view::row("observations", &report.observations[position]),
+                )
             }
         }
     }

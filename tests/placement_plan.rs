@@ -227,6 +227,116 @@ fn failing_device_or_bad_sectors_blocks_transfer() {
 }
 
 #[test]
+fn copy_plans_preserve_dacls_and_block_destinations_without_ntfs_acls() {
+    let mut builder = IndexBuilder::new(index("acl", 0).meta().clone());
+    let mut file_id = 0;
+    let mut add = |parent, name: &str, kind, allocated| {
+        file_id += 1;
+        builder
+            .push(Entry {
+                parent,
+                name: name.to_owned(),
+                kind,
+                flags: 0,
+                logical: allocated,
+                allocated,
+                created: TIME - 86_400,
+                modified: TIME - 86_400,
+                file_id,
+                links: 1,
+            })
+            .unwrap()
+    };
+    let root = add(None, "C:", Kind::Dir, 0);
+    let folder = add(Some(root), "Unclassified", Kind::Dir, 0);
+    add(Some(folder), "private.blob", Kind::File, 2 * GIB);
+    add(Some(root), "private.mp4", Kind::File, 2 * GIB);
+    let current = builder.build().unwrap();
+    let mut drives = [drive("C:", "c-guid", true), drive("D:", "d-guid", false)];
+    let cases = [
+        ("C:\\Unclassified", "verified-robocopy", "/T /L"),
+        ("C:\\private.mp4", "verified-file-copy", "/L"),
+    ];
+    let ntfs = report(&current, None, &drives, Some("D:"));
+    for (path, method_id, acl_options) in cases {
+        let item = action(&ntfs, path);
+        let plan = item.get("if_yes").unwrap_or(item);
+        assert!(plan.get("blocked").is_none(), "{plan}");
+        let method = &plan["method"];
+        assert_eq!(method["id"], method_id);
+        assert!(method["steps"].as_array().unwrap().iter().any(|step| {
+            step["command"].as_str().is_some_and(|command| {
+                command
+                    .split_ascii_whitespace()
+                    .any(|flag| flag == "/COPY:DATS")
+            })
+        }));
+        assert!(method["steps"].as_array().unwrap().iter().any(|step| {
+            step["verify"].as_str().is_some_and(|verify| {
+                [
+                    "icacls",
+                    acl_options,
+                    "DACL",
+                    "inheritance",
+                    "Stop on differences",
+                ]
+                .iter()
+                .all(|part| verify.contains(part))
+            })
+        }));
+        let preconditions = method["preconditions"].to_string();
+        for condition in ["authorized users", "READ_CONTROL", "WRITE_DAC"] {
+            assert!(preconditions.contains(condition), "{preconditions}");
+        }
+    }
+
+    drives[1].filesystem = "exFAT".into();
+    let exfat = report(&current, None, &drives, Some("D:"));
+    assert!(exfat.candidates[0]["warning"]
+        .as_str()
+        .unwrap()
+        .contains("exFAT cannot preserve NTFS ACLs"));
+    for (path, _, _) in cases {
+        let item = action(&exfat, path);
+        assert!(item.get("if_yes").is_none());
+        assert_eq!(item["frees_on_source"], 0);
+        assert!(item["review_blocked_reason"]
+            .to_string()
+            .contains("exFAT cannot preserve NTFS ACLs"));
+    }
+}
+
+#[test]
+fn target_alias_of_source_volume_is_never_offered_or_accepted() {
+    let current = index("source-alias", 0);
+    let drives = [
+        drive("C:", "c-guid", true),
+        drive("D:", "C-GUID\\", false),
+        drive("F:", "C-GUID", false),
+        drive("G:", "g-guid", false),
+    ];
+    let automatic = report(&current, None, &drives, None);
+    assert_eq!(automatic.candidates.len(), 1);
+    assert_eq!(automatic.candidates[0]["letter"], "G:");
+    assert_eq!(
+        action(&automatic, "C:\\Users\\test\\Unclassified")["if_yes"]["target"]["letter"],
+        "G:"
+    );
+
+    for alias in ["D:", "F:"] {
+        let args = ["placement", "C:/", "--target", alias].map(str::to_owned);
+        let (code, bytes) = placement_snapshot(&current, &drives, None, &host(), &args);
+        let result: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(code, 2, "{result}");
+        assert_eq!(result["error"]["code"], "BAD_ARGS");
+        assert!(result["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("source volume"));
+    }
+}
+
+#[test]
 fn stale_target_health_is_reported_and_requires_an_elevated_recheck() {
     let current = index("current", 0);
     let now = tsa::query::presentation::now();
@@ -246,15 +356,32 @@ fn stale_target_health_is_reported_and_requires_an_elevated_recheck() {
         let (code, bytes) = placement_snapshot(&current, &drives, None, &host(), &args);
         let page: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(code, 0, "{page}");
-        let item = page["data"]["work"]
+        let mut list_args = args.to_vec();
+        list_args.extend([
+            "--cursor".into(),
+            page["page"]["next_cursor"].as_str().unwrap().into(),
+        ]);
+        let (code, bytes) = placement_snapshot(&current, &drives, None, &host(), &list_args);
+        let list: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(code, 0, "{list}");
+        let item = list["data"]["work"]
             .as_array()
             .unwrap()
             .iter()
-            .find(|item| item["subject"]["path"] == "C:\\WindowsImageBackup")
+            .find(|item| item["path"] == "C:\\WindowsImageBackup")
             .unwrap();
         assert_eq!(item["blocked"] == true, !ok);
         let timestamp = tsa::query::presentation::utc(observed).unwrap();
-        for target in [&item["target"], &page["data"]["target_candidates"][0]] {
+        let mut detail_args = args.to_vec();
+        detail_args.extend(["--item".to_owned(), item["id"].as_str().unwrap().to_owned()]);
+        let (code, bytes) = placement_snapshot(&current, &drives, None, &host(), &detail_args);
+        let detail: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(code, 0, "{detail}");
+        assert_eq!(detail["data"]["item"]["target"], "D:");
+        for target in [
+            &detail["target_candidates"][0],
+            &page["target_candidates"][0],
+        ] {
             assert_eq!(target["device_info_observed_at"], timestamp);
             assert_eq!(
                 target["device_info_age_s"].as_i64().unwrap() >= 86_400,
@@ -262,7 +389,7 @@ fn stale_target_health_is_reported_and_requires_an_elevated_recheck() {
             );
         }
         assert_eq!(
-            item["method"]["preconditions"]
+            detail["methods"]["windows-image-backup"]["preconditions"]
                 .as_array()
                 .unwrap()
                 .contains(&warning),
@@ -349,7 +476,8 @@ fn root_system_metadata_is_kept_and_archive_review_has_verified_steps() {
     }
     let archive = add(Some(root), "ArchiveBox", Kind::Dir, 0);
     add(Some(archive), "old.tar", Kind::File, 2 * GIB);
-    add(Some(archive), "other.gz", Kind::File, 2 * GIB);
+    add(Some(archive), "other.gz", Kind::File, GIB);
+    add(Some(archive), "another.gz", Kind::File, 1 << 20);
     let project = add(Some(root), "Ancient", Kind::Dir, 0);
     add(Some(project), "Cargo.toml", Kind::File, 4096);
     add(Some(project), "source.rs", Kind::File, 2 * GIB);
@@ -374,10 +502,11 @@ fn root_system_metadata_is_kept_and_archive_review_has_verified_steps() {
             .len(),
         2
     );
-    assert_eq!(
-        archive["evidence"]["top_extensions"][0]["share_of_files_percent"],
-        50
-    );
+    let largest_extension = &archive["evidence"]["top_extensions"][0];
+    assert_eq!(largest_extension["extension"], "tar");
+    assert_eq!(largest_extension["allocated"], 2 * GIB);
+    assert_eq!(largest_extension["share_of_allocated_percent"], 66);
+    assert_eq!(largest_extension["share_of_files_percent"], 33);
     assert!(archive["question"].as_str().unwrap().contains("archives"));
     assert_eq!(archive["evidence"]["oldest_modified_age_days"], 40);
     let project = action(&plan, "C:\\Ancient");
@@ -409,43 +538,75 @@ fn active_project_cleanup_uses_the_group_threshold_and_counts_each_byte_once() {
     let (code, bytes) = placement_snapshot(&current, &drives, None, &host(), &args);
     assert_eq!(code, 0, "{}", String::from_utf8_lossy(&bytes));
     let page: Value = serde_json::from_slice(&bytes).unwrap();
-    let work = page["data"]["work"].as_array().unwrap();
+    assert_eq!(page["view"], "summary");
+    assert!(page["data"].get("work").is_none());
+    let mut list_args = args.clone();
+    list_args.extend([
+        "--cursor".into(),
+        page["page"]["next_cursor"].as_str().unwrap().into(),
+    ]);
+    let (code, bytes) = placement_snapshot(&current, &drives, None, &host(), &list_args);
+    let list: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(code, 0, "{list}");
+    let work = list["data"]["work"].as_array().unwrap();
     let group = &work[0];
     assert_eq!(group["recommendation"], "cleanup");
-    assert_eq!(group["subject"]["path"], "C:\\WorkProject");
-    assert_eq!(group["location_count"], 2);
+    assert_eq!(group["path"], "C:\\WorkProject");
     assert_eq!(group["frees_on_source"], 3 * GIB);
-    assert!(group["evidence"]["recent_source_activity"].is_string());
+    assert_eq!(group["likely_recreated"], true);
     assert_eq!(
-        page["data"]["summary"]["recommendations"]["keep_on_ssd"]["allocated"],
+        page["data"]["summary"]["breakdown"]["recommendations"]["keep_on_ssd"]["allocated"],
         9 * GIB + 4096
     );
     assert_eq!(
-        page["data"]["summary"]["source_free_after_cleanup"],
+        page["data"]["summary"]["headline"]["source_free"]["after_safe_cleanup"],
         7003 * GIB
     );
     assert!(
-        page["data"]["summary"]["planned_allocated"]
+        page["data"]["summary"]["breakdown"]["planned_allocated"]
             .as_u64()
             .unwrap()
             <= current.stat(current.root()).allocated
     );
     let download = work
         .iter()
-        .find(|item| item["subject"]["path"] == "C:\\Users\\test\\Downloads")
+        .find(|item| item["path"] == "C:\\Users\\test\\Downloads")
         .unwrap();
-    assert_eq!(download["if_yes"]["recommendation"], "move");
-    assert_eq!(download["if_yes"]["method"]["id"], "windows-known-folder");
-    let preconditions = download["if_yes"]["method"]["preconditions"].to_string();
+    assert_eq!(download["if_yes"]["method"], "windows-known-folder");
+    assert_eq!(download["if_yes"]["target"], "D:");
+    let mut detail_args = args.clone();
+    detail_args.extend([
+        "--item".to_owned(),
+        download["id"].as_str().unwrap().to_owned(),
+    ]);
+    let (code, bytes) = placement_snapshot(&current, &drives, None, &host(), &detail_args);
+    let detail: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(code, 0, "{detail}");
+    let plan = &detail["data"]["item"]["if_yes"];
+    assert_eq!(plan["recommendation"], "move");
+    assert_eq!(plan["method"], "windows-known-folder");
+    assert_eq!(plan["target"], "D:");
+    assert_eq!(plan["bindings"]["source"], "C:\\Users\\test\\Downloads");
+    assert_eq!(detail["target_candidates"][0]["volume_guid"], "d-guid");
+    let method = &detail["methods"]["windows-known-folder"];
+    assert_eq!(detail["methods"].as_object().unwrap().len(), 1);
+    assert!(method["steps"].is_array() && method["undo"].is_array() && method["docs"].is_string());
+    let preconditions = method["preconditions"].to_string();
     assert!(!preconditions.contains("already holds"));
     assert_eq!(
-        page["data"]["summary"]["cleanup_breakdown"]["frees_on_source"],
-        page["data"]["total_frees"]
+        page["data"]["summary"]["breakdown"]["cleanup"]["frees_on_source"],
+        page["data"]["summary"]["headline"]["cleanup_safe"]
     );
-    assert!(page["data"]["summary"]["sections"]["review"]["command"]
-        .as_str()
+    assert!(page["next"]
+        .as_array()
         .unwrap()
-        .contains("--only review"));
+        .iter()
+        .any(|step| step["command"].as_str().unwrap().ends_with("--only review")));
+    assert!(page["next"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|step| !step["command"].as_str().unwrap().contains("--exclude")));
     let mut args = args;
     args.extend(["--only".to_owned(), "review".to_owned()]);
     let (code, bytes) = placement_snapshot(&current, &drives, None, &host(), &args);
@@ -458,7 +619,8 @@ fn active_project_cleanup_uses_the_group_threshold_and_counts_each_byte_once() {
         .as_array()
         .unwrap()
         .iter()
-        .all(|item| item["recommendation"] == "review" && item["if_yes"].is_object()));
+        .all(|item| item["recommendation"] == "review"
+            && (item["if_yes"].is_object() || item["review_blocked_reason"].is_string())));
     assert!(filtered["data"]["work"]
         .as_array()
         .unwrap()
@@ -499,15 +661,15 @@ fn minimum_placement_pages_keep_exact_work_and_observation_totals() {
         page
     };
     let mut page = run(&args[..]);
-    assert_eq!(page["data"]["summary_only"], true);
-    assert!(page["data"]["summary"]["source_free_after_cleanup"].is_number());
+    assert_eq!(page["view"], "summary");
+    assert!(page["data"]["summary"]["headline"]["source_free"]["after_safe_cleanup"].is_number());
     let sections = ["work", "kept", "observations"];
     let count = page["rest"]["count"].as_u64().unwrap();
     let mut remaining = count;
-    while let Some(cursor) = page["next_cursor"].as_str() {
+    while let Some(cursor) = page["page"]["next_cursor"].as_str() {
         let request = [&args[..], &["--cursor".to_owned(), cursor.to_owned()]].concat();
         let next = run(&request);
-        assert_ne!(next["next_cursor"], page["next_cursor"]);
+        assert_ne!(next["page"]["next_cursor"], page["page"]["next_cursor"]);
         let rows: usize = sections
             .iter()
             .map(|section| next["data"][section].as_array().unwrap().len())
@@ -520,6 +682,153 @@ fn minimum_placement_pages_keep_exact_work_and_observation_totals() {
         page = next;
     }
     assert_eq!(remaining, 0);
+}
+
+#[test]
+fn profile_tool_state_stays_available_and_active_images_do_not_count_as_cleanup() {
+    let mut builder = IndexBuilder::new(index("profile-state", 0).meta().clone());
+    let mut file_id = 0;
+    let mut add = |parent, name: &str, kind, allocated| {
+        file_id += 1;
+        builder
+            .push(Entry {
+                parent,
+                name: name.to_owned(),
+                kind,
+                flags: 0,
+                allocated,
+                logical: allocated,
+                created: TIME - 86_400,
+                modified: TIME - 86_400,
+                file_id,
+                links: 1,
+            })
+            .unwrap()
+    };
+    let root = add(None, "C:", Kind::Dir, 0);
+    let users = add(Some(root), "Users", Kind::Dir, 0);
+    let profile = add(Some(users), "fixture-profile", Kind::Dir, 0);
+    for name in [
+        ".claude", ".codex", ".vscode", ".cargo", ".rustup", ".nuget", ".gradle", ".docker",
+        ".ssh", ".gnupg",
+    ] {
+        let tool = add(Some(profile), name, Kind::Dir, 0);
+        add(Some(tool), "state.bin", Kind::File, 2 * GIB);
+    }
+    let app_data = add(Some(profile), "AppData", Kind::Dir, 0);
+    let local = add(Some(app_data), "Local", Kind::Dir, 0);
+    let wsl = add(Some(local), "wsl", Kind::Dir, 0);
+    let distro = add(Some(wsl), "distro", Kind::Dir, 0);
+    add(Some(distro), "ext4.vhdx", Kind::File, 7 * GIB);
+    let current = builder.build().unwrap();
+    let drives = [drive("C:", "c-guid", true), drive("D:", "d-guid", false)];
+    let placement = report(&current, None, &drives, None);
+    assert!(placement.work.is_empty());
+    assert_eq!(
+        placement
+            .kept
+            .iter()
+            .filter(|row| row["kind"] == "tool_state")
+            .count(),
+        10
+    );
+    assert!(placement
+        .kept
+        .iter()
+        .all(|row| row["profile"]["needs_always_available"] == true));
+    assert!(placement
+        .kept
+        .iter()
+        .any(|row| row["kind"] == "virtual_disk"));
+
+    let insights = tsa::insights::collect(&current, current.root(), None, 1 << 20, TIME).unwrap();
+    let finding = insights
+        .findings
+        .iter()
+        .map(|finding| finding.json(&current, TIME, 3))
+        .find(|finding| finding["rule"] == "wsl-disk")
+        .unwrap();
+    assert_eq!(finding["recommendation"], "keep_on_ssd");
+    assert_eq!(finding["total_allocated"], 7 * GIB);
+    assert_eq!(finding["reclaimable"], 0);
+    assert_eq!(finding["locations"][0]["reclaimable"], 0);
+    assert_eq!(
+        insights.summary(&current)["headline"]["reclaimable_needs_review"],
+        0
+    );
+
+    let args = [
+        "placement",
+        "C:/Users/fixture-profile/.codex/state.bin",
+        "--only",
+        "kept",
+    ]
+    .map(str::to_owned);
+    let (code, bytes) = placement_snapshot(&current, &drives, None, &host(), &args);
+    let detail: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(code, 0, "{detail}");
+    assert_eq!(detail["data"]["kept"][0]["kind"], "tool_state");
+}
+
+#[test]
+fn compact_review_list_fits_nineteen_rows_in_two_default_pages() {
+    let fixture = index("compact-review", 0);
+    let mut builder = IndexBuilder::new(fixture.meta().clone());
+    let mut next_id = 0;
+    let mut add = |parent, name: String, kind, allocated| {
+        next_id += 1;
+        builder
+            .push(Entry {
+                parent,
+                name,
+                kind,
+                allocated,
+                logical: allocated,
+                flags: 0,
+                created: TIME - 86_400,
+                modified: TIME - 86_400,
+                file_id: next_id,
+                links: 1,
+            })
+            .unwrap()
+    };
+    let root = add(None, "C:".into(), Kind::Dir, 0);
+    for n in 0..19 {
+        let folder = add(
+            Some(root),
+            format!("Team files for independent department {n:02} and supporting records"),
+            Kind::Dir,
+            0,
+        );
+        add(Some(folder), "records.blob".into(), Kind::File, 2 * GIB);
+    }
+    let current = builder.build().unwrap();
+    let drives = [drive("C:", "c-guid", true), drive("D:", "d-guid", false)];
+    let base = ["placement", "C:/", "--only", "review", "--target", "D:"].map(str::to_owned);
+    let mut args = base.to_vec();
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..2 {
+        let (code, bytes) = placement_snapshot(&current, &drives, None, &host(), &args);
+        let page: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(code, 0, "{page}");
+        assert!(bytes.len() <= 6000);
+        assert_eq!(page["target_candidates"].as_array().unwrap().len(), 1);
+        for row in page["data"]["work"].as_array().unwrap() {
+            assert!(seen.insert(row["id"].as_str().unwrap().to_owned()));
+            assert!(row["question"].is_string());
+            assert!(row["clues"].as_str().unwrap().contains("blob 100%"));
+            assert_eq!(row["if_yes"]["method"], "verified-robocopy");
+            assert_eq!(row["if_yes"]["target"], "D:");
+            assert!(row["if_yes"].get("bindings").is_none());
+        }
+        if let Some(cursor) = page["page"]["next_cursor"].as_str() {
+            args = base.to_vec();
+            args.extend(["--cursor".into(), cursor.into()]);
+        } else {
+            break;
+        }
+    }
+    assert_eq!(seen.len(), 19);
 }
 
 #[test]
@@ -589,9 +898,9 @@ fn placement_cursor_rejects_a_new_guid_on_the_same_letter() {
     assert_eq!(exit, 0, "{}", String::from_utf8_lossy(&bytes));
     assert!(bytes.len() <= 5800);
     let page: Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(page["truncated"], true);
-    let cursor = page["next_cursor"].as_str().unwrap();
-    assert!(!page["data"]["work"].as_array().unwrap().is_empty());
+    assert_eq!(page["page"]["truncated"], true);
+    let cursor = page["page"]["next_cursor"].as_str().unwrap();
+    assert!(page["data"].get("work").is_none());
     args.extend(["--cursor".to_owned(), cursor.to_owned()]);
     let (exit, bytes) = placement_snapshot(&current, &drives, None, &host, &args);
     assert_eq!(exit, 0, "{}", String::from_utf8_lossy(&bytes));

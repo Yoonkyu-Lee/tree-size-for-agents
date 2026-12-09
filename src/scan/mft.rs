@@ -149,9 +149,9 @@ pub(crate) fn scan_with(
             let record = match disk.parse(
                 record_bytes,
                 index,
-                cache,
                 extensions.as_mut(),
                 use_filename_tag,
+                |disk, extension, _| disk.record(extension.index(), Purpose::Extension, cache),
             ) {
                 Ok(record) => record,
                 Err(_error) => {
@@ -544,9 +544,9 @@ impl Mft {
         &mut self,
         bytes: &mut [u8],
         index: u64,
-        cache: Option<RecordCache<'_>>,
         extensions: Option<&mut Extensions>,
         use_filename_tag: bool,
+        mut read_extension: impl FnMut(&mut Self, Reference, Reference) -> io::Result<Aligned>,
     ) -> io::Result<Option<FileRecord>> {
         let Some(segment) = Segment::open(bytes)? else {
             return Ok(None);
@@ -596,7 +596,7 @@ impl Mft {
         }
         for group in list.chunk_by(|a, b| a.reference == b.reference) {
             let ref_id = group[0].reference;
-            let mut bytes = self.record(ref_id.index(), Purpose::Extension, cache)?;
+            let mut bytes = read_extension(self, ref_id, reference)?;
             let extension = Segment::open(bytes.bytes())?
                 .ok_or_else(|| invalid("extension record not in use"))?;
             if extension.reference(ref_id.index()) != ref_id || extension.base != reference {
@@ -645,6 +645,32 @@ impl Mft {
     }
 
     fn live_record_once(&mut self, slot: u64, output: &mut [u8]) -> io::Result<Update> {
+        let Some(reply) = self.query_record(slot, output)? else {
+            return Ok(Update::Absent);
+        };
+        if reply.in_use {
+            // The mounted filesystem can know about a write or a reuse
+            // before the new record reaches the raw MFT.
+            let body = self.kernel_body(&reply, output)?;
+            return self.decode_live_record(slot, reply.reference, reply.owner, body);
+        }
+        let mut bytes = self.record(slot, Purpose::Recheck, None)?;
+        let record = bytes.bytes();
+        if record.get(..4) == Some(b"FILE")
+            && u16::from_le_bytes(record[16..18].try_into().unwrap())
+                == (reply.reference.0 >> 48) as u16
+            && u64::from_le_bytes(record[32..40].try_into().unwrap()) == reply.owner.0
+            && u16::from_le_bytes(record[22..24].try_into().unwrap()) & 1 == 0
+            && Segment::open(record)?.is_none()
+        {
+            // The bitmap can select this slot while both FILE records show
+            // the file has been removed.
+            return Ok(Update::Absent);
+        }
+        Err(invalid("kernel and raw MFT disagree on file record use"))
+    }
+
+    fn query_record(&self, slot: u64, output: &mut [u8]) -> io::Result<Option<RecordReply>> {
         let input = slot as i64;
         let mut returned = 0;
         let ok = unsafe {
@@ -665,40 +691,42 @@ impl Mft {
         let bytes = output
             .get(..returned as usize)
             .ok_or_else(|| invalid("oversized file record reply"))?;
-        let Some(reply) = file_record_reply(slot, bytes)? else {
-            return Ok(Update::Absent);
-        };
+        file_record_reply(slot, bytes)
+    }
+
+    fn kernel_body<'a>(
+        &mut self,
+        reply: &RecordReply,
+        output: &'a mut [u8],
+    ) -> io::Result<&'a mut [u8]> {
         let start = std::mem::offset_of!(NTFS_FILE_RECORD_OUTPUT_BUFFER, FileRecordBuffer);
-        let length = u32::from_le_bytes(output[8..12].try_into().unwrap()) as usize;
-        if reply.in_use && length == self.record_size {
-            let body = &mut output[start..start + length];
-            if ntfs::prepare_kernel_record(body).is_ok() {
-                // The mounted filesystem can know about a write or a reuse
-                // before the new record reaches the raw MFT.
-                return self.decode_live_record(slot, reply.reference, reply.owner, body);
-            }
+        if !reply.in_use || reply.length != self.record_size {
+            return Err(invalid("invalid active kernel record length or flags"));
         }
-        // Fall back to the raw record if the reply's sector tails cannot be
-        // validated. The sequence and base still have to match the lookup.
-        let mut bytes = self.record(slot, Purpose::Recheck, None)?;
-        let record = bytes.bytes();
-        if record.get(..4) == Some(b"FILE")
-            && u16::from_le_bytes(record[16..18].try_into().unwrap())
-                == (reply.reference.0 >> 48) as u16
-            && u64::from_le_bytes(record[32..40].try_into().unwrap()) == reply.owner.0
-            && u16::from_le_bytes(record[22..24].try_into().unwrap()) & 1 == 0
-            && !reply.in_use
-        {
-            // The allocation bitmap can already select this slot while both
-            // complete FILE records still show that it has no live file.
-            if Segment::open(record)?.is_none() {
-                return Ok(Update::Absent);
-            }
+        let body = output
+            .get_mut(start..start + self.record_size)
+            .ok_or_else(|| invalid("truncated kernel record"))?;
+        if ntfs::prepare_kernel_record(body).is_err() {
+            let mut raw = self.record(reply.reference.index(), Purpose::Recheck, None)?;
+            ntfs::verify_restored_kernel_record(body, raw.bytes())?;
         }
-        if !reply.in_use {
-            return Err(invalid("kernel and raw MFT disagree on file record use"));
-        }
-        self.decode_live_record(slot, reply.reference, reply.owner, record)
+        Ok(body)
+    }
+
+    fn kernel_extension(
+        &mut self,
+        reply: Option<RecordReply>,
+        extension: Reference,
+        owner: Reference,
+        output: &mut [u8],
+    ) -> io::Result<Aligned> {
+        let reply = reply
+            .filter(|reply| reply.reference == extension && reply.owner == owner)
+            .ok_or_else(|| invalid("wrong kernel attribute extension record"))?;
+        let body = self.kernel_body(&reply, output)?;
+        let mut result = Aligned::new(body.len(), self.alignment);
+        result.bytes().copy_from_slice(body);
+        Ok(result)
     }
 
     fn decode_live_record(
@@ -727,8 +755,22 @@ impl Mft {
         if owner.0 != 0 {
             return Ok(Update::Extension(owner));
         }
+        let mut extension_buffer = Vec::new();
         let record = self
-            .parse(record, slot, None, None, false)?
+            .parse(record, slot, None, false, |disk, extension, owner| {
+                extension_buffer.resize(
+                    disk.record_size + size_of::<NTFS_FILE_RECORD_OUTPUT_BUFFER>(),
+                    0,
+                );
+                let reply = disk.query_record(extension.index(), &mut extension_buffer)?;
+                disk.kernel_extension(reply, extension, owner, &mut extension_buffer)
+                    .map_err(|error| {
+                        io::Error::new(
+                            error.kind(),
+                            format!("extension {}: {error}", extension.index()),
+                        )
+                    })
+            })?
             .filter(|record| record.reference == reference)
             .ok_or_else(|| invalid("file record changed during decode"))?;
         Ok(Update::Record(record))
@@ -1149,6 +1191,7 @@ struct RecordReply {
     reference: Reference,
     owner: Reference,
     in_use: bool,
+    length: usize,
 }
 
 fn file_record_reply(slot: u64, bytes: &[u8]) -> io::Result<Option<RecordReply>> {
@@ -1179,6 +1222,7 @@ fn file_record_reply(slot: u64, bytes: &[u8]) -> io::Result<Option<RecordReply>>
         reference,
         owner,
         in_use,
+        length,
     }))
 }
 
@@ -1204,7 +1248,8 @@ fn apply_changes(
         if slot >= u64::from(slots) {
             return Err("changed_file_outside_mft".into());
         }
-        let update = read(slot).map_err(|error| format!("file_record_read_failed: {error}"))?;
+        let update =
+            read(slot).map_err(|error| format!("file_record_read_failed: slot {slot}: {error}"))?;
         let replacement = match update {
             Update::Absent => None,
             Update::Extension(owner) => {
@@ -1339,6 +1384,26 @@ pub(crate) struct IncrementalTiming {
     pub resolve: Duration,
     pub assemble: Duration,
     pub slots_read: usize,
+    pub parent_slots: usize,
+    pub parent_lookup_us: u64,
+}
+
+fn changed_slots(changes: &usn::Changes, metadata_refs: &[u64]) -> (BTreeSet<u64>, BTreeSet<u64>) {
+    let mut pending: BTreeSet<_> = changes
+        .records
+        .iter()
+        .map(|reference| reference.index())
+        .collect();
+    // NTFS can update these fixed metadata files without a normal file operation.
+    pending.extend(0..12);
+    pending.extend(metadata_refs.iter().map(|&id| Reference(id).index()));
+    let parents = changes
+        .parents
+        .iter()
+        .map(|reference| reference.index())
+        .filter(|slot| pending.insert(*slot))
+        .collect();
+    (pending, parents)
 }
 
 pub(crate) fn incremental(
@@ -1363,14 +1428,17 @@ pub(crate) fn incremental(
         .map_err(|error| format!("invalid_incremental_baseline: {error}"))?;
     let unpack = unpack_start.elapsed();
     let resolve_start = Instant::now();
-    let mut pending: BTreeSet<_> = changes.iter().map(|reference| reference.index()).collect();
-    // NTFS can update these fixed metadata files without a normal file operation.
-    pending.extend(0..12);
-    pending.extend(metadata_refs.iter().map(|&id| Reference(id).index()));
+    let (pending, parents) = changed_slots(&changes, metadata_refs);
     let mut response = vec![0; disk.record_size + size_of::<NTFS_FILE_RECORD_OUTPUT_BUFFER>()];
     let budget = limit.saturating_add(12).saturating_add(metadata_refs.len());
+    let mut parent_lookup = Duration::ZERO;
     let edits = apply_changes(slots, &owners, pending, budget, |slot| {
-        disk.live_record(slot, &mut response)
+        let clock = parents.contains(&slot).then(Instant::now);
+        let record = disk.live_record(slot, &mut response);
+        if let Some(clock) = clock {
+            parent_lookup += clock.elapsed();
+        }
+        record
     })?;
     let resolve = resolve_start.elapsed();
     let current = usn::query(&disk.volume)?;
@@ -1405,8 +1473,10 @@ pub(crate) fn incremental(
         resolve,
         assemble: assemble_start.elapsed(),
         slots_read,
+        parent_slots: parents.len(),
+        parent_lookup_us: parent_lookup.as_micros() as u64,
     };
-    Ok((observations, changes.len() as u64, timings))
+    Ok((observations, changes.records.len() as u64, timings))
 }
 
 #[cfg(test)]
@@ -1452,10 +1522,8 @@ pub(crate) fn audit_live_allocation_changes(
         next: full.next_usn,
         ..later
     };
-    let read = |base, high| {
-        usn::changes(&handle, base, high, 100_000)
-            .map(|ids| ids.into_iter().collect::<std::collections::HashSet<_>>())
-    };
+    let read =
+        |base, high| usn::changes(&handle, base, high, 100_000).map(|changes| changes.records);
     let before_full = read(incremental, full_start)?;
     let after_full_started = read(full, later)?;
     let mut groups = [(0usize, 0u64, 0u64); 3];
@@ -1538,7 +1606,13 @@ pub(crate) fn test_reparse_tag(volume: &str, file_id: u64) -> io::Result<(u32, b
     let reference = Reference(file_id);
     let mut bytes = disk.record(reference.index(), Purpose::Recheck, None)?;
     let record = disk
-        .parse(bytes.bytes(), reference.index(), None, None, false)?
+        .parse(
+            bytes.bytes(),
+            reference.index(),
+            None,
+            false,
+            |disk, extension, _| disk.record(extension.index(), Purpose::Extension, None),
+        )?
         .filter(|record| record.reference == reference)
         .ok_or_else(|| invalid("reparse fixture reference changed"))?;
     Ok((record.details.tag, record.details.nonresident_reparse))

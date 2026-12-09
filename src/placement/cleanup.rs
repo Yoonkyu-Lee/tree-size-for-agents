@@ -121,6 +121,9 @@ impl Group {
             }
             if let Some(target) = location.partial_target {
                 item["mixed_target"] = json!(index.path(target));
+                let whole = index.stat(target).allocated;
+                item["whole_target_allocated"] = json!(whole);
+                item["whole_target_allocated_h"] = json!(human(whole));
             }
             locations.push(item);
         }
@@ -166,6 +169,9 @@ impl Group {
         }
         if partial || !matches!(rule.risk, Risk::Safe) {
             row["requires_review"] = json!(true);
+        }
+        if partial {
+            row["coverage_note"] = json!("Placement counts only verified generated subfolders. Insights can show the allocation of the entire mixed target.");
         }
         if incomplete {
             row["blocked"] = json!(true);

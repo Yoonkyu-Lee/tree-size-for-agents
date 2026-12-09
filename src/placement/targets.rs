@@ -84,9 +84,30 @@ pub(super) fn excluded(letter: &str, exclude: &[String]) -> bool {
     exclude.iter().any(|item| letter.eq_ignore_ascii_case(item))
 }
 
+pub(super) fn same_guid(first: &str, second: &str) -> bool {
+    let first = first.trim_end_matches(['\\', '/']);
+    !first.is_empty() && first.eq_ignore_ascii_case(second.trim_end_matches(['\\', '/']))
+}
+
+pub(super) const NTFS_REQUIRED: &str =
+    "The destination is not NTFS. This plan requires preservation of NTFS ACLs.";
+const EXFAT_ACL: &str =
+    "exFAT cannot preserve NTFS ACLs. Choose an NTFS destination for this plan.";
+
+pub(super) fn acl_warning(drive: &Drive) -> Option<String> {
+    if drive.filesystem.eq_ignore_ascii_case("NTFS") {
+        None
+    } else if drive.filesystem.eq_ignore_ascii_case("exFAT") {
+        Some(EXFAT_ACL.into())
+    } else {
+        Some(NTFS_REQUIRED.into())
+    }
+}
+
 pub(super) fn candidates<'a>(
     drives: &'a [Drive],
     source: &str,
+    source_guid: &str,
     exclude: &[String],
     requested: Option<&str>,
 ) -> Vec<&'a Drive> {
@@ -97,9 +118,25 @@ pub(super) fn candidates<'a>(
                 && (!drive.system
                     || requested.is_some_and(|target| target.eq_ignore_ascii_case(&drive.letter)))
                 && !drive.letter.eq_ignore_ascii_case(source)
+                && !same_guid(&drive.volume_guid, source_guid)
         })
         .collect();
-    eligible.sort_unstable_by(|a, b| a.letter.cmp(&b.letter));
+    eligible.sort_unstable_by_key(|drive| {
+        (
+            !requested.is_some_and(|letter| drive.letter.eq_ignore_ascii_case(letter)),
+            drive.letter.as_str(),
+        )
+    });
+    let mut guids = std::collections::HashSet::new();
+    eligible.retain(|drive| {
+        drive.volume_guid.is_empty()
+            || guids.insert(
+                drive
+                    .volume_guid
+                    .trim_end_matches(['\\', '/'])
+                    .to_ascii_uppercase(),
+            )
+    });
     eligible
 }
 
@@ -181,7 +218,11 @@ pub(super) fn for_work<'a>(
             })
             .or_else(|| {
                 (require_ntfs && !drive.filesystem.eq_ignore_ascii_case("NTFS")).then_some(
-                    "This method requires a destination that can preserve NTFS file metadata.",
+                    if drive.filesystem.eq_ignore_ascii_case("exFAT") {
+                        EXFAT_ACL
+                    } else {
+                        NTFS_REQUIRED
+                    },
                 )
             });
         Destination {

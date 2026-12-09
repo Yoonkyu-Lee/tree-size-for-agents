@@ -170,6 +170,32 @@ pub(super) fn prepare_kernel_record(bytes: &mut [u8]) -> io::Result<()> {
     Ok(())
 }
 
+pub(super) fn verify_restored_kernel_record(kernel: &mut [u8], raw: &mut [u8]) -> io::Result<()> {
+    let (offset, count, marker) = update_sequence(kernel)?;
+    let start = usize::from(u16_at(kernel, 20)?);
+    let end = u32_at(kernel, 24)? as usize;
+    // A cache record can have intact attributes and stale USA entries. Use
+    // the disk record only to confirm the kernel already restored the tails.
+    // The identity, LSN and all attribute bytes must agree before doing so.
+    if offset < 42
+        || offset + count * 2 > start
+        || Segment::open(raw)?.is_none()
+        || kernel.get(8..40) != raw.get(8..40)
+        || kernel.get(start..end).is_none()
+        || kernel.get(start..end) != raw.get(start..end)
+    {
+        return Err(invalid("unverified restored kernel record"));
+    }
+    for index in 1..count {
+        let tail = index * 512 - 2;
+        let current = u16_at(kernel, tail)?.to_le_bytes();
+        let backup = offset + index * 2;
+        kernel[backup..backup + 2].copy_from_slice(&current);
+        kernel[tail..tail + 2].copy_from_slice(&marker.to_le_bytes());
+    }
+    Ok(())
+}
+
 pub(super) struct Attributes<'a>(&'a [u8]);
 
 impl<'a> Iterator for Attributes<'a> {

@@ -62,6 +62,22 @@ pub struct MemoryIndex {
     pub(super) groups: Vec<NodeId>,
 }
 
+impl MemoryIndex {
+    pub(crate) fn compact_names(&mut self) {
+        let mut offsets = std::collections::HashMap::new();
+        let mut names = String::new();
+        for node in &mut self.nodes {
+            let name = &self.names[node.names()];
+            node.name_start = *offsets.entry(name).or_insert_with(|| {
+                let offset = names.len() as u32;
+                names.push_str(name);
+                offset
+            });
+        }
+        self.names = names;
+    }
+}
+
 pub(super) trait Arrays: Send + Sync {
     fn meta_ref(&self) -> &Meta;
     fn root_id(&self) -> NodeId;

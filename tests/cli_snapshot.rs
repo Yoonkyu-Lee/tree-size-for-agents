@@ -43,7 +43,7 @@ fn fixture_meta(id: &str, observed: i64, accounting: Option<tsa::index::Accounti
 }
 
 #[test]
-fn published_incremental_snapshot_exposes_its_provenance() {
+fn queries_keep_snapshot_identity_and_omit_incremental_provenance() {
     let mut meta = fixture_meta("incremental", OBSERVED, None);
     meta.usn = Some(tsa::index::UsnCheckpoint {
         journal_id: 1,
@@ -58,10 +58,8 @@ fn published_incremental_snapshot_exposes_its_provenance() {
     push(&mut index, None, "C:", Kind::Dir, 0, 1, 1);
     let (code, page, _) = query(&index.build().unwrap(), &["top"]);
     assert_eq!(code, 0, "{page}");
-    assert_eq!(
-        page["snapshot"]["incremental"],
-        serde_json::json!({"base_snapshot_id": "previous", "changed_records": 47, "chain_length": 3})
-    );
+    assert_eq!(page["snapshot"]["id"], "incremental");
+    assert!(page["snapshot"].get("incremental").is_none());
     assert!(page["snapshot"].get("usn").is_none());
     let (_, full, _) = query(&hardlinks(), &["top"]);
     assert!(full["snapshot"].get("incremental").is_none());
@@ -90,11 +88,23 @@ fn accounting_residual_does_not_subtract_reserved_free_twice() {
     );
     let (_, value, _) = query(&index.build().unwrap(), &["top"]);
     let snapshot = &value["snapshot"];
-    assert_eq!(snapshot["volume_used"], 100_000_000_000_u64);
-    assert_eq!(snapshot["physical_used"], 90_000_000_000_u64);
-    assert_eq!(snapshot["reserved_free"], 10_000_000_000_u64);
-    assert_eq!(snapshot["filesystem_metadata"], 2_000_000_000_u64);
-    assert_eq!(snapshot["unobserved"], 3_000_000_000_u64);
+    assert_eq!(snapshot["incomplete"], true);
+    for field in [
+        "volume_used",
+        "physical_used",
+        "reserved_free",
+        "filesystem_metadata",
+        "unobserved",
+        "volume_guid",
+    ] {
+        assert!(snapshot.get(field).is_none(), "{field}");
+    }
+    let local =
+        chrono::DateTime::parse_from_rfc3339(snapshot["observed_local"].as_str().unwrap()).unwrap();
+    let utc =
+        chrono::DateTime::parse_from_rfc3339(snapshot["observed_at"].as_str().unwrap()).unwrap();
+    assert_eq!(local, utc);
+    assert!(!snapshot["observed_local"].as_str().unwrap().ends_with('Z'));
     let (_, value, _) = query(&hardlinks(), &["top"]);
     assert!(value["snapshot"].get("reserved_free").is_none());
     assert!(value["snapshot"].get("filesystem_metadata").is_none());
@@ -124,8 +134,7 @@ fn snapshot_clamps_negative_unobserved_with_or_without_accounting() {
         );
         let (code, page, _) = query(&index.build().unwrap(), &["top"]);
         assert_eq!(code, 0);
-        assert_eq!(page["snapshot"]["unobserved"], 0);
-        assert_eq!(page["snapshot"]["unobserved_h"], "0 B");
+        assert!(page["snapshot"].get("incomplete").is_none());
     }
 }
 
@@ -156,22 +165,21 @@ fn insights_minimum_budget_consumes_summary_then_an_oversized_detail() {
     let (code, mut page, bytes) = query(&index, &args);
     assert_eq!(code, 0, "{page}");
     assert!(bytes <= 1024);
-    assert_eq!(page["data"]["summary_only"], true);
+    assert_eq!(page["view"], "summary");
+    assert!(page["data"].get("findings").is_none());
     let expected = page["rest"]["count"].as_u64().unwrap();
     let mut consumed = 0;
-    while let Some(cursor) = page["next_cursor"].as_str() {
+    while let Some(cursor) = page["page"]["next_cursor"].as_str() {
         let request = [&args[..], &["--cursor", cursor]].concat();
         let (code, next, bytes) = query(&index, &request);
         assert_eq!(code, 0, "{next}");
         assert!(bytes <= 1024);
-        assert_ne!(next["next_cursor"], page["next_cursor"]);
+        assert_ne!(next["page"]["next_cursor"], page["page"]["next_cursor"]);
+        assert_eq!(next["page"]["details_omitted"], true);
         let details = ["findings", "unexplained"]
             .into_iter()
             .flat_map(|key| next["data"][key].as_array().unwrap());
-        for row in details {
-            assert_eq!(row["details_truncated"], true, "{row}");
-            consumed += 1;
-        }
+        consumed += details.count() as u64;
         assert_eq!(next["rest"]["count"], expected - consumed);
         page = next;
     }
@@ -232,7 +240,7 @@ fn top_rest_and_types_surface_hardlink_accounting() {
     assert_eq!(page["data"]["items"][0]["reclaimable"], 4096);
     assert_eq!(page["rest"]["count"], 1);
     assert_eq!(page["rest"]["allocated"], MIB);
-    assert_eq!(page["snapshot"]["unobserved"], 100_000_000_000 - MIB - 4096);
+    assert_eq!(page["snapshot"]["incomplete"], true);
 
     let (_, page, _) = query(&index, &["types"]);
     assert_eq!(page["data"]["items"][0]["extension"], "bin");
@@ -394,7 +402,7 @@ fn pages_obey_encoded_byte_budget_and_reconstruct_the_full_result() {
         let (compact_code, compact, compact_bytes) = query(&index, &compact_args);
         assert_eq!(compact_code, 0);
         assert!(compact_bytes <= 2200);
-        for field in ["data", "rest", "truncated", "next_cursor"] {
+        for field in ["data", "rest", "page"] {
             assert_eq!(page[field], compact[field]);
         }
         let rows = page["data"]["items"].as_array().unwrap();
@@ -405,11 +413,11 @@ fn pages_obey_encoded_byte_budget_and_reconstruct_the_full_result() {
             .map(|row| row["allocated"].as_u64().unwrap())
             .sum();
         assert_eq!(page["rest"]["allocated"], omitted + omitted_at_limit);
-        if page["truncated"] == false {
-            assert!(page.get("next_cursor").is_none());
+        if page["page"]["truncated"] == false {
+            assert!(page["page"].get("next_cursor").is_none());
             break;
         }
-        let next = page["next_cursor"].as_str().unwrap();
+        let next = page["page"]["next_cursor"].as_str().unwrap();
         assert_ne!(cursor.as_deref(), Some(next));
         cursor = Some(next.to_owned());
     }

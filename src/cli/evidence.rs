@@ -13,11 +13,13 @@ pub(super) fn run(args: &[String], pretty: bool) -> i32 {
     } else {
         panic::catch_unwind(journal::next_id).ok()
     };
+    let mut volume_guid = String::new();
     let result = panic::catch_unwind(AssertUnwindSafe(|| {
         if args.first().is_some_and(|arg| arg == "exclude") {
             exclusion::command(&args[1..], pretty, id.as_deref())
         } else {
-            args::parse(args).and_then(|options| execute(options, id.as_deref(), &[]))
+            args::parse(args)
+                .and_then(|options| execute(options, id.as_deref(), &[], &mut volume_guid))
         }
     }))
     .unwrap_or_else(|_| Err(Error::internal("The command panicked.")));
@@ -26,7 +28,7 @@ pub(super) fn run(args: &[String], pretty: bool) -> i32 {
         return 1;
     }
     if let Some(id) = id {
-        if let Ok(entry) = to_entry(id, args, code, &bytes) {
+        if let Ok(entry) = to_entry(id, args, code, &bytes, volume_guid) {
             let _ = panic::catch_unwind(|| journal::record(&entry));
         }
     }
@@ -38,6 +40,7 @@ fn to_entry(
     args: &[String],
     exit_code: i32,
     bytes: &[u8],
+    volume_guid: String,
 ) -> Result<Entry, serde_json::Error> {
     let value: Value = serde_json::from_slice(bytes)?;
     let snapshot = &value["snapshot"];
@@ -49,8 +52,7 @@ fn to_entry(
         snapshot_id: snapshot["id"].as_str().unwrap_or_default().to_owned(),
         volume_guid: snapshot["volume_guid"]
             .as_str()
-            .unwrap_or_default()
-            .to_owned(),
+            .map_or(volume_guid, str::to_owned),
         response: String::from_utf8_lossy(bytes).into_owned(),
     })
 }
@@ -124,6 +126,12 @@ fn summary(value: &Value) -> String {
         return error.to_owned();
     }
     let data = &value["data"];
+    if let Some(bytes) = data["summary"]["headline"]["cleanup_safe"]
+        .as_u64()
+        .or_else(|| data["summary"]["headline"]["reclaimable_safe"].as_u64())
+    {
+        return format!("{} from safe findings", human(bytes));
+    }
     if let Some(bytes) = data["total_frees"]
         .as_u64()
         .or_else(|| data["summary"]["total_reclaimable"].as_u64())

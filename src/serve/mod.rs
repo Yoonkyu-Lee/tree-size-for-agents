@@ -6,7 +6,7 @@ mod http;
 #[cfg(windows)]
 mod windows;
 
-use self::http::{Reply, Request};
+use self::http::{Reply, Request, Status as HttpStatus};
 use crate::drives::volume_key;
 use crate::{cli, drives, journal};
 use serde_json::{json, Value};
@@ -44,7 +44,15 @@ pub fn run(args: &[String]) -> i32 {
     };
     match result {
         Ok(code) => code,
-        Err(error) => emit(1, Reply::error(500, "INTERNAL", &error.to_string()).body),
+        Err(error) => emit(
+            1,
+            Reply::error(
+                HttpStatus::InternalServerError,
+                "INTERNAL",
+                &error.to_string(),
+            )
+            .body,
+        ),
     }
 }
 
@@ -171,7 +179,9 @@ impl Server {
         let exclude = if path.starts_with("/api/") {
             match drives::effective_exclusions(&self.exclude) {
                 Ok(exclude) => exclude,
-                Err(error) => return Reply::error(500, "INTERNAL", &error),
+                Err(error) => {
+                    return Reply::error(HttpStatus::InternalServerError, "INTERNAL", &error)
+                }
             }
         } else {
             Vec::new()
@@ -198,7 +208,11 @@ impl Server {
                     }
                     return Reply::bad("Evidence requests have no query parameters.");
                 }
-                Reply::error(404, "NOT_FOUND", "The requested route does not exist.")
+                Reply::error(
+                    HttpStatus::NotFound,
+                    "NOT_FOUND",
+                    "The requested route does not exist.",
+                )
             }
         }
     }
@@ -222,18 +236,21 @@ impl Server {
         }
         let (code, bytes) = cli::run_readonly(&args, exclude);
         let status = if code == 0 {
-            200
+            HttpStatus::Ok
         } else {
             let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
             match value["error"]["code"].as_str() {
                 Some(
                     "BAD_ARGS" | "CURSOR_EXPIRED" | "STALE_CURSOR" | "CURSOR_STALE"
                     | "VOLUME_MISMATCH",
-                ) => 400,
-                Some("PATH_NOT_FOUND" | "VOLUME_NOT_FOUND" | "NO_SNAPSHOT" | "NO_BASELINE") => 404,
-                Some("UNSTABLE_BASELINE") => 409,
-                Some("NOT_ELEVATED" | "VOLUME_EXCLUDED") => 403,
-                _ => 500,
+                ) => HttpStatus::BadRequest,
+                Some(
+                    "PATH_NOT_FOUND" | "VOLUME_NOT_FOUND" | "NO_SNAPSHOT" | "NO_BASELINE"
+                    | "ITEM_NOT_FOUND",
+                ) => HttpStatus::NotFound,
+                Some("UNSTABLE_BASELINE") => HttpStatus::Conflict,
+                Some("NOT_ELEVATED" | "VOLUME_EXCLUDED") => HttpStatus::Forbidden,
+                _ => HttpStatus::InternalServerError,
             }
         };
         Reply::encoded(status, bytes)
@@ -275,13 +292,17 @@ impl Server {
                 }
             }
         }
-        Reply::error(404, "NOT_FOUND", "The evidence ID was not found.")
+        Reply::error(
+            HttpStatus::NotFound,
+            "NOT_FOUND",
+            "The evidence ID was not found.",
+        )
     }
 }
 
 fn asset(content_type: &'static str, body: &[u8]) -> Reply {
     Reply {
-        status: 200,
+        status: HttpStatus::Ok,
         content_type,
         body: body.to_vec(),
     }
