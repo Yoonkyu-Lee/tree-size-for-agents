@@ -1,0 +1,54 @@
+category = "rust"
+
+[[rule]]
+id = "rust-target"
+title = "Rust 빌드 산출물"
+min_mib = 100
+regenerable = "automatic"
+risk = "safe"
+loss = "다음 빌드에서 컴파일과 링크를 다시 수행합니다."
+workspace = "Cargo.toml"
+
+[rule.match]
+names = ["target"]
+marker = "Cargo.toml"
+
+[rule.action]
+id = "cargo_clean"
+note = "연결된 Cargo 프로젝트의 빌드 산출물을 정리합니다."
+command = "cargo clean --target-dir \"{path}\""
+cwd = "workspace"
+
+[[rule]]
+id = "cargo-registry"
+title = "Cargo 레지스트리 캐시"
+min_mib = 100
+regenerable = "redownload"
+risk = "review"
+loss = "필요한 크레이트와 인덱스를 다시 내려받습니다."
+
+[rule.match]
+names = ["registry"]
+paths = ["%CARGO_HOME%/registry","%USERPROFILE%/.cargo/registry","%SYSTEMDRIVE%/Users/*/.cargo/registry"]
+
+[rule.action]
+id = "review_cargo_registry"
+note = "오프라인 빌드 필요 여부를 확인한 뒤 오래된 의존성 캐시를 정리합니다."
+cwd = "none"
+
+[[rule]]
+id = "cargo-git"
+title = "Cargo Git 의존성 캐시"
+min_mib = 100
+regenerable = "redownload"
+risk = "review"
+loss = "Git 의존성을 다시 내려받아 체크아웃합니다."
+
+[rule.match]
+names = ["git"]
+paths = ["%CARGO_HOME%/git","%USERPROFILE%/.cargo/git","%SYSTEMDRIVE%/Users/*/.cargo/git"]
+
+[rule.action]
+id = "review_cargo_git"
+note = "원격 저장소를 다시 가져올 수 있는지 확인합니다."
+cwd = "none"

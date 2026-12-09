@@ -1,0 +1,62 @@
+//! 계약 파일. 저장 장치 목록. 파일 스캔 없이 즉시 동작한다. 구현은 W1.
+//! 시그니처를 바꾸려면 총괄에게 먼저 알린다.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Media {
+    Ssd,
+    Hdd,
+    Unknown,
+}
+
+#[derive(Clone, Debug)]
+pub struct Drive {
+    /// 예: "C:". 문자가 없는 볼륨은 목록에 넣지 않는다.
+    pub letter: String,
+    /// 볼륨 GUID 경로. 문자는 재연결 때 바뀔 수 있으므로 이것으로 같은 볼륨인지 확인한다.
+    pub volume_guid: String,
+    pub label: String,
+    /// 예: "NTFS", "exFAT"
+    pub filesystem: String,
+    pub media: Media,
+    /// 예: "NVMe", "SATA", "USB". 모르면 "Unknown".
+    pub bus: String,
+    /// 물리 디스크의 제품 이름.
+    pub model: String,
+    /// 뽑힐 수 있는 연결(USB 등)이면 true. 이 위에 둔 것은 디스크가 없을 때 쓸 수 없다.
+    pub detachable: bool,
+    /// Windows가 설치된 볼륨.
+    pub system: bool,
+    pub size: u64,
+    pub free: u64,
+    /// 펌웨어 버전. 모르면 빈 문자열.
+    pub firmware: String,
+    /// 회전 속도. SSD는 Some(0), 모르면 None.
+    pub rotation_rpm: Option<u32>,
+    /// TRIM 지원. 모르면 None.
+    pub trim: Option<bool>,
+    /// 장치가 보고한 상태. USB 브리지 등으로 읽지 못하면 None.
+    pub health: Option<Health>,
+}
+
+/// 장치가 스스로 보고한 값만 담는다. 해석(예: 기록 방식, 쓰기 내구성 등급)은 넣지 않는다.
+/// 그런 특성은 model 문자열로 LLM이 판단한다. 각 필드는 읽지 못하면 None.
+#[derive(Clone, Debug, Default)]
+pub struct Health {
+    /// 장치의 종합 판정. false면 고장 예고.
+    pub ok: Option<bool>,
+    pub temperature_c: Option<u32>,
+    pub power_on_hours: Option<u64>,
+    /// SSD 수명 소모율(%). NVMe의 percentage used.
+    pub wear_percent: Option<u32>,
+    /// SSD 누적 기록량(바이트).
+    pub written_bytes: Option<u64>,
+    /// HDD 재할당 섹터 수.
+    pub reallocated_sectors: Option<u64>,
+    /// HDD 대기 중 불량 섹터 수.
+    pub pending_sectors: Option<u64>,
+}
+
+/// 지금 연결된 볼륨. 100 ms 안에 끝나야 한다.
+pub fn list() -> Result<Vec<Drive>, String> {
+    todo!("W1")
+}

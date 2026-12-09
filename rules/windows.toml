@@ -1,0 +1,158 @@
+category = "windows"
+
+[[rule]]
+id = "windows-temp"
+title = "Windows·사용자 임시 파일"
+min_mib = 100
+regenerable = "automatic"
+risk = "review"
+loss = "진행 중인 설치와 작업이 사용하는 임시 데이터는 보존해야 합니다."
+
+[rule.match]
+names = ["Temp"]
+paths = ["%SYSTEMROOT%/Temp","%SYSTEMDRIVE%/Users/*/AppData/Local/Temp","%TEMP%"]
+
+[rule.action]
+id = "windows_storage_temporary"
+note = "Windows 저장소 설정의 임시 파일 범주를 검토합니다."
+cwd = "none"
+
+[[rule]]
+id = "windows-update-cache"
+title = "Windows 업데이트 다운로드"
+min_mib = 100
+regenerable = "redownload"
+risk = "review"
+loss = "필요한 업데이트 파일은 다시 내려받습니다."
+
+[rule.match]
+names = ["Download"]
+paths = ["%SYSTEMROOT%/SoftwareDistribution/Download"]
+
+[rule.action]
+id = "windows_update_cleanup"
+note = "Windows 저장소 설정에서 업데이트 정리 항목을 확인합니다."
+cwd = "none"
+
+[[rule]]
+id = "windows-component-store"
+title = "Windows 구성 요소 저장소"
+min_mib = 100
+regenerable = "unavailable"
+risk = "caution"
+loss = "지원되는 정리 도구를 사용하며 롤백에 필요한 구성 요소를 확인합니다."
+
+[rule.match]
+names = ["WinSxS"]
+paths = ["%SYSTEMROOT%/WinSxS"]
+
+[rule.action]
+id = "analyze_component_store"
+note = "DISM 분석에서 구성 요소 정리가 권장되는지 확인합니다."
+command = "DISM /Online /Cleanup-Image /AnalyzeComponentStore"
+cwd = "none"
+
+[[rule]]
+id = "windows-hiberfil"
+title = "Windows 최대 절전 파일"
+min_mib = 100
+regenerable = "automatic"
+risk = "caution"
+loss = "최대 절전 모드를 끄면 해당 기능과 빠른 시작을 쓸 수 없습니다."
+
+[rule.match]
+kind = "file"
+names = ["hiberfil.sys"]
+paths = ["%SYSTEMDRIVE%/hiberfil.sys"]
+
+[rule.action]
+id = "review_hibernation"
+note = "최대 절전 모드와 빠른 시작의 필요 여부를 검토합니다."
+cwd = "none"
+
+[[rule]]
+id = "windows-pagefile"
+title = "Windows 가상 메모리 파일"
+min_mib = 100
+regenerable = "automatic"
+risk = "caution"
+loss = "축소하면 메모리 부족과 크래시 덤프 수집에 영향을 줄 수 있습니다."
+
+[rule.match]
+kind = "file"
+names = ["pagefile.sys","swapfile.sys"]
+paths = ["%SYSTEMDRIVE%/pagefile.sys","%SYSTEMDRIVE%/swapfile.sys"]
+
+[rule.action]
+id = "review_pagefile_settings"
+note = "가상 메모리 설정과 메모리 사용량을 검토합니다."
+cwd = "none"
+
+[[rule]]
+id = "windows-recycle-bin"
+title = "Windows 휴지통"
+min_mib = 100
+regenerable = "unavailable"
+risk = "review"
+loss = "비운 파일은 휴지통에서 복원할 수 없습니다."
+
+[rule.match]
+names = ["$Recycle.Bin"]
+paths = ["%SYSTEMDRIVE%/$Recycle.Bin"]
+
+[rule.action]
+id = "review_recycle_bin"
+note = "휴지통을 비우기 전에 복원이 필요한 파일을 확인합니다."
+cwd = "none"
+
+[[rule]]
+id = "windows-crash-dumps"
+title = "Windows 크래시 덤프"
+min_mib = 100
+regenerable = "unavailable"
+risk = "review"
+loss = "해당 크래시의 디버깅 증거가 사라집니다."
+
+[rule.match]
+kind = "file"
+names = ["MEMORY.DMP"]
+paths = ["%SYSTEMROOT%/MEMORY.DMP"]
+
+[rule.action]
+id = "review_crash_dumps"
+note = "현재 문제의 진단이나 지원에 필요한 덤프인지 확인합니다."
+cwd = "none"
+
+[[rule]]
+id = "windows-local-crash-dumps"
+title = "사용자 애플리케이션 크래시 덤프"
+min_mib = 100
+regenerable = "unavailable"
+risk = "review"
+loss = "해당 크래시의 디버깅 증거가 사라집니다."
+
+[rule.match]
+names = ["CrashDumps"]
+paths = ["%LOCALAPPDATA%/CrashDumps","%SYSTEMDRIVE%/Users/*/AppData/Local/CrashDumps"]
+
+[rule.action]
+id = "review_app_crash_dumps"
+note = "지원 요청과 연결된 덤프가 있는지 확인합니다."
+cwd = "none"
+
+[[rule]]
+id = "windows-previous-installation"
+title = "이전 Windows 설치"
+min_mib = 100
+regenerable = "unavailable"
+risk = "caution"
+loss = "이전 Windows로 돌아가거나 남은 파일을 복구할 수 없게 됩니다."
+
+[rule.match]
+names = ["Windows.old"]
+paths = ["%SYSTEMDRIVE%/Windows.old"]
+
+[rule.action]
+id = "review_previous_windows"
+note = "이전 Windows와 개인 파일 복원이 필요한지 확인한 뒤 저장소 설정을 사용합니다."
+cwd = "none"

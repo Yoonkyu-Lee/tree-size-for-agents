@@ -1,0 +1,54 @@
+category = "python"
+
+[[rule]]
+id = "pip-cache"
+title = "pip HTTP·휠 캐시"
+min_mib = 100
+regenerable = "redownload"
+risk = "review"
+loss = "패키지나 휠을 다시 받거나 빌드합니다."
+
+[rule.match]
+names = ["cache"]
+paths = ["%LOCALAPPDATA%/pip/Cache","%PIP_CACHE_DIR%","%SYSTEMDRIVE%/Users/*/AppData/Local/pip/Cache"]
+
+[rule.action]
+id = "pip_cache_purge"
+note = "pip cache dir로 정리 대상 캐시의 위치를 확인합니다."
+command = "pip cache purge"
+cwd = "none"
+
+[[rule]]
+id = "uv-cache"
+title = "uv 공유 패키지 캐시"
+min_mib = 100
+regenerable = "redownload"
+risk = "review"
+loss = "캐시된 패키지와 빌드 결과를 다시 받거나 만듭니다."
+
+[rule.match]
+names = ["cache"]
+paths = ["%LOCALAPPDATA%/uv/cache","%SYSTEMDRIVE%/Users/*/AppData/Local/uv/cache","%UV_CACHE_DIR%"]
+
+[rule.action]
+id = "uv_cache_clean"
+note = "uv 캐시 명령으로 관리합니다. 오프라인 실행 계획을 확인합니다."
+command = "uv cache clean --cache-dir \"{path}\""
+cwd = "none"
+
+[[rule]]
+id = "python-venv"
+title = "프로젝트 Python 가상 환경"
+min_mib = 100
+regenerable = "redownload"
+risk = "review"
+loss = "환경에 수동 설치한 패키지와 로컬 수정은 다시 복구해야 합니다."
+
+[rule.match]
+names = [".venv"]
+marker = "pyproject.toml"
+
+[rule.action]
+id = "review_python_environment"
+note = "프로젝트의 파이썬 버전과 의존성 명세가 있으면 가상 환경을 다시 만들 수 있습니다."
+cwd = "none"

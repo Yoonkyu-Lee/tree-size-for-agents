@@ -1,0 +1,103 @@
+category = "apps"
+
+[[rule]]
+id = "discord-cache"
+title = "Discord 캐시"
+min_mib = 100
+regenerable = "automatic"
+risk = "review"
+loss = "메시지 첨부와 웹 리소스의 캐시를 다시 받습니다."
+
+[rule.match]
+names = ["Cache","Code Cache","GPUCache"]
+paths = ["%APPDATA%/discord/*","%SYSTEMDRIVE%/Users/*/AppData/Roaming/discord/*"]
+
+[rule.action]
+id = "review_discord_cache"
+note = "Discord를 종료하고 다운로드·렌더링 캐시 위치를 확인합니다."
+cwd = "none"
+
+[[rule]]
+id = "slack-cache"
+title = "Slack 데스크톱 캐시"
+min_mib = 100
+regenerable = "automatic"
+risk = "review"
+loss = "다음 실행 때 캐시가 다시 채워집니다."
+
+[rule.match]
+names = ["Cache","Code Cache","GPUCache"]
+paths = ["%APPDATA%/Slack/*","%SYSTEMDRIVE%/Users/*/AppData/Roaming/Slack/*"]
+
+[rule.action]
+id = "clear_slack_cache"
+note = "Slack의 문제 해결 메뉴에서 캐시 초기화 기능을 검토합니다."
+cwd = "none"
+
+[[rule]]
+id = "epic-launcher-cache"
+title = "Epic Games Launcher 웹 캐시"
+min_mib = 100
+regenerable = "automatic"
+risk = "review"
+loss = "런처가 웹 리소스를 다시 받습니다."
+
+[rule.match]
+names = ["webcache"]
+paths = ["%LOCALAPPDATA%/EpicGamesLauncher/Saved/webcache","%SYSTEMDRIVE%/Users/*/AppData/Local/EpicGamesLauncher/Saved/webcache"]
+
+[rule.action]
+id = "review_epic_web_cache"
+note = "런처를 종료하고 Saved 아래의 웹 캐시를 검토합니다."
+cwd = "none"
+
+[[rule]]
+id = "steam-downloads"
+title = "Steam 다운로드 작업 파일"
+min_mib = 100
+regenerable = "redownload"
+risk = "review"
+loss = "중단하거나 캐시를 비우면 필요한 데이터를 다시 다운로드합니다."
+
+[rule.match]
+names = ["downloading"]
+paths = ["%PROGRAMFILES(X86)%/Steam/steamapps/downloading","%PROGRAMFILES%/Steam/steamapps/downloading"]
+
+[rule.action]
+id = "review_steam_downloads"
+note = "Steam의 다운로드 화면에서 현재 진행하거나 대기 중인 게임 업데이트를 확인합니다."
+cwd = "none"
+
+[[rule]]
+id = "onedrive-logs"
+title = "OneDrive 동기화 진단 로그"
+min_mib = 100
+regenerable = "unavailable"
+risk = "review"
+loss = "동기화 문제의 이전 진단 기록이 사라집니다."
+
+[rule.match]
+names = ["logs"]
+paths = ["%LOCALAPPDATA%/Microsoft/OneDrive/logs","%SYSTEMDRIVE%/Users/*/AppData/Local/Microsoft/OneDrive/logs"]
+
+[rule.action]
+id = "review_onedrive_logs"
+note = "지원 요청에 필요한 로그가 있는지 확인하고 동기화 앱의 진단 데이터를 검토합니다."
+cwd = "none"
+
+[[rule]]
+id = "dropbox-cache"
+title = "Dropbox 동기화 캐시"
+min_mib = 100
+regenerable = "redownload"
+risk = "caution"
+loss = "캐시에 남아 있는 이전 파일의 복원에 영향을 줄 수 있습니다."
+
+[rule.match]
+names = [".dropbox.cache"]
+paths = ["%USERPROFILE%/Dropbox/.dropbox.cache","%SYSTEMDRIVE%/Users/*/Dropbox/.dropbox.cache"]
+
+[rule.action]
+id = "review_dropbox_cache"
+note = "Dropbox의 동기화 상태와 삭제된 파일의 복원 필요 여부를 확인합니다."
+cwd = "none"

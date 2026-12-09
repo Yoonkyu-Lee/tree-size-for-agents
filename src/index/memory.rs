@@ -1,0 +1,210 @@
+use super::{Index, Kind, Meta, NodeId, Stat};
+use std::cmp::Ordering;
+use std::ops::Range;
+
+#[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
+#[repr(C)]
+pub(super) struct Node {
+    pub logical: u64,
+    pub allocated: u64,
+    pub reclaimable: u64,
+    pub files: u64,
+    pub dirs: u64,
+    pub created: i64,
+    pub modified: i64,
+    pub newest: i64,
+    pub file_id: u64,
+    pub parent: u32,
+    pub kind: u32,
+    pub flags: u32,
+    pub links: u32,
+    pub name_start: u32,
+    pub name_len: u32,
+    pub child_start: u32,
+    pub child_len: u32,
+    pub group_start: u32,
+    pub group_len: u32,
+}
+
+impl Node {
+    pub(super) fn kind(self) -> Kind {
+        match self.kind {
+            0 => Kind::File,
+            1 => Kind::Dir,
+            _ => Kind::Link,
+        }
+    }
+
+    pub(super) fn names(self) -> Range<usize> {
+        range(self.name_start, self.name_len)
+    }
+
+    pub(super) fn children(self) -> Range<usize> {
+        range(self.child_start, self.child_len)
+    }
+
+    pub(super) fn group(self) -> Range<usize> {
+        range(self.group_start, self.group_len)
+    }
+}
+
+fn range(start: u32, len: u32) -> Range<usize> {
+    start as usize..start as usize + len as usize
+}
+
+/// An immutable in-memory index produced by [super::IndexBuilder].
+pub struct MemoryIndex {
+    pub(super) meta: Meta,
+    pub(super) root: NodeId,
+    pub(super) nodes: Vec<Node>,
+    pub(super) names: String,
+    pub(super) children: Vec<NodeId>,
+    pub(super) groups: Vec<NodeId>,
+}
+
+pub(super) trait Arrays: Send + Sync {
+    fn meta_ref(&self) -> &Meta;
+    fn root_id(&self) -> NodeId;
+    fn nodes(&self) -> &[Node];
+    fn names(&self) -> &str;
+    fn child_ids(&self) -> &[NodeId];
+    fn group_ids(&self) -> &[NodeId];
+}
+
+impl Arrays for MemoryIndex {
+    fn meta_ref(&self) -> &Meta {
+        &self.meta
+    }
+    fn root_id(&self) -> NodeId {
+        self.root
+    }
+    fn nodes(&self) -> &[Node] {
+        &self.nodes
+    }
+    fn names(&self) -> &str {
+        &self.names
+    }
+    fn child_ids(&self) -> &[NodeId] {
+        &self.children
+    }
+    fn group_ids(&self) -> &[NodeId] {
+        &self.groups
+    }
+}
+
+impl<T: Arrays> Index for T {
+    fn meta(&self) -> &Meta {
+        self.meta_ref()
+    }
+
+    fn root(&self) -> NodeId {
+        self.root_id()
+    }
+
+    fn stat(&self, id: NodeId) -> Stat {
+        let node = self.nodes()[id as usize];
+        Stat {
+            id,
+            parent: (node.parent != NodeId::MAX).then_some(node.parent),
+            kind: node.kind(),
+            flags: node.flags,
+            logical: node.logical,
+            allocated: node.allocated,
+            reclaimable: node.reclaimable,
+            files: node.files,
+            dirs: node.dirs,
+            created: node.created,
+            modified: node.modified,
+            newest: node.newest,
+            file_id: node.file_id,
+            links: node.links,
+        }
+    }
+
+    fn name(&self, id: NodeId) -> &str {
+        &self.names()[self.nodes()[id as usize].names()]
+    }
+
+    fn path(&self, mut id: NodeId) -> String {
+        let mut parts = Vec::new();
+        while id != self.root() {
+            parts.push(self.name(id));
+            id = self.nodes()[id as usize].parent;
+        }
+        let mut path = self.meta().volume.clone();
+        path.push('\\');
+        for part in parts.into_iter().rev() {
+            if !path.ends_with('\\') {
+                path.push('\\');
+            }
+            path.push_str(part);
+        }
+        path
+    }
+
+    fn children(&self, id: NodeId) -> &[NodeId] {
+        &self.child_ids()[self.nodes()[id as usize].children()]
+    }
+
+    fn child(&self, id: NodeId, name: &str) -> Option<NodeId> {
+        let children = self.children(id);
+        let first =
+            children.partition_point(|&child| compare_names(self.name(child), name).is_lt());
+        let mut matches = children[first..]
+            .iter()
+            .copied()
+            .take_while(|&child| compare_names(self.name(child), name).is_eq());
+        let first = matches.next()?;
+        if self.name(first) == name {
+            return Some(first);
+        }
+        Some(
+            matches
+                .find(|&child| self.name(child) == name)
+                .unwrap_or(first),
+        )
+    }
+
+    fn resolve(&self, path: &str) -> Option<NodeId> {
+        let mut parts = path.split(['/', '\\']).filter(|part| !part.is_empty());
+        if !compare_names(parts.next()?, &self.meta().volume).is_eq() {
+            return None;
+        }
+        parts.try_fold(self.root(), |id, part| self.child(id, part))
+    }
+
+    fn same_file(&self, id: NodeId) -> Vec<NodeId> {
+        let node = self.nodes()[id as usize];
+        if node.group_len == 0 {
+            vec![id]
+        } else {
+            self.group_ids()[node.group()].to_vec()
+        }
+    }
+
+    fn len(&self) -> u32 {
+        self.nodes().len() as u32
+    }
+}
+
+pub(super) fn compare_names(left: &str, right: &str) -> Ordering {
+    if left.is_ascii() && right.is_ascii() {
+        return left
+            .bytes()
+            .map(|byte| byte.to_ascii_uppercase())
+            .cmp(right.bytes().map(|byte| byte.to_ascii_uppercase()));
+    }
+    left.chars()
+        .map(uppercase)
+        .cmp(right.chars().map(uppercase))
+}
+
+fn uppercase(character: char) -> char {
+    let mut upper = character.to_uppercase();
+    let first = upper.next().unwrap_or(character);
+    if upper.next().is_some() {
+        character
+    } else {
+        first
+    }
+}

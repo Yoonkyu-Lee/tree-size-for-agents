@@ -1,0 +1,19 @@
+# 로드맵
+
+## v1 (진행 중)
+- dir, mft 두 백엔드로 C: 스캔. 실측으로 기본 백엔드 결정
+- 백그라운드 스캔, 스냅샷 게시, 즉시 재조회
+- 질의: top, tree, find, types, explain
+- insights: 개발 캐시(Rust, Node, Python 등), Windows, 브라우저, 컨테이너와 WSL, 다운로드와 설치 파일
+- 고정된 JSON 계약과 오류 코드
+- drives와 placement: SSD/HDD 계층 권고, 이동 방법과 되돌리기, 구조 관찰
+
+## v2
+- USN 저널로 스냅샷 증분 갱신
+- 스냅샷 간 비교 ("지난주 이후 무엇이 늘었나")
+- MCP stdio 어댑터 (같은 질의 API 사용)
+
+## 나중에
+- 중복 파일 탐지
+- 사용자 정의 규칙 폴더
+- 비NTFS 볼륨과 네트워크 경로

@@ -1,0 +1,55 @@
+category = "node"
+
+[[rule]]
+id = "node-modules"
+title = "Node 프로젝트 설치 의존성"
+min_mib = 100
+regenerable = "redownload"
+risk = "review"
+loss = "설치된 패키지, 네이티브 빌드 결과와 패키지 폴더의 로컬 수정이 사라질 수 있습니다."
+workspace = "package.json"
+
+[rule.match]
+names = ["node_modules"]
+marker = "package.json"
+
+[rule.action]
+id = "review_node_dependencies"
+note = "패키지 매니저와 락 파일을 확인하고 필요할 때 프로젝트 의존성을 다시 설치합니다."
+cwd = "workspace"
+
+[[rule]]
+id = "npm-cache"
+title = "npm 다운로드 캐시"
+min_mib = 100
+regenerable = "redownload"
+risk = "review"
+loss = "패키지 다운로드 캐시가 초기화됩니다."
+
+[rule.match]
+names = ["npm-cache"]
+paths = ["%LOCALAPPDATA%/npm-cache","%SYSTEMDRIVE%/Users/*/AppData/Local/npm-cache"]
+
+[rule.action]
+id = "npm_cache_clean"
+note = "캐시를 비우기 전에 캐시를 사용하는 오프라인 작업을 확인합니다."
+command = "npm cache clean --force"
+cwd = "none"
+
+[[rule]]
+id = "pnpm-store"
+title = "pnpm 콘텐츠 저장소"
+min_mib = 100
+regenerable = "redownload"
+risk = "review"
+loss = "정리된 버전이 다시 필요하면 다운로드합니다."
+
+[rule.match]
+names = ["store"]
+paths = ["%LOCALAPPDATA%/pnpm/store","%PNPM_HOME%/store","%SYSTEMDRIVE%/Users/*/AppData/Local/pnpm/store"]
+
+[rule.action]
+id = "pnpm_store_prune"
+note = "현재 pnpm의 store 경로가 일치하면 참조되지 않는 패키지를 정리합니다."
+command = "pnpm store prune"
+cwd = "none"
