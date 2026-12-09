@@ -44,13 +44,34 @@ impl Finding {
         let sample = &self.locations[..self.locations.len().min(location_limit)];
         let omitted = &self.locations[sample.len()..];
         let omitted_allocated: u64 = omitted.iter().map(|location| location.stat.allocated).sum();
-        let omitted_reclaimable: u64 = omitted.iter().map(|location| location.stat.reclaimable).sum();
-        let newest = self.locations.iter().map(|location| location.stat.newest).max().unwrap_or(0);
-        let source_modified = self.locations.iter().map(|location| location.source_modified).max().unwrap_or(0);
-        let workspaces: BTreeSet<_> = self.locations.iter().filter_map(|location| location.workspace).collect();
+        let omitted_reclaimable: u64 = omitted
+            .iter()
+            .map(|location| location.stat.reclaimable)
+            .sum();
+        let newest = self
+            .locations
+            .iter()
+            .map(|location| location.stat.newest)
+            .max()
+            .unwrap_or(0);
+        let source_modified = self
+            .locations
+            .iter()
+            .map(|location| location.source_modified)
+            .max()
+            .unwrap_or(0);
+        let workspaces: BTreeSet<_> = self
+            .locations
+            .iter()
+            .filter_map(|location| location.workspace)
+            .collect();
         let cwd: BTreeSet<_> = match rule.action.cwd {
             Cwd::None => BTreeSet::new(),
-            Cwd::Workspace => sample.iter().filter_map(|location| location.workspace).map(|id| index.path(id)).collect(),
+            Cwd::Workspace => sample
+                .iter()
+                .filter_map(|location| location.workspace)
+                .map(|id| index.path(id))
+                .collect(),
         };
         let mut evidence = json!({
             "matched_paths": self.locations.len(),
@@ -147,7 +168,10 @@ impl Unexplained {
 
 fn rule_set() -> Result<&'static RuleSet, String> {
     static RULES: OnceLock<Result<RuleSet, String>> = OnceLock::new();
-    RULES.get_or_init(RuleSet::embedded).as_ref().map_err(Clone::clone)
+    RULES
+        .get_or_init(RuleSet::embedded)
+        .as_ref()
+        .map_err(Clone::clone)
 }
 
 pub fn collect(
@@ -159,7 +183,13 @@ pub fn collect(
 ) -> Result<Findings, String> {
     let rules = rule_set()?;
     let scope_stat = index.stat(scope);
-    let cutoff = rules.all.iter().map(|rule| rule.min_bytes).min().unwrap_or(0).max(min_size);
+    let cutoff = rules
+        .all
+        .iter()
+        .map(|rule| rule.min_bytes)
+        .min()
+        .unwrap_or(0)
+        .max(min_size);
     let mut locations: BTreeMap<usize, Vec<Location>> = BTreeMap::new();
     let mut unexplained = Vec::new();
     let mut source_times = BTreeMap::new();
@@ -167,12 +197,19 @@ pub fn collect(
         if stat.allocated < cutoff {
             return None;
         }
-        rules.matching(index, stat, reference).find(|&number| stat.allocated >= rules.all[number].min_bytes)
+        rules
+            .matching(index, stat, reference)
+            .find(|&number| stat.allocated >= rules.all[number].min_bytes)
     };
 
     if let Some(number) = qualifying_rule(scope_stat) {
         if category.is_none_or(|name| name == rules.all[number].category) {
-            locations.entry(number).or_default().push(make_location(index, scope_stat, &rules.all[number], &mut source_times));
+            locations.entry(number).or_default().push(make_location(
+                index,
+                scope_stat,
+                &rules.all[number],
+                &mut source_times,
+            ));
         }
     } else {
         for branch in children_stats(index, scope) {
@@ -187,7 +224,12 @@ pub fn collect(
                     classified_reclaimable += stat.reclaimable;
                     covered |= stat.id == branch.id;
                     if category.is_none_or(|name| name == rules.all[number].category) {
-                        locations.entry(number).or_default().push(make_location(index, stat, &rules.all[number], &mut source_times));
+                        locations.entry(number).or_default().push(make_location(
+                            index,
+                            stat,
+                            &rules.all[number],
+                            &mut source_times,
+                        ));
                     }
                     // A matching subtree already accounts for all of its descendants.
                 } else if stat.kind == Kind::Dir {
@@ -196,25 +238,50 @@ pub fn collect(
             }
             let allocated = branch.allocated.saturating_sub(classified_reclaimable);
             if branch.kind == Kind::Dir && !covered && allocated > 0 && allocated >= min_size {
-                unexplained.push(Unexplained { stat: branch, allocated, classified_reclaimable });
+                unexplained.push(Unexplained {
+                    stat: branch,
+                    allocated,
+                    classified_reclaimable,
+                });
             }
         }
     }
 
-    let mut findings: Vec<_> = locations.into_iter().map(|(number, mut locations)| {
-        locations.sort_unstable_by_key(|location| (Reverse(location.stat.reclaimable), Reverse(location.stat.allocated), location.stat.id));
-        Finding {
-            rule: &rules.all[number],
-            allocated: locations.iter().map(|location| location.stat.allocated).sum(),
-            reclaimable: locations.iter().map(|location| location.stat.reclaimable).sum(),
-            incomplete: locations.iter().any(|location| location.stat.flags & flags::INCOMPLETE != 0),
-            locations,
-        }
-    }).collect();
-    findings.sort_unstable_by_key(|finding| (Reverse(finding.reclaimable), finding.rule.id.as_str()));
+    let mut findings: Vec<_> = locations
+        .into_iter()
+        .map(|(number, mut locations)| {
+            locations.sort_unstable_by_key(|location| {
+                (
+                    Reverse(location.stat.reclaimable),
+                    Reverse(location.stat.allocated),
+                    location.stat.id,
+                )
+            });
+            Finding {
+                rule: &rules.all[number],
+                allocated: locations
+                    .iter()
+                    .map(|location| location.stat.allocated)
+                    .sum(),
+                reclaimable: locations
+                    .iter()
+                    .map(|location| location.stat.reclaimable)
+                    .sum(),
+                incomplete: locations
+                    .iter()
+                    .any(|location| location.stat.flags & flags::INCOMPLETE != 0),
+                locations,
+            }
+        })
+        .collect();
+    findings
+        .sort_unstable_by_key(|finding| (Reverse(finding.reclaimable), finding.rule.id.as_str()));
     unexplained.sort_unstable_by_key(|row| (Reverse(row.allocated), row.stat.id));
     unexplained.truncate(UNEXPLAINED_LIMIT);
-    Ok(Findings { findings, unexplained })
+    Ok(Findings {
+        findings,
+        unexplained,
+    })
 }
 
 fn make_location(
@@ -223,17 +290,24 @@ fn make_location(
     rule: &Rule,
     source_times: &mut BTreeMap<NodeId, i64>,
 ) -> Location {
-    let workspace = stat.parent.zip(rule.workspace.as_deref()).map(|(parent, marker)| {
-        project_root(index, parent, marker)
-    });
+    let workspace = stat
+        .parent
+        .zip(rule.workspace.as_deref())
+        .map(|(parent, marker)| project_root(index, parent, marker));
     let source_modified = if rule.id == "rust-target" {
         workspace.map_or(0, |workspace| {
-            *source_times.entry(workspace).or_insert_with(|| rust_source_modified(index, workspace))
+            *source_times
+                .entry(workspace)
+                .or_insert_with(|| rust_source_modified(index, workspace))
         })
     } else {
         0
     };
-    Location { stat, workspace, source_modified }
+    Location {
+        stat,
+        workspace,
+        source_modified,
+    }
 }
 
 fn project_root(index: &dyn Index, parent: NodeId, marker: &str) -> NodeId {
@@ -243,7 +317,10 @@ fn project_root(index: &dyn Index, parent: NodeId, marker: &str) -> NodeId {
         if index.child(id, ".git").is_some() {
             return id;
         }
-        if index.child(id, marker).is_some_and(|child| index.stat(child).kind == Kind::File) {
+        if index
+            .child(id, marker)
+            .is_some_and(|child| index.stat(child).kind == Kind::File)
+        {
             project = id;
         }
         current = index.stat(id).parent;
@@ -261,7 +338,11 @@ fn rust_source_modified(index: &dyn Index, workspace: NodeId) -> i64 {
         };
         let stat = index.stat(id);
         let name = index.name(id);
-        if stat.kind == Kind::Dir && !["target", ".git", "node_modules", ".venv"].iter().any(|skip| name.eq_ignore_ascii_case(skip)) {
+        if stat.kind == Kind::Dir
+            && !["target", ".git", "node_modules", ".venv"]
+                .iter()
+                .any(|skip| name.eq_ignore_ascii_case(skip))
+        {
             pending.push(index.children(id).iter());
         } else if stat.kind == Kind::File
             && (crate::query::extension(name).eq_ignore_ascii_case("rs")
@@ -273,7 +354,11 @@ fn rust_source_modified(index: &dyn Index, workspace: NodeId) -> i64 {
     newest
 }
 
-pub fn explain_rules(index: &dyn Index, scope: NodeId, reference: i64) -> Result<Vec<Value>, String> {
+pub fn explain_rules(
+    index: &dyn Index,
+    scope: NodeId,
+    reference: i64,
+) -> Result<Vec<Value>, String> {
     let rules = rule_set()?;
     let mut matched = Vec::new();
     let mut current = Some(scope);

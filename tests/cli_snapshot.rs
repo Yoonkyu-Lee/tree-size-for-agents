@@ -1,0 +1,278 @@
+use std::time::Instant;
+
+use serde_json::Value;
+use tsa::cli::query_snapshot;
+use tsa::index::{flags, Entry, Index, IndexBuilder, Kind, MemoryIndex, Meta, NodeId};
+
+const MIB: u64 = 1 << 20;
+const OBSERVED: i64 = 1_797_000_000;
+
+fn fixture(id: &str) -> IndexBuilder {
+    IndexBuilder::new(Meta {
+        snapshot_id: id.to_owned(),
+        volume: "C:".to_owned(),
+        backend: "mft".to_owned(),
+        started_at: OBSERVED - 10,
+        finished_at: OBSERVED,
+        nodes: 0,
+        volume_size: 500_000_000_000,
+        volume_free: 400_000_000_000,
+        gaps: Vec::new(),
+    })
+}
+
+fn push(
+    index: &mut IndexBuilder,
+    parent: Option<NodeId>,
+    name: &str,
+    kind: Kind,
+    allocated: u64,
+    file_id: u64,
+    links: u32,
+) -> NodeId {
+    index
+        .push(Entry {
+            parent,
+            name: name.to_owned(),
+            kind,
+            flags: 0,
+            logical: allocated,
+            allocated,
+            created: OBSERVED - 20_000_000,
+            modified: OBSERVED - 10_000_000,
+            file_id,
+            links,
+        })
+        .unwrap()
+}
+
+fn hardlinks() -> MemoryIndex {
+    let mut index = fixture("hardlink.pair");
+    let root = push(&mut index, None, "C:", Kind::Dir, 0, 10, 1);
+    let a = push(&mut index, Some(root), "a", Kind::Dir, 0, 11, 1);
+    let b = push(&mut index, Some(root), "b", Kind::Dir, 0, 12, 1);
+    push(&mut index, Some(a), "big.bin", Kind::File, MIB, 50, 2);
+    push(&mut index, Some(b), "big.bin", Kind::File, MIB, 50, 2);
+    push(&mut index, Some(b), "own.bin", Kind::File, 4096, 51, 1);
+    index.build().unwrap()
+}
+
+fn query(index: &dyn Index, args: &[&str]) -> (i32, Value, usize) {
+    let args: Vec<_> = args.iter().map(|part| (*part).to_owned()).collect();
+    let (code, bytes) = query_snapshot(index, &args, false);
+    (code, serde_json::from_slice(&bytes).unwrap(), bytes.len())
+}
+
+#[test]
+fn top_rest_and_types_surface_hardlink_accounting() {
+    let index = hardlinks();
+    let (code, page, _) = query(&index, &["top", "-n", "1", "--by", "reclaimable"]);
+    assert_eq!(code, 0);
+    assert_eq!(page["data"]["scope_allocated"], MIB + 4096);
+    assert_eq!(page["data"]["shared_by_hardlinks"], true);
+    assert_eq!(page["data"]["items"][0]["allocated"], MIB + 4096);
+    assert_eq!(page["data"]["items"][0]["reclaimable"], 4096);
+    assert_eq!(page["rest"]["count"], 1);
+    assert_eq!(page["rest"]["allocated"], MIB);
+    assert_eq!(page["snapshot"]["unobserved"], 100_000_000_000 - MIB - 4096);
+
+    let (_, page, _) = query(&index, &["types"]);
+    assert_eq!(page["data"]["items"][0]["extension"], "bin");
+    assert_eq!(page["data"]["items"][0]["allocated"], MIB + 4096);
+    assert_eq!(page["data"]["items"][0]["files"], 2);
+}
+
+#[test]
+fn explain_resolves_normalized_paths_and_names_outside_hardlinks() {
+    let index = hardlinks();
+    let (code, page, _) = query(&index, &["explain", "c:/A/"]);
+    assert_eq!(code, 0);
+    assert_eq!(page["data"]["stat"]["allocated"], MIB);
+    assert_eq!(page["data"]["stat"]["reclaimable"], 0);
+    assert_eq!(
+        page["data"]["outside_hardlinks"][0]["outside_path"],
+        "C:\\b\\big.bin"
+    );
+
+    let (_, page, _) = query(&index, &["explain", "A/big.BIN"]);
+    assert_eq!(page["data"]["hardlink_paths"].as_array().unwrap().len(), 2);
+    let (_, page, _) = query(&index, &["explain", "C:/a/nonexistent/nested"]);
+    assert_eq!(page["error"]["code"], "PATH_NOT_FOUND");
+    assert!(page["error"]["hint"].as_str().unwrap().contains("C:\\a"));
+}
+
+#[test]
+fn tree_and_find_filter_the_snapshot_without_following_links() {
+    let mut index = fixture("tree-find");
+    let root = push(&mut index, None, "C:", Kind::Dir, 0, 10, 1);
+    let branch = index
+        .push(Entry {
+            parent: Some(root),
+            name: "Branch".to_owned(),
+            kind: Kind::Dir,
+            flags: flags::INCOMPLETE,
+            logical: 0,
+            allocated: 0,
+            created: 0,
+            modified: 0,
+            file_id: 11,
+            links: 1,
+        })
+        .unwrap();
+    push(
+        &mut index,
+        Some(branch),
+        "MY-clip.MP4",
+        Kind::File,
+        100 * MIB,
+        12,
+        1,
+    );
+    push(&mut index, Some(root), "junction", Kind::Link, 0, 13, 1);
+    let index = index.build().unwrap();
+    let (code, tree, _) = query(&index, &["tree", "--depth", "1"]);
+    assert_eq!(code, 0);
+    let tree = tree["data"]["items"].as_array().unwrap();
+    assert_eq!(tree.len(), 2);
+    assert_eq!(tree[1]["depth"], 1);
+    assert_eq!(tree[1]["incomplete"], true);
+    let (code, page, _) = query(
+        &index,
+        &[
+            "find",
+            "--name",
+            "my-*.mp4",
+            "--ext",
+            ".Mp4",
+            "--older-than",
+            "90d",
+            "--min-size",
+            "99.5MB",
+        ],
+    );
+    assert_eq!(code, 0);
+    assert_eq!(page["data"]["items"].as_array().unwrap().len(), 1);
+    assert_eq!(page["data"]["items"][0]["path"], "C:\\Branch\\MY-clip.MP4");
+}
+
+#[test]
+fn pages_obey_encoded_byte_budget_and_reconstruct_the_full_result() {
+    let mut index = fixture("pages");
+    let root = push(&mut index, None, "C:", Kind::Dir, 0, 1, 1);
+    for id in 2..52 {
+        push(
+            &mut index,
+            Some(root),
+            &format!("영상-🦀-{id:02}.log"),
+            Kind::File,
+            id * 4096,
+            id,
+            1,
+        );
+    }
+    let index = index.build().unwrap();
+    let (_, whole, _) = query(&index, &["top", "-n", "38", "--max-bytes", "40000"]);
+    let all = whole["data"]["items"].as_array().unwrap();
+    assert_eq!(all.len(), 38);
+    let omitted_at_limit = whole["rest"]["allocated"].as_u64().unwrap();
+    let mut got = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let mut args = vec!["top", "-n", "38", "--max-bytes", "2200", "--pretty"];
+        if let Some(cursor) = &cursor {
+            args.extend(["--cursor", cursor]);
+        }
+        let (code, page, bytes) = query(&index, &args);
+        assert_eq!(code, 0, "{page}");
+        assert!(bytes <= 2200);
+        let rows = page["data"]["items"].as_array().unwrap();
+        assert!(!rows.is_empty());
+        got.extend(rows.iter().cloned());
+        let omitted: u64 = all[got.len()..]
+            .iter()
+            .map(|row| row["allocated"].as_u64().unwrap())
+            .sum();
+        assert_eq!(page["rest"]["allocated"], omitted + omitted_at_limit);
+        if page["truncated"] == false {
+            assert!(page.get("next_cursor").is_none());
+            break;
+        }
+        let next = page["next_cursor"].as_str().unwrap();
+        assert_ne!(cursor.as_deref(), Some(next));
+        cursor = Some(next.to_owned());
+    }
+    assert_eq!(&got, all);
+    let other_snapshot = hardlinks();
+    let (_, page, _) = query(
+        &other_snapshot,
+        &["top", "-n", "38", "--cursor", &cursor.unwrap()],
+    );
+    assert_eq!(page["error"]["code"], "CURSOR_STALE");
+}
+
+#[test]
+fn impossible_budget_reports_minimum_and_validation_enforces_floor() {
+    let index = hardlinks();
+    let (code, value, _) = query(&index, &["top", "--max-bytes", "1023"]);
+    assert_eq!(code, 2);
+    assert_eq!(value["error"]["code"], "BAD_ARGS");
+    let (code, value, _) = query(
+        &index,
+        &["explain", "a/big.bin", "--max-bytes", "1024", "--pretty"],
+    );
+    assert_eq!(code, 2);
+    assert!(value["error"]["hint"]
+        .as_str()
+        .unwrap()
+        .contains("Retry with --max-bytes"));
+}
+
+#[test]
+#[ignore = "release measurement for 1.9 million observed paths"]
+fn measure_large_index_queries() {
+    let mut index = fixture("large");
+    let root = push(&mut index, None, "C:", Kind::Dir, 0, 1, 1);
+    for dir in 0..1900 {
+        let bucket = push(
+            &mut index,
+            Some(root),
+            &format!("bucket-{dir}"),
+            Kind::Dir,
+            0,
+            dir + 2,
+            1,
+        );
+        for file in 0..1000 {
+            let id = 10_000 + dir * 1000 + file;
+            let ext = ["bin", "txt", "rar", "cpp"][file as usize % 4];
+            push(
+                &mut index,
+                Some(bucket),
+                &format!("data-{file}.{ext}"),
+                Kind::File,
+                4096 * (1 + id % 64),
+                id,
+                1,
+            );
+        }
+    }
+    let index = index.build().unwrap();
+    for args in [
+        &["top"][..],
+        &["tree"],
+        &["find"],
+        &["types"],
+        &["explain", "bucket-0"],
+        &["insights"],
+    ] {
+        let start = Instant::now();
+        let (code, page, bytes) = query(&index, args);
+        let elapsed = start.elapsed();
+        assert_eq!(code, 0, "{page}");
+        println!(
+            "{}: {:.2} ms, {bytes} bytes",
+            args[0],
+            elapsed.as_secs_f64() * 1000.0
+        );
+    }
+}

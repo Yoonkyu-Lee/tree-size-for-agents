@@ -1,1 +1,3 @@
 target/
+# 분석 대상 바이너리, 설치 파일, 디컴파일 출력, REA 스냅샷. 커밋하지 않는다.
+reversing/artifacts/

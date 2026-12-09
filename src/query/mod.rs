@@ -32,13 +32,19 @@ impl Order {
 
 #[derive(Clone, Copy, Debug)]
 pub struct NodeRow {
-    pub stat: Stat,
-    pub depth: Option<usize>,
+    pub allocated: u64,
+    id: NodeId,
+    depth: Option<u32>,
+    sort_value: u64,
 }
 
 impl NodeRow {
+    fn new(stat: Stat, depth: Option<u32>, sort_value: u64) -> Self {
+        Self { allocated: stat.allocated, id: stat.id, depth, sort_value }
+    }
+
     pub fn json(self, index: &dyn Index, reference: i64) -> Value {
-        let stat = self.stat;
+        let stat = index.stat(self.id);
         let mut row = json!({
             "id": stat.id,
             "path": index.path(stat.id),
@@ -65,18 +71,18 @@ impl NodeRow {
 pub fn top(index: &dyn Index, scope: NodeId, order: Order, kind: Option<Kind>) -> Vec<NodeRow> {
     let mut rows: Vec<_> = children_stats(index, scope)
         .filter(|stat| kind.is_none_or(|kind| kind == stat.kind))
-        .map(|stat| NodeRow { stat, depth: None })
+        .map(|stat| NodeRow::new(stat, None, order.value(stat)))
         .collect();
-    rows.sort_unstable_by_key(|row| (Reverse(order.value(row.stat)), row.stat.id));
+    rows.sort_unstable_by_key(|row| (Reverse(row.sort_value), row.id));
     rows
 }
 
 pub fn tree(index: &dyn Index, scope: NodeId, depth: usize, min_size: u64) -> Vec<NodeRow> {
     let mut rows = Vec::new();
-    let mut pending = vec![(index.stat(scope), 0)];
+    let mut pending = vec![(index.stat(scope), 0_u32)];
     while let Some((stat, level)) = pending.pop() {
-        rows.push(NodeRow { stat, depth: Some(level) });
-        if level < depth && stat.kind == Kind::Dir {
+        rows.push(NodeRow::new(stat, Some(level), stat.allocated));
+        if (level as usize) < depth && stat.kind == Kind::Dir {
             let mut children: Vec<_> = children_stats(index, stat.id)
                 .filter(|child| child.allocated >= min_size)
                 .collect();
@@ -102,23 +108,33 @@ pub fn find(index: &dyn Index, scope: NodeId, options: &Find<'_>) -> Vec<NodeRow
     for stat in descendants(index, scope) {
         if stat.allocated < options.min_size
             || options.kind.is_some_and(|kind| kind != stat.kind)
-            || options.older_than.is_some_and(|cutoff| stat.newest == 0 || stat.newest >= cutoff)
-            || options.newer_than.is_some_and(|cutoff| stat.newest == 0 || stat.newest <= cutoff)
+            || options
+                .older_than
+                .is_some_and(|cutoff| stat.newest == 0 || stat.newest >= cutoff)
+            || options
+                .newer_than
+                .is_some_and(|cutoff| stat.newest == 0 || stat.newest <= cutoff)
         {
             continue;
         }
         if !options.extensions.is_empty()
             && (stat.kind != Kind::File
-                || !options.extensions.iter().any(|term| extension(index.name(stat.id)).eq_ignore_ascii_case(term)))
+                || !options
+                    .extensions
+                    .iter()
+                    .any(|term| extension(index.name(stat.id)).eq_ignore_ascii_case(term)))
         {
             continue;
         }
-        if options.name.is_some_and(|glob| !glob.is_match(index.name(stat.id))) {
+        if options
+            .name
+            .is_some_and(|glob| !glob.is_match(index.name(stat.id)))
+        {
             continue;
         }
-        rows.push(NodeRow { stat, depth: None });
+        rows.push(NodeRow::new(stat, None, stat.allocated));
     }
-    rows.sort_unstable_by_key(|row| (Reverse(row.stat.allocated), row.stat.id));
+    rows.sort_unstable_by_key(|row| (Reverse(row.allocated), row.id));
     rows
 }
 
@@ -159,12 +175,17 @@ pub fn types(index: &dyn Index, scope: NodeId) -> Vec<TypeRow> {
         .chain(descendants(index, scope));
     for stat in entries.filter(|stat| stat.kind == Kind::File) {
         let ext = extension(index.name(stat.id));
-        let folded = ext.bytes().any(|byte| byte.is_ascii_uppercase()).then(|| ext.to_ascii_lowercase());
+        let folded = ext
+            .bytes()
+            .any(|byte| byte.is_ascii_uppercase())
+            .then(|| ext.to_ascii_lowercase());
         let ext = folded.as_deref().unwrap_or(ext);
         if stat.links == 1 {
             accumulate_type(&mut groups, ext, stat, incomplete);
         } else {
-            let entry = links.entry(stat.file_id).or_insert_with(|| (ext.to_owned(), stat));
+            let entry = links
+                .entry(stat.file_id)
+                .or_insert_with(|| (ext.to_owned(), stat));
             // An NTFS file can have aliases with different extensions. Assign its bytes once.
             if (ext, stat.id) < (entry.0.as_str(), entry.1.id) {
                 *entry = (ext.to_owned(), stat);
@@ -175,7 +196,11 @@ pub fn types(index: &dyn Index, scope: NodeId) -> Vec<TypeRow> {
         accumulate_type(&mut groups, &ext, stat, incomplete);
     }
     let mut rows: Vec<_> = groups.into_values().collect();
-    rows.sort_unstable_by(|a, b| b.allocated.cmp(&a.allocated).then(a.extension.cmp(&b.extension)));
+    rows.sort_unstable_by(|a, b| {
+        b.allocated
+            .cmp(&a.allocated)
+            .then(a.extension.cmp(&b.extension))
+    });
     rows
 }
 
@@ -185,13 +210,16 @@ fn accumulate_type(groups: &mut HashMap<String, TypeRow>, ext: &str, stat: Stat,
         group.logical += stat.logical;
         group.files += 1;
     } else {
-        groups.insert(ext.to_owned(), TypeRow {
-            extension: ext.to_owned(),
-            allocated: stat.allocated,
-            logical: stat.logical,
-            files: 1,
-            incomplete,
-        });
+        groups.insert(
+            ext.to_owned(),
+            TypeRow {
+                extension: ext.to_owned(),
+                allocated: stat.allocated,
+                logical: stat.logical,
+                files: 1,
+                incomplete,
+            },
+        );
     }
 }
 
@@ -235,7 +263,9 @@ pub fn link_evidence(index: &dyn Index, scope: NodeId, sample_limit: usize) -> L
     if stat.kind == Kind::File && stat.links != 1 {
         let mut links = index.same_file(scope);
         links.sort_unstable();
-        result.links.extend(links.into_iter().map(|link| json!(index.path(link))));
+        result
+            .links
+            .extend(links.into_iter().map(|link| json!(index.path(link))));
     }
     if stat.allocated == stat.reclaimable {
         return result;
@@ -245,7 +275,9 @@ pub fn link_evidence(index: &dyn Index, scope: NodeId, sample_limit: usize) -> L
         .into_iter()
         .chain(descendants(index, scope));
     let mut seen = HashSet::new();
-    for file in files.filter(|file| file.kind == Kind::File && file.allocated != 0 && file.links != 1) {
+    for file in
+        files.filter(|file| file.kind == Kind::File && file.allocated != 0 && file.links != 1)
+    {
         if !seen.insert(file.file_id) {
             continue;
         }
@@ -257,7 +289,10 @@ pub fn link_evidence(index: &dyn Index, scope: NodeId, sample_limit: usize) -> L
             continue;
         }
         observed.sort_unstable();
-        for outside in observed.into_iter().filter(|&id| !is_within(index, id, scope)) {
+        for outside in observed
+            .into_iter()
+            .filter(|&id| !is_within(index, id, scope))
+        {
             result.outside_sample.push(json!({
                 "inside_path": index.path(file.id),
                 "outside_path": index.path(outside),
@@ -276,7 +311,9 @@ pub(crate) fn is_within(index: &dyn Index, mut id: NodeId, scope: NodeId) -> boo
         if id == scope {
             return true;
         }
-        let Some(parent) = index.stat(id).parent else { return false };
+        let Some(parent) = index.stat(id).parent else {
+            return false;
+        };
         id = parent;
     }
 }
@@ -300,5 +337,8 @@ pub(crate) fn descendants(index: &dyn Index, scope: NodeId) -> impl Iterator<Ite
 }
 
 pub(crate) fn extension(name: &str) -> &str {
-    Path::new(name).extension().and_then(OsStr::to_str).unwrap_or("")
+    Path::new(name)
+        .extension()
+        .and_then(OsStr::to_str)
+        .unwrap_or("")
 }

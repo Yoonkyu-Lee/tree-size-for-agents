@@ -22,6 +22,7 @@ tree-size-for-agents/
 ├─ docs/
 │  ├─ domain.md     도메인 지식 (용량 집계 의미, NTFS 사실)
 │  └─ roadmap.md    로드맵
+├─ reversing/       TreeSize 기법 분석. findings.md만 커밋, artifacts/는 로컬 전용
 └─ work/            워커 배분용 명세 (사용자용 아님)
 ```
 

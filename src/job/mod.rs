@@ -2,6 +2,10 @@
 //! cli는 이 함수들만 호출한다. 시그니처를 바꾸려면 총괄에게 먼저 알린다.
 
 use crate::index::Index;
+#[cfg(windows)]
+mod lifecycle;
+#[cfg(windows)]
+mod storage;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backend {
@@ -53,19 +57,36 @@ pub enum JobError {
 
 /// 분리된 백그라운드 프로세스로 스캔을 시작하고 즉시 반환한다.
 pub fn start(_volume: &str, _backend: Backend) -> Result<Ticket, JobError> {
-    todo!("W1")
+    #[cfg(windows)]
+    return lifecycle::start(_volume, _backend);
+    #[cfg(not(windows))]
+    Err(unsupported())
 }
 
 pub fn status(_volume: &str) -> Result<Status, JobError> {
-    todo!("W1")
+    #[cfg(windows)]
+    return lifecycle::status(_volume);
+    #[cfg(not(windows))]
+    Err(unsupported())
 }
 
 /// 마지막으로 게시된 스냅샷을 연다. 새 스캔이 도는 중에도 직전 완료본을 돌려준다.
 pub fn open_latest(_volume: &str) -> Result<Box<dyn Index>, JobError> {
-    todo!("W1")
+    #[cfg(windows)]
+    return lifecycle::open_latest(_volume);
+    #[cfg(not(windows))]
+    Err(unsupported())
 }
 
 /// 숨은 하위 명령 `tsa __scan ...`의 본체. cli가 인자를 그대로 넘긴다. 종료 코드를 반환한다.
 pub fn run_worker(_args: &[String]) -> i32 {
-    todo!("W1")
+    #[cfg(windows)]
+    return lifecycle::run_worker(_args);
+    #[cfg(not(windows))]
+    1
+}
+
+#[cfg(not(windows))]
+fn unsupported() -> JobError {
+    JobError::Io("volume scanning requires Windows".into())
 }

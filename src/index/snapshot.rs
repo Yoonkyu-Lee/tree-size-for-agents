@@ -59,7 +59,8 @@ impl Layout {
                 names: section(u64::from(header.names))?,
                 meta: section(header.meta_len)?,
             })
-        })().filter(|layout| layout.meta.end as u64 == len);
+        })()
+        .filter(|layout| layout.meta.end as u64 == len);
         layout.ok_or_else(|| invalid("invalid snapshot length"))
     }
 }
@@ -100,7 +101,8 @@ mod gap_vec {
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Gap>, D::Error> {
-        Vec::<Owned>::deserialize(deserializer).map(|gaps| gaps.into_iter().map(|gap| gap.0).collect())
+        Vec::<Owned>::deserialize(deserializer)
+            .map(|gaps| gaps.into_iter().map(|gap| gap.0).collect())
     }
 }
 
@@ -153,7 +155,8 @@ pub(crate) fn read_meta(path: &Path) -> io::Result<Meta> {
     let layout = Layout::new(header, file.metadata()?.len())?;
     file.seek(SeekFrom::Start(layout.meta.start as u64))?;
     let mut metadata = Vec::new();
-    file.take(layout.meta.len() as u64).read_to_end(&mut metadata)?;
+    file.take(layout.meta.len() as u64)
+        .read_to_end(&mut metadata)?;
     decode_meta(&metadata, header.nodes)
 }
 
@@ -173,7 +176,10 @@ pub(crate) struct Snapshot {
 
 enum Data {
     #[cfg(windows)]
-    Mapped { map: memmap2::Mmap, _file: File },
+    Mapped {
+        map: memmap2::Mmap,
+        _file: File,
+    },
     // u64 backing provides the alignment needed by both disk arrays.
     Read(Vec<u64>),
 }
@@ -250,7 +256,9 @@ impl Snapshot {
             {
                 return Err(invalid("invalid snapshot node"));
             }
-            let ids = children.get(node.children()).ok_or_else(|| invalid("invalid child range"))?;
+            let ids = children
+                .get(node.children())
+                .ok_or_else(|| invalid("invalid child range"))?;
             for &child in ids.iter().rev() {
                 if nodes.get(child as usize).map(|child| child.parent) != Some(id) {
                     return Err(invalid("invalid child ID"));
@@ -266,15 +274,25 @@ impl Snapshot {
 }
 
 impl Arrays for Snapshot {
-    fn meta_ref(&self) -> &Meta { &self.meta }
-    fn root_id(&self) -> NodeId { self.layout.root }
-    fn nodes(&self) -> &[Node] { cast_slice(&self.data.bytes()[self.layout.nodes.clone()]) }
+    fn meta_ref(&self) -> &Meta {
+        &self.meta
+    }
+    fn root_id(&self) -> NodeId {
+        self.layout.root
+    }
+    fn nodes(&self) -> &[Node] {
+        cast_slice(&self.data.bytes()[self.layout.nodes.clone()])
+    }
     fn names(&self) -> &str {
         // The pool was validated on open and the mapping cannot be modified in place.
         unsafe { std::str::from_utf8_unchecked(&self.data.bytes()[self.layout.names.clone()]) }
     }
-    fn child_ids(&self) -> &[NodeId] { cast_slice(&self.data.bytes()[self.layout.children.clone()]) }
-    fn group_ids(&self) -> &[NodeId] { cast_slice(&self.data.bytes()[self.layout.groups.clone()]) }
+    fn child_ids(&self) -> &[NodeId] {
+        cast_slice(&self.data.bytes()[self.layout.children.clone()])
+    }
+    fn group_ids(&self) -> &[NodeId] {
+        cast_slice(&self.data.bytes()[self.layout.groups.clone()])
+    }
 }
 
 fn invalid(message: &str) -> io::Error {

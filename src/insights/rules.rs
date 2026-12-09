@@ -19,7 +19,15 @@ const SOURCES: &[&str] = &[
     include_str!("../../rules/user-files.toml"),
 ];
 pub const CATEGORIES: &[&str] = &[
-    "rust", "node", "python", "jvm-dotnet-go", "dev-tools", "windows", "browsers", "apps", "user-files",
+    "rust",
+    "node",
+    "python",
+    "jvm-dotnet-go",
+    "dev-tools",
+    "windows",
+    "browsers",
+    "apps",
+    "user-files",
 ];
 
 #[derive(Deserialize)]
@@ -134,14 +142,28 @@ impl RuleSet {
                     None | Some(MatchKind::Dir) => Kind::Dir,
                     Some(MatchKind::File) => Kind::File,
                 };
-                let names = if kind == Kind::Dir { &mut rules.directory_names } else { &mut rules.file_names };
+                let names = if kind == Kind::Dir {
+                    &mut rules.directory_names
+                } else {
+                    &mut rules.file_names
+                };
                 for name in matching.names {
-                    names.entry(name.to_ascii_lowercase()).or_default().push(number);
+                    names
+                        .entry(name.to_ascii_lowercase())
+                        .or_default()
+                        .push(number);
                 }
                 // Names are a cheaper prefilter when both name and extension are constrained.
-                if !names.values().any(|numbers| numbers.last() == Some(&number)) {
+                if !names
+                    .values()
+                    .any(|numbers| numbers.last() == Some(&number))
+                {
                     for extension in &matching.extensions {
-                        rules.file_extensions.entry(extension.to_ascii_lowercase()).or_default().push(number);
+                        rules
+                            .file_extensions
+                            .entry(extension.to_ascii_lowercase())
+                            .or_default()
+                            .push(number);
                     }
                 }
                 let paths = if matching.paths.is_empty() {
@@ -205,12 +227,16 @@ impl RuleSet {
                     stat.newest == 0 || reference.saturating_sub(stat.newest) < days * 86_400
                 })
                 || (!rule.extensions.is_empty()
-                    && !rule.extensions.iter().any(|ext| extension(name).eq_ignore_ascii_case(ext)))
+                    && !rule
+                        .extensions
+                        .iter()
+                        .any(|ext| extension(name).eq_ignore_ascii_case(ext)))
             {
                 return false;
             }
             if let Some(marker) = &rule.marker {
-                if !stat.parent
+                if !stat
+                    .parent
                     .and_then(|parent| index.child(parent, marker))
                     .is_some_and(|id| index.stat(id).kind == Kind::File)
                 {
@@ -218,15 +244,23 @@ impl RuleSet {
                 }
             }
             rule.paths.as_ref().is_none_or(|globs| {
-                globs.is_match(path.get_or_insert_with(|| index.path(stat.id).replace('\\', "/")).as_str())
+                globs.is_match(
+                    path.get_or_insert_with(|| index.path(stat.id).replace('\\', "/"))
+                        .as_str(),
+                )
             })
         })
     }
 }
 
 fn lookup<'a>(keyed: &'a HashMap<String, Vec<usize>>, term: &str) -> &'a [usize] {
-    let folded = term.bytes().any(|byte| byte.is_ascii_uppercase()).then(|| term.to_ascii_lowercase());
-    keyed.get(folded.as_deref().unwrap_or(term)).map_or(&[], Vec::as_slice)
+    let folded = term
+        .bytes()
+        .any(|byte| byte.is_ascii_uppercase())
+        .then(|| term.to_ascii_lowercase());
+    keyed
+        .get(folded.as_deref().unwrap_or(term))
+        .map_or(&[], Vec::as_slice)
 }
 
 fn expand(pattern: &str) -> Option<String> {

@@ -5,7 +5,9 @@ use std::mem::size_of;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::ptr::{null, null_mut};
-use windows_sys::Win32::Foundation::{GetLastError, ERROR_NOT_ALL_ASSIGNED, INVALID_HANDLE_VALUE, LUID};
+use windows_sys::Win32::Foundation::{
+    GetLastError, ERROR_NOT_ALL_ASSIGNED, INVALID_HANDLE_VALUE, LUID,
+};
 use windows_sys::Win32::Security::{
     AdjustTokenPrivileges, LookupPrivilegeValueW, LUID_AND_ATTRIBUTES, SE_PRIVILEGE_ENABLED,
     TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
@@ -38,26 +40,49 @@ pub(super) fn root_handle(root: &str) -> io::Result<File> {
         .open(format!(r"\\?\{root}\"))
 }
 
-pub(super) fn volume_handle(volume: &str) -> io::Result<File> {
-    OpenOptions::new().read(true).share_mode(SHARE).open(format!(r"\\.\{volume}"))
+pub(crate) fn volume_handle(volume: &str) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .share_mode(SHARE)
+        .open(format!(r"\\.\{volume}"))
 }
 
 pub(super) fn enable_backup_privilege() -> io::Result<()> {
     let mut token = null_mut();
-    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &mut token) } == 0 {
+    if unsafe {
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+            &mut token,
+        )
+    } == 0
+    {
         return Err(io::Error::last_os_error());
     }
     // A token is an owned Win32 handle and is closed by File's handle owner.
     let token = unsafe { File::from_raw_handle(token) };
     let mut luid = LUID::default();
-    if unsafe { LookupPrivilegeValueW(null(), wide("SeBackupPrivilege").as_ptr(), &mut luid) } == 0 {
+    if unsafe { LookupPrivilegeValueW(null(), wide("SeBackupPrivilege").as_ptr(), &mut luid) } == 0
+    {
         return Err(io::Error::last_os_error());
     }
     let privileges = TOKEN_PRIVILEGES {
         PrivilegeCount: 1,
-        Privileges: [LUID_AND_ATTRIBUTES { Luid: luid, Attributes: SE_PRIVILEGE_ENABLED }],
+        Privileges: [LUID_AND_ATTRIBUTES {
+            Luid: luid,
+            Attributes: SE_PRIVILEGE_ENABLED,
+        }],
     };
-    if unsafe { AdjustTokenPrivileges(token.as_raw_handle(), 0, &privileges, 0, null_mut(), null_mut()) } == 0
+    if unsafe {
+        AdjustTokenPrivileges(
+            token.as_raw_handle(),
+            0,
+            &privileges,
+            0,
+            null_mut(),
+            null_mut(),
+        )
+    } == 0
         || unsafe { GetLastError() } == ERROR_NOT_ALL_ASSIGNED
     {
         return Err(io::Error::last_os_error());
@@ -69,13 +94,24 @@ pub(super) fn open_id(volume: &File, id: [u8; 16], access: u32) -> io::Result<Fi
     let mut descriptor = FILE_ID_DESCRIPTOR {
         dwSize: size_of::<FILE_ID_DESCRIPTOR>() as u32,
         Type: ExtendedFileIdType,
-        Anonymous: FILE_ID_DESCRIPTOR_0 { ExtendedFileId: FILE_ID_128 { Identifier: id } },
+        Anonymous: FILE_ID_DESCRIPTOR_0 {
+            ExtendedFileId: FILE_ID_128 { Identifier: id },
+        },
     };
     if id[8..] == [0; 8] {
         descriptor.Type = FileIdType;
         descriptor.Anonymous.FileId = i64::from_le_bytes(id[..8].try_into().unwrap());
     }
-    let handle = unsafe { OpenFileById(volume.as_raw_handle(), &descriptor, access, SHARE, null(), NO_FOLLOW) };
+    let handle = unsafe {
+        OpenFileById(
+            volume.as_raw_handle(),
+            &descriptor,
+            access,
+            SHARE,
+            null(),
+            NO_FOLLOW,
+        )
+    };
     if handle == INVALID_HANDLE_VALUE {
         return Err(io::Error::last_os_error());
     }
@@ -86,10 +122,17 @@ pub(super) fn info<T: Default>(file: &File, class: FILE_INFO_BY_HANDLE_CLASS) ->
     let mut value = T::default();
     let result = unsafe {
         GetFileInformationByHandleEx(
-            file.as_raw_handle(), class, (&mut value as *mut T).cast(), size_of::<T>() as u32,
+            file.as_raw_handle(),
+            class,
+            (&mut value as *mut T).cast(),
+            size_of::<T>() as u32,
         )
     };
-    if result == 0 { Err(io::Error::last_os_error()) } else { Ok(value) }
+    if result == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(value)
+    }
 }
 
 pub(super) fn kind(attributes: u32, tag: u32, directory: bool) -> Kind {
@@ -108,7 +151,10 @@ pub(super) fn stat_flags(attributes: u32) -> u32 {
     [
         (FILE_ATTRIBUTE_SPARSE_FILE, flags::SPARSE),
         (FILE_ATTRIBUTE_COMPRESSED, flags::COMPRESSED),
-        (FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, flags::OFFLINE),
+        (
+            FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+            flags::OFFLINE,
+        ),
         (FILE_ATTRIBUTE_HIDDEN, flags::HIDDEN),
         (FILE_ATTRIBUTE_SYSTEM, flags::SYSTEM),
     ]
@@ -118,14 +164,22 @@ pub(super) fn stat_flags(attributes: u32) -> u32 {
 }
 
 pub(super) fn unix_seconds(time: i64) -> i64 {
-    if time <= 0 { 0 } else { time / 10_000_000 - 11_644_473_600 }
+    if time <= 0 {
+        0
+    } else {
+        time / 10_000_000 - 11_644_473_600
+    }
 }
 
 pub(super) fn reason(error: &io::Error) -> &'static str {
-    use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_DELETE_PENDING, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND};
+    use windows_sys::Win32::Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_DELETE_PENDING, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND,
+    };
     match error.raw_os_error().map(|value| value as u32) {
         Some(ERROR_ACCESS_DENIED) => "access_denied",
-        Some(ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND | ERROR_DELETE_PENDING) => "changed_during_scan",
+        Some(ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND | ERROR_DELETE_PENDING) => {
+            "changed_during_scan"
+        }
         _ => "io_error",
     }
 }
