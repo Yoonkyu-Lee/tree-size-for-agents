@@ -99,6 +99,10 @@ pub struct SnapshotInfo {
     pub id: String,
     /// 완료 시각(유닉스 초 UTC). 표시 나이는 이 시각과 현재 시각으로 계산한다.
     pub observed_at: i64,
+    /// 스냅샷을 만든 백엔드.
+    pub backend: String,
+    /// 이 스냅샷의 파일 ID를 다른 시점의 스냅샷과 비교할 수 있다.
+    pub stable_file_ids: bool,
     /// latest, previous, 1d, 7d 역할. 시간 역할은 최신 완료본과의 실제 간격으로 정한다.
     pub roles: Vec<String>,
 }

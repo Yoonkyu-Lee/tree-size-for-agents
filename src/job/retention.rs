@@ -103,6 +103,8 @@ mod tests {
                 SnapshotInfo {
                     id: at.to_string(),
                     observed_at: at,
+                    backend: "mft".into(),
+                    stable_file_ids: true,
                     roles: vec![],
                 },
             );

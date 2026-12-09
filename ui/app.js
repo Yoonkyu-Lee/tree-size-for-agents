@@ -147,6 +147,7 @@ function renderDevices() {
     const health = badHealth ? tag("장치 상태 확인", "warn") :
       drive.health?.ok === true ? tag("장치 정상", "good") : tag("장치 상태 미확인");
     const caption = [drive.model, drive.bus, drive.filesystem, `여유 ${amount(drive, "free")}`].filter(Boolean).join(" · ");
+    const published = items(status?.data?.snapshots).find((snapshot) => snapshot.id === status?.snapshot?.id);
     const observed = drive.device_info_observed_at && drive.device_info_age_s >= 10
       ? element("span", "", `장치 정보: ${age(drive.device_info_age_s)} 관측`) : null;
     if (observed) observed.title = time(drive.device_info_observed_at);
@@ -156,7 +157,8 @@ function renderDevices() {
         drive.detachable ? tag("탈착 가능") : null, health,
         element("span", "secondary phase", phaseNames[phase] ?? "상태 확인 중")),
       element("p", "", caption, observed ? " · " : null, observed),
-      element("p", "snapshot-line", snapshotLine(status?.snapshot)),
+      element("p", "snapshot-line", snapshotLine(status?.snapshot),
+        published ? ` · ${snapshotComparisonLabel(published)}` : null),
       status?.data?.failure ? element("p", "notice", status.data.failure) : null);
   });
   $("devices").replaceChildren(...(cards.length ? cards : [element("p", "secondary", "조회할 수 있는 드라이브가 없습니다.")]));
@@ -807,6 +809,13 @@ function snapshotAgeLabel(observedAt, ageSeconds, reference = Date.now()) {
   return Number.isFinite(seconds) ? `${changeInterval(Math.max(0, seconds))} 전` : "경과 시간 미확인";
 }
 
+function snapshotComparisonLabel(snapshot) {
+  const backend = snapshot.backend?.toUpperCase() || "백엔드 미확인";
+  const eligible = snapshot.stable_file_ids === true ? "비교 가능"
+    : snapshot.stable_file_ids === false ? "비교 불가" : "비교 가능 여부 미확인";
+  return `${backend} · ${eligible}`;
+}
+
 function renderBaselineChoices() {
   const select = $("changes-from");
   const volume = getVolume($("changes-path").value);
@@ -824,11 +833,8 @@ function renderBaselineChoices() {
   }
   choices.forEach((snapshot, index) => {
     const roles = items(snapshot.roles).map((role) => snapshotRoles[role] ?? role).join(" / ");
-    const backend = snapshot.backend?.toUpperCase() || "백엔드 미확인";
-    const eligible = snapshot.stable_file_ids === true ? "비교 가능"
-      : snapshot.stable_file_ids === false ? "비교 불가" : "비교 가능 여부 미확인";
     const label = [time(snapshot.observed_at), snapshotAgeLabel(snapshot.observed_at, snapshot.age_s),
-      roles, backend, eligible, snapshot.id.slice(-8)].filter(Boolean).join(" · ");
+      roles, snapshotComparisonLabel(snapshot), snapshot.id.slice(-8)].filter(Boolean).join(" · ");
     if (select.options[index].textContent !== label) select.options[index].textContent = label;
   });
 }

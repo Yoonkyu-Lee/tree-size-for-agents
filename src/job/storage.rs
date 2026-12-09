@@ -311,6 +311,8 @@ impl Store {
                 let info = SnapshotInfo {
                     id: meta.snapshot_id,
                     observed_at: meta.finished_at,
+                    backend: meta.backend,
+                    stable_file_ids: meta.stable_file_ids,
                     roles: Vec::new(),
                 };
                 entries.push((path, info));

@@ -25,6 +25,8 @@ pub(super) fn catalog_json(snapshots: &[SnapshotInfo]) -> Value {
             "id": info.id,
             "observed_at": utc(info.observed_at),
             "age_s": snapshot_age(info.observed_at, reference),
+            "backend": info.backend,
+            "stable_file_ids": info.stable_file_ids,
             "roles": info.roles,
         }))
         .collect::<Vec<_>>())
@@ -344,6 +346,43 @@ mod tests {
             assert!(error.hint.contains("two snapshots"));
             assert!(error.hint.contains("tsa scan C: --backend mft"));
         }
+    }
+
+    #[test]
+    fn retained_catalog_reports_actual_age_without_a_time_role() {
+        let reference = now();
+        let observed = reference - 3_600;
+        let snapshots = [
+            SnapshotInfo {
+                id: "latest-id".to_owned(),
+                observed_at: reference - 123,
+                backend: "mft".to_owned(),
+                stable_file_ids: true,
+                roles: vec!["latest".to_owned()],
+            },
+            SnapshotInfo {
+                id: "archive-id".to_owned(),
+                observed_at: observed,
+                backend: "dir".to_owned(),
+                stable_file_ids: false,
+                roles: Vec::new(),
+            },
+        ];
+        let catalog = catalog_json(&snapshots);
+        assert_eq!(catalog[1]["observed_at"], utc(observed).unwrap());
+        let seconds = catalog[1]["age_s"].as_i64().unwrap();
+        assert!((3600..=3660).contains(&seconds));
+        assert_eq!(catalog[1]["backend"], "dir");
+        assert_eq!(catalog[1]["stable_file_ids"], false);
+        assert_eq!(catalog[1]["roles"], json!([]));
+        assert_eq!(catalog[0]["stable_file_ids"], true);
+        assert!(select(&snapshots, "1d", true).is_none());
+        let unavailable = no_baseline("C:", "1d", &snapshots);
+        assert_eq!(unavailable.code, "NO_BASELINE");
+        assert!(unavailable
+            .hint
+            .contains(&format!("archive-id ({}, age 36", utc(observed).unwrap())));
+        assert!(unavailable.hint.contains("latest-id"));
     }
 }
 
