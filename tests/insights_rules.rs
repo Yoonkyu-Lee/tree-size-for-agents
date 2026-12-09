@@ -29,6 +29,8 @@ impl Fixture {
                 usn: None,
                 incremental: None,
                 incremental_fallback: None,
+                open_tracked: None,
+                last_full_check_unmatched_bytes: None,
                 gaps: vec![],
             }),
             next_file_id: 1,
@@ -145,7 +147,8 @@ fn rust_workspace_groups_targets_and_uses_observed_timestamps() {
             .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
     };
     assert_eq!(found["locations"][0]["path"], "C:\\dormant\\target");
-    assert_eq!(found["likely_recreated_count"], 2);
+    assert_eq!(found["activity"], "mixed");
+    assert_eq!(found["locations"][0]["activity"], "idle");
     let child = found["locations"]
         .as_array()
         .unwrap()
@@ -161,7 +164,7 @@ fn rust_workspace_groups_targets_and_uses_observed_timestamps() {
         expected_time(second_artifact)
     );
     assert_eq!(child["project_root"], "C:\\workspace");
-    assert_eq!(child["likely_recreated"], true);
+    assert_eq!(child["activity"], "active");
     assert!(findings(&index, bare_target).is_empty());
     let unexplained = insights::collect(&index, index.root(), None, 0, OBSERVED)
         .unwrap()
@@ -208,6 +211,92 @@ fn unexplained_descends_using_remaining_bytes_instead_of_raw_folder_sizes() {
         summary["highlights"]["unexplained_top"][2]["path"],
         "C:\\Users\\fixture\\Transfer"
     );
+}
+
+#[test]
+fn unexplained_rest_accounts_for_small_paths_files_and_omitted_candidates() {
+    let mut fixture = Fixture::new();
+    for name in ["One", "Two", "Three", "Four", "Five", "Six"] {
+        let dir = fixture.dir(0, name);
+        fixture.file(dir, "data.bin", 200 * MIB, OLD);
+    }
+    fixture.file(0, "small.bin", 25 * MIB, OLD);
+    fixture.file(0, "large.bin", 300 * MIB, OLD);
+    let index = fixture.finish();
+    let args = ["insights", "C:/"].map(str::to_owned);
+    let (code, bytes) = tsa::cli::query_snapshot(&index, &args, false);
+    let page: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(code, 0, "{page}");
+    let rest = &page["rest"]["unexplained"];
+    let outside = &rest["outside_list"];
+    assert_eq!(rest["count"], 5);
+    assert_eq!(rest["allocated"], 1_000 * MIB);
+    assert_eq!(outside["count"], 3);
+    assert_eq!(outside["allocated"], 525 * MIB);
+    assert_eq!(outside["below_min_size"]["allocated"], 25 * MIB);
+    assert_eq!(outside["outside_selected_branches"]["allocated"], 300 * MIB);
+    assert_eq!(outside["beyond_list_limit"]["allocated"], 200 * MIB);
+    assert_eq!(
+        page["data"]["summary"]["headline"]["unexplained_allocated"],
+        1_525 * MIB
+    );
+}
+
+#[test]
+fn managed_system_files_and_tsa_history_never_enter_recovery_totals() {
+    let mut fixture = Fixture::new();
+    fixture.file(0, "pagefile.sys", 12_000 * MIB, OLD);
+    fixture.file(0, "hiberfil.sys", 6_000 * MIB, OLD);
+    let users = fixture.dir(0, "Users");
+    let profile = fixture.dir(users, "test");
+    let appdata = fixture.dir(profile, "AppData");
+    let local = fixture.dir(appdata, "Local");
+    let tsa = fixture.dir(local, "tsa");
+    fixture.file(tsa, "history.tsa", 450 * MIB, OLD);
+    let index = fixture.finish();
+    let report = insights::collect(&index, index.root(), None, MIB, OBSERVED).unwrap();
+    let summary = report.summary(&index);
+    assert_eq!(summary["headline"]["reclaimable_needs_review"], 0);
+    assert_eq!(summary["breakdown"]["retained"]["allocated"], 18_450 * MIB);
+    let items = findings(&index, index.root());
+    let pagefile = items
+        .iter()
+        .find(|row| row["rule"] == "windows-pagefile")
+        .unwrap();
+    assert_eq!(pagefile["reclaimable"], 0);
+    assert_eq!(pagefile["regenerable"], "system_managed");
+    assert_eq!(pagefile["locations"][0]["reclaimable"], 0);
+    let history = items
+        .iter()
+        .find(|row| row["rule"] == "tsa-snapshot-store")
+        .unwrap();
+    assert_eq!(history["recommendation"], "keep_on_ssd");
+    assert!(history["action"]["note"]
+        .as_str()
+        .unwrap()
+        .contains("four published snapshots per volume"));
+}
+
+#[test]
+fn recycle_bin_reports_payload_ages_without_counting_metadata() {
+    let mut fixture = Fixture::new();
+    let bin = fixture.dir(0, "$Recycle.Bin");
+    let user = fixture.dir(bin, "S-1-5-21-123");
+    fixture.file(user, "$Rrecent", 400 * MIB, OBSERVED - 86_400);
+    fixture.file(user, "$Rolder", 600 * MIB, OLD);
+    fixture.file(user, "$Irecent", 4096, OBSERVED);
+    let index = fixture.finish();
+    let items = findings(&index, index.root());
+    let row = items
+        .iter()
+        .find(|row| row["rule"] == "windows-recycle-bin")
+        .unwrap();
+    let ages = &row["evidence"]["payload_modified_age"];
+    assert_eq!(ages["payload_count"], 2);
+    assert_eq!(ages["within_7d"]["percent"], 50);
+    assert_eq!(ages["over_30d"]["percent"], 50);
+    assert!(row["clues"].as_str().unwrap().contains("User-deleted"));
+    assert!(row["clues"].as_str().unwrap().contains("modified"));
 }
 
 #[test]
@@ -638,7 +727,10 @@ fn embedded_rules_match_their_minimal_paths() {
         let matched = findings(&index, parent);
         assert_eq!(matched.len(), 1, "{rule}: {matched:?}");
         assert_eq!(matched[0]["rule"], rule);
-        let expected = if matches!(rule, "wsl-disk" | "docker-desktop-disk") {
+        let expected = if matches!(
+            rule,
+            "wsl-disk" | "docker-desktop-disk" | "windows-pagefile" | "windows-hiberfil"
+        ) {
             0
         } else {
             100 * MIB

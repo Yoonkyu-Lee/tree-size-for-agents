@@ -331,6 +331,8 @@ fn status_json(status: &Status) -> Value {
         "base_full_observed_at": status.base_full_observed_at.and_then(utc),
         "base_full_observed_local": status.base_full_observed_at.and_then(local_time),
         "chain_length": status.chain_length,
+        "open_tracked": status.open_tracked,
+        "last_full_check_unmatched_bytes": status.last_full_check_unmatched_bytes,
     })
 }
 
@@ -405,7 +407,7 @@ fn incremental_fallback_note(reason: &str) -> String {
 #[cfg(test)]
 #[test]
 fn status_explains_queries_and_incremental_fallback() {
-    let value = status_json(&Status {
+    let mut status = Status {
         volume: "C:".into(),
         scan_id: Some("incoming".into()),
         phase: Phase::Scanning,
@@ -420,7 +422,10 @@ fn status_explains_queries_and_incremental_fallback() {
         base_full_observed_at: Some(1_797_000_000),
         chain_length: Some(3),
         incremental_fallback: Some("checkpoint_out_of_range".into()),
-    });
+        open_tracked: None,
+        last_full_check_unmatched_bytes: None,
+    };
+    let value = status_json(&status);
     assert_eq!(value["latest_snapshot_id"], "published");
     assert_eq!(value["base_full_snapshot_id"], "full");
     assert_eq!(value["base_full_observed_at"], utc(1_797_000_000).unwrap());
@@ -437,6 +442,13 @@ fn status_explains_queries_and_incremental_fallback() {
     assert!(fallback.contains("no longer retains all changes since the baseline"));
     assert!(fallback.contains("A full scan replaces this refresh"));
     assert!(fallback.contains("does not affect the published result"));
+    assert!(value["open_tracked"].is_null());
+    assert!(value["last_full_check_unmatched_bytes"].is_null());
+    status.open_tracked = Some(0);
+    status.last_full_check_unmatched_bytes = Some(4096);
+    let observed = status_json(&status);
+    assert_eq!(observed["open_tracked"], 0);
+    assert_eq!(observed["last_full_check_unmatched_bytes"], 4096);
 }
 
 fn refreshing(phase: &Phase) -> bool {
@@ -782,6 +794,9 @@ fn execute_query(
                 });
                 if !matches!(section, Section::Unexplained) {
                     findings.unexplained.clear();
+                    if !matches!(section, Section::Summary) {
+                        findings.unexplained_remainder = Default::default();
+                    }
                 }
             }
             (ResultRows::Insights(findings), usize::MAX)
@@ -855,7 +870,14 @@ fn execute_query(
                     &mut fields,
                     options,
                     &[
-                        ("cleanup", count("cleanup")),
+                        (
+                            "cleanup",
+                            report
+                                .work
+                                .iter()
+                                .filter(|item| placement::is_cleanup(item))
+                                .count(),
+                        ),
                         ("review", count("review")),
                         ("kept", report.kept.len()),
                         ("observations", report.observations.len()),
@@ -864,7 +886,7 @@ fn execute_query(
             }
             if let Some(section) = only {
                 report.work.retain(|item| match section {
-                    Section::Cleanup => item["recommendation"] == "cleanup",
+                    Section::Cleanup => placement::is_cleanup(item),
                     Section::Review => item["recommendation"] == "review",
                     _ => false,
                 });
@@ -1022,6 +1044,13 @@ impl Rows for QueryRows<'_> {
             rest["reclaimable_needs_review"] = json!(review);
             rest["findings"] = json!({"count": findings.len(), "allocated": allocated, "allocated_h": human(allocated)});
             rest["unexplained"] = json!({"count": unexplained.len(), "allocated": unexplained_allocated, "allocated_h": human(unexplained_allocated)});
+            let outside_list = rows.unexplained_remainder.json();
+            if outside_list["allocated"]
+                .as_u64()
+                .is_some_and(|bytes| bytes > 0)
+            {
+                rest["unexplained"]["outside_list"] = outside_list;
+            }
         }
         if let ResultRows::Placement(report) = &self.rows {
             let work = &report.work[next.min(report.work.len())..];

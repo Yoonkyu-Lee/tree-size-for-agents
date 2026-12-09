@@ -123,6 +123,10 @@ pub struct Meta {
     pub incremental: Option<IncrementalInfo>,
     /// 이 스냅샷이 요청된 증분 대신 전체 스캔으로 게시된 이유.
     pub incremental_fallback: Option<String>,
+    /// 다음 증분에서 다시 읽을 열린 파일 수. 초기화에 실패하면 None이다.
+    pub open_tracked: Option<u64>,
+    /// 가장 최근에 완료한 전체 스캔 대조에서 USN으로 설명되지 않은 할당 증감 절댓값의 합.
+    pub last_full_check_unmatched_bytes: Option<u64>,
     pub gaps: Vec<Gap>,
 }
 

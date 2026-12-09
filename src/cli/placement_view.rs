@@ -67,7 +67,7 @@ pub(super) fn row(section: &str, item: &Value) -> Value {
         value["review_blocked_reason"] = reason.clone();
         value["question"] = item["question"].clone();
     }
-    for key in ["kind", "excludes", "likely_recreated", "coverage_note"] {
+    for key in ["kind", "excludes", "activity", "coverage_note"] {
         if let Some(field) = item.get(key) {
             value[key] = field.clone();
         }
@@ -85,6 +85,9 @@ pub(super) fn row(section: &str, item: &Value) -> Value {
 }
 
 fn clues(section: &str, item: &Value, subject: &Value) -> Option<String> {
+    if let Some(clues) = item["clues"].as_str() {
+        return Some(clues.to_owned());
+    }
     let evidence = &item["evidence"];
     if let Some(extensions) = evidence["top_extensions"].as_array() {
         let mut parts: Vec<_> = extensions

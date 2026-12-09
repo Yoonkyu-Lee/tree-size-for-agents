@@ -5,6 +5,8 @@ use crate::index::Index;
 #[cfg(all(windows, test))]
 mod allocation_audit;
 #[cfg(windows)]
+mod full_check;
+#[cfg(windows)]
 mod lifecycle;
 #[cfg(windows)]
 mod retention;
@@ -66,6 +68,10 @@ pub struct Status {
     pub chain_length: Option<u32>,
     /// 증분 요청이 전체 스캔으로 전환된 이유.
     pub incremental_fallback: Option<String>,
+    /// 현재 게시본이 다음 증분에 넘기는 열린 파일 수.
+    pub open_tracked: Option<u64>,
+    /// 현재 계보에서 가장 최근에 완료한 전체 스캔 대조의 미일치 할당량.
+    pub last_full_check_unmatched_bytes: Option<u64>,
 }
 
 #[derive(Debug)]

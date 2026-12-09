@@ -123,6 +123,10 @@ struct DiskMeta {
     incremental: Option<IncrementalInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     incremental_fallback: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    open_tracked: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_full_check_unmatched_bytes: Option<u64>,
     #[serde(with = "gap_vec")]
     gaps: Vec<Gap>,
 }

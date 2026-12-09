@@ -27,6 +27,8 @@ fn index_fixture(snapshot: &str, delta: u64, mixed: bool) -> MemoryIndex {
         usn: None,
         incremental: None,
         incremental_fallback: None,
+        open_tracked: None,
+        last_full_check_unmatched_bytes: None,
         gaps: vec![],
     });
     let mut file_id = 0;
@@ -174,7 +176,7 @@ fn connected_backup_has_verified_copy_and_disconnected_backup_is_blocked() {
     assert_eq!(item["alternatives"][0]["frees_on_source"], 7 * GIB);
     assert_eq!(connected.total_frees, 5 * GIB);
     let cleanup = action(&connected, "C:\\Dormant\\target");
-    assert_eq!(cleanup["recommendation"], "cleanup");
+    assert_eq!(cleanup["recommendation"], "cleanup_safe");
     assert_eq!(cleanup["frees_on_source"], 2 * GIB);
     assert_eq!(item["needs_on_target"], 7 * GIB);
     assert_eq!(item["method"]["steps"][0]["required_free"], 7 * GIB);
@@ -430,7 +432,7 @@ fn old_media_remains_a_question_and_churn_uses_the_previous_snapshot() {
         project["excludes"][0]["allocated"],
         cleanup["subject"]["allocated"]
     );
-    assert_eq!(cleanup["likely_recreated"], true);
+    assert_eq!(cleanup["activity"], "active");
     assert!(report
         .observations
         .iter()
@@ -551,10 +553,10 @@ fn active_project_cleanup_uses_the_group_threshold_and_counts_each_byte_once() {
     assert_eq!(code, 0, "{list}");
     let work = list["data"]["work"].as_array().unwrap();
     let group = &work[0];
-    assert_eq!(group["recommendation"], "cleanup");
+    assert_eq!(group["recommendation"], "cleanup_safe");
     assert_eq!(group["path"], "C:\\WorkProject");
     assert_eq!(group["frees_on_source"], 3 * GIB);
-    assert_eq!(group["likely_recreated"], true);
+    assert_eq!(group["activity"], "active");
     assert_eq!(
         page["data"]["summary"]["breakdown"]["recommendations"]["keep_on_ssd"]["allocated"],
         9 * GIB + 4096
@@ -595,7 +597,7 @@ fn active_project_cleanup_uses_the_group_threshold_and_counts_each_byte_once() {
     let preconditions = method["preconditions"].to_string();
     assert!(!preconditions.contains("already holds"));
     assert_eq!(
-        page["data"]["summary"]["breakdown"]["cleanup"]["frees_on_source"],
+        page["data"]["summary"]["breakdown"]["cleanup"]["frees_on_source_including_review"],
         page["data"]["summary"]["headline"]["cleanup_safe"]
     );
     assert!(page["next"]
@@ -857,6 +859,7 @@ fn cargo_marker_does_not_authorize_cleaning_user_files_beside_build_outputs() {
     let report = report(&current, None, &drives, Some("D:"));
     let work = action(&report, "C:\\WorkProject");
     assert_eq!(work["frees_on_source"], 3 * GIB);
+    assert_eq!(work["recommendation"], "cleanup_after_review");
     assert_eq!(work["requires_review"], true);
     assert!(work["method"].get("command").is_none());
     assert!(work["locations"]

@@ -39,6 +39,8 @@ fn fixture_meta(id: &str, observed: i64, accounting: Option<tsa::index::Accounti
         usn: None,
         incremental: None,
         incremental_fallback: None,
+        open_tracked: None,
+        last_full_check_unmatched_bytes: None,
         gaps: Vec::new(),
     }
 }

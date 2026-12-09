@@ -42,6 +42,7 @@ pub enum Regenerable {
     Automatic,
     Redownload,
     Unavailable,
+    SystemManaged,
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
@@ -98,6 +99,8 @@ struct Definition {
     min_mib: u64,
     regenerable: Regenerable,
     risk: Risk,
+    #[serde(default)]
+    retain: bool,
     workspace: Option<String>,
     loss: String,
     #[serde(rename = "match")]
@@ -112,6 +115,7 @@ pub struct Rule {
     pub min_bytes: u64,
     pub regenerable: Regenerable,
     pub risk: Risk,
+    pub(crate) retain: bool,
     pub workspace: Option<String>,
     pub loss: String,
     pub action: Action,
@@ -193,6 +197,7 @@ impl RuleSet {
                     min_bytes: rule.min_mib * 1024 * 1024,
                     regenerable: rule.regenerable,
                     risk: rule.risk,
+                    retain: rule.retain,
                     workspace: rule.workspace,
                     loss: rule.loss,
                     action: rule.action,
@@ -265,7 +270,7 @@ impl Rule {
     }
 
     pub(crate) fn suggested_reclaimable(&self, bytes: u64) -> u64 {
-        if self.active_disk_image() {
+        if self.retain {
             0
         } else {
             bytes

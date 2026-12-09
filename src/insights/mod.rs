@@ -18,10 +18,63 @@ use rules::{Cwd, RuleSet};
 pub use rules::CATEGORIES;
 pub(crate) use rules::{Risk, Rule};
 pub use unexplained::Unexplained;
+use unexplained::UnexplainedRemainder;
 
 const LOCATION_LIMIT: usize = 3;
 const UNEXPLAINED_LIMIT: usize = 5;
 pub(crate) const RECENT_SOURCE_DAYS: u64 = 30;
+
+pub(crate) fn source_activity(age: Option<u64>) -> &'static str {
+    match age {
+        Some(days) if days <= RECENT_SOURCE_DAYS => "active",
+        Some(_) => "idle",
+        None => "unknown",
+    }
+}
+
+pub(crate) fn recycle_bin_activity(
+    index: &dyn Index,
+    bin: NodeId,
+    reference: i64,
+) -> (Value, String) {
+    let mut bands = [0_u64; 4];
+    let users = children_stats(index, bin)
+        .filter(|stat| stat.kind == Kind::Dir && index.name(stat.id).starts_with("S-1-"));
+    for stat in
+        children_stats(index, bin).chain(users.flat_map(|user| children_stats(index, user.id)))
+    {
+        if !matches!(stat.kind, Kind::File | Kind::Dir)
+            || !index
+                .name(stat.id)
+                .get(..2)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("$R"))
+        {
+            continue;
+        }
+        let band = match age_days(stat.newest, reference) {
+            Some(0..=7) => 0,
+            Some(8..=30) => 1,
+            Some(_) => 2,
+            None => 3,
+        };
+        bands[band] += 1;
+    }
+    let count: u64 = bands.iter().sum();
+    let share = |items: u64| items.saturating_mul(100).checked_div(count).unwrap_or(0);
+    let details = bands.map(|items| json!({"count": items, "percent": share(items)}));
+    let clues = if count == 0 {
+        "User-deleted data. No payload modification ages were available.".to_owned()
+    } else {
+        let percent = |items: u64| items as f64 * 100.0 / count as f64;
+        format!("User-deleted data. Of {count} payloads, {:.1}% were modified within 7 days and {:.1}% over 30 days ago.",
+            percent(bands[0]), percent(bands[2]))
+    };
+    (
+        json!({"payload_count": count, "basis": "Newest observed modification time for each Recycle Bin payload.",
+        "within_7d": details[0], "8_to_30d": details[1], "over_30d": details[2], "unknown": details[3]}),
+        clues,
+    )
+}
 
 fn likely_recreated(rule: &Rule, location: &Location, reference: i64) -> bool {
     location.policy == Policy::Eligible
@@ -33,6 +86,7 @@ fn likely_recreated(rule: &Rule, location: &Location, reference: i64) -> bool {
 pub struct Findings {
     pub findings: Vec<Finding>,
     pub unexplained: Vec<Unexplained>,
+    pub(crate) unexplained_remainder: UnexplainedRemainder,
     unique_allocated: u64,
     unexplained_allocated: u64,
 }
@@ -80,7 +134,7 @@ impl Findings {
         let mut rules: BTreeMap<&str, (usize, usize, u64, u64, u64)> = BTreeMap::new();
         let mut retained = Vec::new();
         for finding in &self.findings {
-            if finding.rule.active_disk_image() {
+            if finding.rule.retain {
                 retained.push(finding);
                 continue;
             }
@@ -106,7 +160,7 @@ impl Findings {
                 "category": category, "count": group.len(), "allocated": allocated, "allocated_h": human(allocated),
                 "top_findings": group.iter().take(2).map(|item| json!({
                     "id": item.id(), "title": item.rule.title, "allocated": item.allocated, "allocated_h": human(item.allocated),
-                    "risk": if item.policy == Policy::Eligible { item.rule.risk } else { Risk::Review },
+                    "risk": if item.policy == Policy::Eligible && !item.incomplete { item.rule.risk } else { Risk::Review },
                 })).collect::<Vec<_>>(),
             })
         }).collect();
@@ -114,10 +168,18 @@ impl Findings {
             (Reverse(item.allocated), item.rule.id.as_str(), item.policy)
         });
         let retained_allocated: u64 = retained.iter().map(|item| item.summary_allocated).sum();
-        let retained_top: Vec<_> = retained.iter().take(2).map(|item| json!({
+        let retained_top: Vec<_> = retained.iter().enumerate().filter(|(i, item)| {
+            *i < 2 || item.rule.id == "tsa-snapshot-store"
+        }).map(|(_, item)| {
+            let mut row = json!({
             "id": item.id(), "title": item.rule.title, "category": item.rule.category,
             "allocated": item.allocated, "allocated_h": human(item.allocated), "recommendation": "keep_on_ssd",
-        })).collect();
+            });
+            if item.rule.id == "tsa-snapshot-store" {
+                row["note"] = json!(item.rule.action.note);
+            }
+            row
+        }).collect();
         let rule_subtotals: Vec<_> = rules
             .into_iter()
             .filter(|(_, (count, _, _, _, _))| *count > 1)
@@ -129,17 +191,12 @@ impl Findings {
                 })
             })
             .collect();
-        let candidates = self
-            .findings
-            .iter()
-            .filter(|finding| !finding.rule.active_disk_image());
+        let candidates = self.findings.iter().filter(|finding| !finding.rule.retain);
         let largest = candidates.clone().flat_map(|finding| finding.locations.iter().map(move |location| (finding, location)))
             .max_by_key(|(_, location)| (location.stat.allocated, Reverse(location.stat.id)))
             .map(|(finding, location)| json!({
                 "rule": finding.rule.id, "path": index.path(location.stat.id),
                 "allocated": location.stat.allocated, "allocated_h": human(location.stat.allocated),
-                "reclaimable": finding.rule.suggested_reclaimable(location.stat.reclaimable),
-                "reclaimable_h": human(finding.rule.suggested_reclaimable(location.stat.reclaimable)),
             }));
         let max_file = candidates.flat_map(|finding| finding.locations.iter().filter(|location| location.stat.kind == Kind::File).map(move |location| (finding, location)))
             .max_by_key(|(_, location)| (location.stat.allocated, Reverse(location.stat.id)))
@@ -160,14 +217,12 @@ impl Findings {
         let unexplained_top: Vec<_> = self.unexplained.iter().take(3).map(|row| json!({
             "path": index.path(row.stat.id), "allocated": row.allocated, "allocated_h": human(row.allocated),
         })).collect();
-        let unexplained_listed_allocated: u64 =
-            self.unexplained.iter().map(|row| row.allocated).sum();
         let mut summary = json!({
             "headline": {
                 "reclaimable_safe": reclaimable_safe,
                 "reclaimable_needs_review": reclaimable_needs_review,
                 "unexplained_allocated": self.unexplained_allocated,
-                "text": format!("Safe findings account for {} of potentially recoverable space. {} of additional recoverable space needs review. {} is unexplained by the rules.",
+                "text": format!("Safe findings account for {} across rule matches. Placement uses a default 1 GB cleanup group minimum and requires review for entire groups that include mixed targets. Use placement for actionable savings. {} needs review. {} is unexplained by the rules.",
                     human(reclaimable_safe), human(reclaimable_needs_review), human(self.unexplained_allocated)),
             },
             "highlights": {"unexplained_top": unexplained_top,
@@ -175,15 +230,13 @@ impl Findings {
             "breakdown": {
                 "categories": categories, "rule_subtotals": rule_subtotals,
                 "classified_allocated": self.unique_allocated, "classified_allocated_h": human(self.unique_allocated),
-                "unexplained_listed_allocated": unexplained_listed_allocated,
-                "unexplained_note": "The unexplained total includes all unclassified bytes. The highlighted paths cover only its largest selected parts.",
             },
         });
         if !retained.is_empty() {
             summary["breakdown"]["retained"] = json!({
                 "count": retained.len(), "allocated": retained_allocated,
                 "allocated_h": human(retained_allocated), "top_findings": retained_top,
-                "note": "Keep these runtime disk images available. Category totals exclude them.",
+                "note": "Category totals exclude these managed paths.",
             });
         }
         summary
@@ -196,7 +249,7 @@ impl Finding {
     }
 
     pub fn cleanup(&self) -> bool {
-        self.policy == Policy::Eligible && matches!(self.rule.risk, Risk::Safe)
+        self.policy == Policy::Eligible && !self.incomplete && matches!(self.rule.risk, Risk::Safe)
     }
 
     pub fn json(&self, index: &dyn Index, reference: i64, location_limit: usize) -> Value {
@@ -293,19 +346,19 @@ impl Finding {
             "reclaimable_h": human(self.reclaimable),
             "count": self.locations.len(),
             "regenerable": regenerable,
-            "risk": if eligible { rule.risk } else { Risk::Review },
+            "risk": if eligible && !self.incomplete { rule.risk } else { Risk::Review },
             "owner_profiles": profiles,
             "action": action,
             "loss": if eligible { rule.loss.as_str() } else { "The impact of removal requires review." },
             "evidence": evidence,
             "locations": sample.iter().map(|location| {
                 let mut value = location.json(index, reference);
-                if rule.active_disk_image() {
+                if rule.retain {
                     value["reclaimable"] = json!(0);
                     value["reclaimable_h"] = json!(human(0));
                 }
-                if likely_recreated(rule, location, reference) {
-                    value["likely_recreated"] = json!(true);
+                if rule.workspace.is_some() {
+                    value["activity"] = json!(source_activity(age_days(location.source_modified, reference)));
                 }
                 value
             }).collect::<Vec<_>>(),
@@ -319,22 +372,36 @@ impl Finding {
             "largest_location_allocated": largest,
             "largest_location_allocated_h": human(largest),
         });
-        if rule.active_disk_image() {
+        if rule.retain {
             value["recommendation"] = json!("keep_on_ssd");
-            value["action"] = json!({"note": "Keep this runtime disk image available. Its allocated space is excluded from cleanup estimates."});
+            let note = if rule.active_disk_image() {
+                "Keep this runtime disk image available. Its allocated space is excluded from cleanup estimates."
+            } else {
+                &rule.action.note
+            };
+            value["action"] = json!({"note": note});
+        }
+        if rule.id == "windows-recycle-bin" {
+            if let Some(location) = self.locations.first() {
+                let (ages, clues) = recycle_bin_activity(index, location.stat.id, reference);
+                value["evidence"]["payload_modified_age"] = ages;
+                value["clues"] = json!(clues);
+            }
         }
         if self.incomplete {
             value["incomplete"] = json!(true);
         }
-        let recent = self
-            .locations
-            .iter()
-            .filter(|location| likely_recreated(rule, location, reference))
-            .count();
-        if recent != 0 {
-            value["likely_recreated_count"] = json!(recent);
-            if recent == self.locations.len() {
-                value["likely_recreated"] = json!(true);
+        if rule.workspace.is_some() {
+            let mut activities = self
+                .locations
+                .iter()
+                .map(|location| source_activity(age_days(location.source_modified, reference)));
+            if let Some(first) = activities.next() {
+                value["activity"] = json!(if activities.all(|state| state == first) {
+                    first
+                } else {
+                    "mixed"
+                });
             }
         }
         value
@@ -488,7 +555,10 @@ pub fn collect(
             .matching(index, stat, reference)
             .find(|&number| stat.allocated >= rules.all[number].min_bytes);
         if let Some(number) = qualifying_rule {
-            classified.push(stat);
+            classified.push(Stat {
+                reclaimable: rules.all[number].suggested_reclaimable(stat.reclaimable),
+                ..stat
+            });
             if category.is_none_or(|name| name == rules.all[number].category) {
                 let location = make_location(
                     index,
@@ -545,7 +615,7 @@ pub fn collect(
             finding.rule.id.as_str(),
         )
     });
-    let (unexplained, unexplained_allocated) =
+    let (unexplained, unexplained_allocated, unexplained_remainder) =
         unexplained::collect(index, scope_stat, &classified, min_size, UNEXPLAINED_LIMIT);
     let unique_allocated = findings
         .iter()
@@ -554,6 +624,7 @@ pub fn collect(
     Ok(Findings {
         findings,
         unexplained,
+        unexplained_remainder,
         unique_allocated,
         unexplained_allocated,
     })
@@ -778,8 +849,10 @@ pub fn explain_rules(
                 },
                 "owner_profile": owner, "content_evidence": proof,
             });
-            if rule.active_disk_image() {
-                evidence["action_id"] = json!("keep_runtime_disk");
+            if rule.retain {
+                if rule.active_disk_image() {
+                    evidence["action_id"] = json!("keep_runtime_disk");
+                }
                 evidence["recommendation"] = json!("keep_on_ssd");
             }
             matched.push(evidence);

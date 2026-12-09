@@ -56,8 +56,9 @@ cwd = "none"
 id = "windows-hiberfil"
 title = "Windows hibernation file"
 min_mib = 100
-regenerable = "automatic"
+regenerable = "system_managed"
 risk = "caution"
+retain = true
 loss = "Disabling hibernation also disables Fast Startup."
 
 [rule.match]
@@ -67,15 +68,16 @@ paths = ["%SYSTEMDRIVE%/hiberfil.sys"]
 
 [rule.action]
 id = "review_hibernation"
-note = "Review the need for hibernation and Fast Startup."
+note = "Windows manages this file. Review hibernation and Fast Startup settings to determine whether its allocation can be reduced."
 cwd = "none"
 
 [[rule]]
 id = "windows-pagefile"
 title = "Windows virtual memory files"
 min_mib = 100
-regenerable = "automatic"
+regenerable = "system_managed"
 risk = "caution"
+retain = true
 loss = "Reducing the page file can affect low-memory behavior and crash dump collection."
 
 [rule.match]
@@ -85,7 +87,7 @@ paths = ["%SYSTEMDRIVE%/pagefile.sys","%SYSTEMDRIVE%/swapfile.sys"]
 
 [rule.action]
 id = "review_pagefile_settings"
-note = "Review virtual memory settings and memory usage."
+note = "Windows manages these files. Review virtual memory settings and memory usage to determine whether their allocation can be reduced."
 cwd = "none"
 
 [[rule]]
@@ -102,7 +104,7 @@ paths = ["%SYSTEMDRIVE%/$Recycle.Bin"]
 
 [rule.action]
 id = "review_recycle_bin"
-note = "Restore anything needed before emptying the Recycle Bin."
+note = "The Recycle Bin contains user-deleted data. Restore anything needed before emptying it."
 cwd = "none"
 
 [[rule]]

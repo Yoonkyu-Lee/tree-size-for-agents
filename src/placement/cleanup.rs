@@ -8,7 +8,7 @@ use crate::insights::{self, Location, Risk, Rule};
 use crate::query::is_within;
 use crate::query::presentation::{age_days, human, utc};
 
-use super::{identifier, partition, Allocation, RECENT_SOURCE_DAYS};
+use super::{identifier, partition, Allocation};
 
 pub(super) struct Group {
     rule: &'static Rule,
@@ -92,7 +92,6 @@ impl Group {
             .max()
             .unwrap_or(0);
         let age = age_days(source, reference);
-        let recent = age.is_some_and(|days| days <= RECENT_SOURCE_DAYS);
         let incomplete = self
             .locations
             .iter()
@@ -101,6 +100,7 @@ impl Group {
             .locations
             .iter()
             .any(|location| location.partial_target.is_some());
+        let requires_review = incomplete || partial || !matches!(rule.risk, Risk::Safe);
         let freed = if incomplete { 0 } else { sum.reclaimable };
         let mut locations = Vec::new();
         for location in &self.locations {
@@ -147,7 +147,7 @@ impl Group {
         }
         let id = identifier(&path, "cleanup", &rule.id);
         let mut row = json!({
-            "id": id, "recommendation": "cleanup", "title": rule.title,
+            "id": id, "recommendation": if requires_review { "cleanup_after_review" } else { "cleanup_safe" }, "title": rule.title,
             "subject": {"path": path, "allocated": sum.allocated, "allocated_h": human(sum.allocated), "files": sum.files},
             "frees_on_source": freed, "frees_on_source_h": human(freed),
             "method": method, "locations": locations, "location_count": self.locations.len(),
@@ -162,13 +162,16 @@ impl Group {
                         "availability_reason": if rule.workspace.is_some() { "Build tools expect the configured output directory to be reachable." }
                             else { "Confirm the owning application is idle before clearing these contents." }},
         });
-        if recent && self.workspace.is_some() {
-            row["likely_recreated"] = json!(true);
-            row["evidence"]["recent_source_activity"] =
-                json!("Recent source changes suggest that the artifacts may be recreated soon.");
+        if self.workspace.is_some() {
+            row["activity"] = json!(insights::source_activity(age));
         }
-        if partial || !matches!(rule.risk, Risk::Safe) {
+        if requires_review {
             row["requires_review"] = json!(true);
+        }
+        if rule.id == "windows-recycle-bin" {
+            let (ages, clues) = insights::recycle_bin_activity(index, first.stat.id, reference);
+            row["evidence"]["payload_modified_age"] = ages;
+            row["clues"] = json!(clues);
         }
         if partial {
             row["coverage_note"] = json!("Placement counts only verified generated subfolders. Insights can show the allocation of the entire mixed target.");

@@ -14,7 +14,10 @@ const state = {
   summaries: [], summarizing: false,
 };
 const phaseNames = { idle: "대기", scanning: "스캔 중", building: "스냅샷 구성 중", done: "완료", failed: "실패" };
-const recommendations = { cleanup: "정리", move: "이동", archive_copy: "보관 복사", review: "검토", keep_on_ssd: "SSD 유지" };
+const recommendations = {
+  cleanup_safe: "안전한 정리", cleanup_after_review: "확인 후 정리", cleanup: "정리",
+  move: "이동", archive_copy: "보관 복사", review: "검토", keep_on_ssd: "SSD 유지",
+};
 const clock = new Intl.DateTimeFormat("ko-KR", { dateStyle: "short", timeStyle: "medium" });
 const numbers = new Intl.NumberFormat("ko-KR");
 const items = (value) => Array.isArray(value) ? value : [];
@@ -545,7 +548,10 @@ function renderFinding(item) {
       ["위치", item.count === undefined ? undefined : `${item.count}곳`]]));
   if (item.incomplete) card.append(element("p", "notice", "누락된 범위가 있습니다. 관측된 값입니다."));
   if (item.id != null) card.dataset.itemId = item.id;
-  if (item.likely_recreated) card.append(tag("최근 소스 변경 · 다시 생성될 가능성"));
+  if (item.activity === "active" || item.likely_recreated) card.append(tag("최근 소스 변경 · 다시 생성될 가능성"));
+  if (item.activity === "idle") card.append(tag("소스 변경 30일 초과"));
+  if (item.activity === "mixed") card.append(tag("최근 변경과 오래된 소스 혼재"));
+  if (item.clues) card.append(element("p", "secondary", item.clues));
   if (item.details_truncated) card.append(element("p", "notice", "응답 예산에 맞춰 일부 상세를 생략했습니다."));
   if (items(item.locations).length) card.append(locationTable(item.locations));
   if (item.action) card.append(actionDetails(item.action));
@@ -592,7 +598,8 @@ function renderWork(item, answer, args, recorded) {
   if (item.review_blocked_reason) card.append(element("p", "notice", item.review_blocked_reason));
   if (item.clues) card.append(element("p", "secondary", item.clues));
   if (item.id != null) card.dataset.itemId = item.id;
-  if (item.likely_recreated) card.append(tag("최근 소스 변경 · 다시 생성될 가능성"));
+  if (item.activity === "active" || item.likely_recreated) card.append(tag("최근 소스 변경 · 다시 생성될 가능성"));
+  if (item.activity === "idle") card.append(tag("소스 변경 30일 초과"));
   if (items(item.excludes).length) card.append(fields([["별도 정리 항목", item.excludes.map((entry) =>
     `${entry.id} · ${amount(entry, "allocated")}`).join(" / ")]]));
   if (getVolume(subject.path)) card.append(button("현재 값으로 열기", () => openCurrent(subject.path), "row-action"));
@@ -662,9 +669,9 @@ function renderRecommendationGroups(data, answer, args, recorded) {
   const kept = items(data.kept);
   for (const [name, label] of Object.entries(recommendations)) {
     const cards = work.filter((item) => item.recommendation === name).map((item) => renderWork(item, answer, args, recorded));
-    if (name === "cleanup" || name === "review" || name === "keep_on_ssd") {
+    if (name === "cleanup_safe" || name === "review" || name === "keep_on_ssd") {
       for (const item of findings) {
-        const recommendation = item.recommendation ?? (item.risk === "safe" ? "cleanup" : "review");
+        const recommendation = item.recommendation ?? (item.risk === "safe" ? "cleanup_safe" : "review");
         if (recommendation === name) cards.push(renderFinding(item));
       }
     }
@@ -719,7 +726,7 @@ function viewResponse(answer, args, recorded = false) {
     const retained = summary.breakdown?.retained;
     if (retained) {
       content.append(element("p", "secondary",
-        `유지할 런타임 디스크 이미지 ${retained.count}건 · ${amount(retained, "allocated")}`));
+        `유지할 관리 항목 ${retained.count}건 · ${amount(retained, "allocated")}`));
     }
     const sectionLabels = { cleanup: "정리", review: "검토", kept: "SSD 유지", observations: "관찰", unexplained: "미설명 위치" };
     if (items(answer.next).length) {
@@ -772,6 +779,8 @@ function viewResponse(answer, args, recorded = false) {
         row.id && args?.[0] === "placement" ? placementDetailButton(row.id, args, recorded) : "",
       ]), data.observations.map((row) => row.id)), jsonDetails("관찰 필드", data.observations));
   }
+  const outside = answer.rest?.unexplained?.outside_list;
+  if (outside) content.append(element("p", "context secondary", `목록 밖 미설명 할당 ${outside.count}개 경로 · ${size(outside.allocated)}`));
   if (answer.rest?.count) content.append(element("p", "context secondary", answer.view === "summary"
     ? `별도로 볼 세부 항목 ${answer.rest.count}건`
     : `생략한 행 ${answer.rest.count}개 · ${amount(answer.rest, "allocated")}`));
@@ -1077,7 +1086,8 @@ function viewChanges(answer) {
     };
     content.append(fields([
       ["기준 시점", snapshot(summary.old_observed_at, summary.old_snapshot_id, summary.old_age_s)],
-      ["비교 시점", snapshot(summary.new_observed_at, summary.new_snapshot_id, summary.new_age_s)],
+      ["비교 시점", snapshot(summary.new_observed_at ?? answer.snapshot?.observed_at,
+        summary.new_snapshot_id ?? answer.snapshot?.id, summary.new_age_s)],
       ["간격", changeInterval(summary.interval_s)],
       ...[
         ["볼륨 여유 공간 변화", "free_delta"],
@@ -1091,7 +1101,16 @@ function viewChanges(answer) {
       ["같은 볼륨에서 이동", summary.moves ? `${summary.moves.count}건`
         : summary.moved_bytes === undefined ? undefined : amount(summary, "moved_bytes")],
     ]));
-    if (summary.note) content.append(element("p", "notice", "스냅샷 간격이 5분 미만입니다. 더 오래된 기준 시점을 선택하면 더 긴 기간을 비교할 수 있습니다."));
+    const baselineAge = summary.baseline_choice?.used_age_s;
+    if (Number.isFinite(baselineAge) && (baselineAge < 43200 || baselineAge > 129600)) {
+      content.append(element("p", "notice", `12~36시간 구간에 비교할 스냅샷이 없어 가장 오래된 보존본을 사용했습니다 · ${changeInterval(baselineAge)} 간격`));
+    }
+    if (Number.isFinite(summary.interval_s) && Math.abs(summary.interval_s) < 300) {
+      content.append(element("p", "notice", "스냅샷 간격이 5분 미만입니다. 더 오래된 기준 시점을 선택하면 더 긴 기간을 비교할 수 있습니다."));
+    }
+    if (summary.unexplained_basis === "ntfs_reserved_free") {
+      content.append(element("p", "notice", "미설명 변화의 대부분은 파일 할당과 별개인 NTFS 예약 여유 공간 변화입니다."));
+    }
   }
   if (data.incomplete) content.append(element("p", "notice", "일부 경로를 읽지 못해 증감이 불확실할 수 있습니다."));
   if (data.note) content.append(element("p", "secondary", "보존된 두 시점 사이의 변화만 설명할 수 있습니다."));

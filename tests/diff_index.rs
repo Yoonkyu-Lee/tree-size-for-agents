@@ -31,6 +31,8 @@ impl Fixture {
             usn: None,
             incremental: None,
             incremental_fallback: None,
+            open_tracked: None,
+            last_full_check_unmatched_bytes: None,
             gaps: Vec::new(),
         });
         builder
@@ -498,6 +500,8 @@ fn different_volume_guid_is_rejected() {
             usn: None,
             incremental: None,
             incremental_fallback: None,
+            open_tracked: None,
+            last_full_check_unmatched_bytes: None,
             gaps: Vec::new(),
         });
         builder

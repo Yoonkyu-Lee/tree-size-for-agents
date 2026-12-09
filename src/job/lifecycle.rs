@@ -1,8 +1,12 @@
 use super::storage::{valid_id, volume_key, Store};
 use super::worker_process;
-use super::{retention, Backend, JobError, Phase, ScanMode, SnapshotInfo, Status, Ticket};
-use crate::index::{snapshot, IncrementalInfo, Index, IndexBuilder, MemoryIndex, Meta};
-use crate::scan::{dir, mft, windows as win, Observations};
+use super::{
+    full_check, retention, Backend, JobError, Phase, ScanMode, SnapshotInfo, Status, Ticket,
+};
+use crate::index::{
+    raw, snapshot, IncrementalInfo, Index, IndexBuilder, MemoryIndex, Meta, UsnCheckpoint,
+};
+use crate::scan::{dir, mft, usn, windows as win, Observations};
 use serde::{Deserialize, Serialize};
 use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
@@ -44,6 +48,12 @@ struct State {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     storage_warning: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    open_seed_warning: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    full_check_warning: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    full_check_profile: Option<FullCheckProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     incremental_profile: Option<IncrementalProfile>,
 }
 
@@ -63,6 +73,25 @@ struct IncrementalProfile {
     parent_slots: usize,
     #[serde(default)]
     parent_lookup_us: u64,
+    #[serde(default)]
+    open_slots: usize,
+    #[serde(default)]
+    open_records: usize,
+}
+
+#[derive(Serialize, Deserialize)]
+struct FullCheckProfile {
+    journal_ms: u64,
+    compare_ms: u64,
+    unmatched_bytes: u64,
+    unmatched_count: usize,
+    learned_count: usize,
+}
+
+#[derive(Default)]
+struct PublicationDetails {
+    incremental_fallback: Option<String>,
+    last_full_check_unmatched_bytes: Option<u64>,
 }
 
 fn legacy_scan_mode() -> ScanMode {
@@ -123,6 +152,9 @@ pub(super) fn start(volume: &str, backend: Backend, mode: ScanMode) -> Result<Ti
                 mode,
                 incremental_fallback: None,
                 storage_warning: None,
+                open_seed_warning: None,
+                full_check_warning: None,
+                full_check_profile: None,
                 incremental_profile: None,
             },
         )
@@ -166,6 +198,8 @@ fn status_for(volume: String, key: char, volume_guid: &str) -> Result<Status, Jo
         base_full_observed_at: None,
         chain_length: None,
         incremental_fallback: None,
+        open_tracked: None,
+        last_full_check_unmatched_bytes: None,
     };
     let store = match Store::open(key, false) {
         Ok(store) => store,
@@ -205,6 +239,8 @@ fn status_for(volume: String, key: char, volume_guid: &str) -> Result<Status, Jo
         }
     }
     if let Some(meta) = latest {
+        result.open_tracked = meta.open_tracked;
+        result.last_full_check_unmatched_bytes = meta.last_full_check_unmatched_bytes;
         result.chain_length = Some(chain_length(&meta));
         if let Some((id, at)) = base_full(&meta) {
             result.base_full_snapshot_id = Some(id.to_owned());
@@ -426,7 +462,21 @@ fn execute(store: &Store, volume: &str, backend: Backend, state: &mut State) -> 
     save_current(store, state)?;
     check_volume(volume, &state.volume_guid)?;
     let build_start = Instant::now();
-    let raw = obs.raw.take();
+    let mut raw = obs.raw.take();
+    let mut details = PublicationDetails {
+        incremental_fallback: state.incremental_fallback.clone(),
+        last_full_check_unmatched_bytes: store
+            .latest_meta(&state.volume_guid)
+            .ok()
+            .flatten()
+            .and_then(|meta| meta.last_full_check_unmatched_bytes),
+    };
+    if let (Some(raw), Some(checkpoint), None) = (&mut raw, &obs.usn, &obs.incremental) {
+        refresh_full_tracking(store, volume, state, raw, checkpoint);
+        if let Some(check) = &state.full_check_profile {
+            details.last_full_check_unmatched_bytes = Some(check.unmatched_bytes);
+        }
+    }
     let mut index = build_index(
         obs,
         volume,
@@ -435,7 +485,7 @@ fn execute(store: &Store, volume: &str, backend: Backend, state: &mut State) -> 
         &state.id,
         state.started_at,
         raw.as_ref(),
-        state.incremental_fallback.clone(),
+        details,
     )?;
     if let Some(profile) = &mut state.incremental_profile {
         profile.build_ms = ms(build_start.elapsed());
@@ -466,6 +516,86 @@ fn execute(store: &Store, volume: &str, backend: Backend, state: &mut State) -> 
     }
     state.elapsed_ms = start.elapsed().as_millis() as u64;
     Ok(())
+}
+
+fn refresh_full_tracking(
+    store: &Store,
+    volume: &str,
+    state: &mut State,
+    raw: &mut raw::Image,
+    checkpoint: &UsnCheckpoint,
+) {
+    let handle = match win::volume_handle(volume) {
+        Ok(handle) => handle,
+        Err(error) => {
+            state.open_seed_warning = Some(error.to_string());
+            return;
+        }
+    };
+    // The snapshot checkpoint marks the start of the full scan. Bound the
+    // comparison by the journal position at the end of its observations.
+    let end = usn::checkpoint(&handle);
+    let baseline = store.incremental_base(&state.volume_guid).ok().flatten();
+    let previous = baseline.as_ref().and_then(|(index, file)| {
+        Some((
+            index,
+            file.as_ref()?.view().ok()?,
+            index.meta().usn.as_ref()?,
+        ))
+    });
+    let previous_open = previous
+        .as_ref()
+        .and_then(|(_, view, checkpoint)| Some((*checkpoint, view.open_records?)));
+    match usn::seed_open_records(&handle, checkpoint, previous_open) {
+        Ok(records) => raw.open_records = Some(records),
+        Err(reason) => state.open_seed_warning = Some(reason),
+    }
+    let Some((index, before, start)) = previous else {
+        return;
+    };
+    if index.meta().incremental.is_none()
+        || index.meta().backend != "mft"
+        || !index.meta().stable_file_ids
+        || !index.meta().gaps.is_empty()
+    {
+        return;
+    }
+    let journal_start = Instant::now();
+    let references = end.and_then(|end| usn::references_between(&handle, start, &end));
+    let (files, parents) = match references {
+        Ok(references) => references,
+        Err(reason) => {
+            state.full_check_warning = Some(reason);
+            return;
+        }
+    };
+    let journal_ms = ms(journal_start.elapsed());
+    let compare_start = Instant::now();
+    let metadata = metadata_file_ids(index, volume).into_iter().collect();
+    let check = full_check::compare(&before, &raw.view(), &files, &parents, &metadata);
+    let mut learned_count = 0;
+    if let Some(mut open) = raw.open_records.take() {
+        let before = open.len();
+        if let Some(records) = check.records {
+            open.extend(records);
+            open.sort_unstable();
+            open.dedup();
+            if open.len() <= usn::MAX_OPEN_RECORD_STATE {
+                learned_count = open.len() - before;
+                raw.open_records = Some(open);
+            }
+        }
+        if raw.open_records.is_none() {
+            state.open_seed_warning = Some("too_many_open_records".into());
+        }
+    }
+    state.full_check_profile = Some(FullCheckProfile {
+        journal_ms,
+        compare_ms: ms(compare_start.elapsed()),
+        unmatched_bytes: check.unmatched_bytes,
+        unmatched_count: check.unmatched_count,
+        learned_count,
+    });
 }
 
 // C: sampled lookups took about 0.34 s for 2048 records and 0.64 s for 4096.
@@ -539,15 +669,7 @@ fn try_incremental(
     let mut lineage = incremental_lineage(meta, now())?;
     // NTFS internal allocations can change without a normal file
     // notification. This includes the journal's own sparse data stream.
-    let mut pending: Vec<_> = baseline
-        .resolve(&format!("{volume}\\$Extend"))
-        .into_iter()
-        .collect();
-    let mut metadata_refs = Vec::new();
-    while let Some(id) = pending.pop() {
-        metadata_refs.push(baseline.stat(id).file_id);
-        pending.extend_from_slice(baseline.children(id));
-    }
+    let metadata_refs = metadata_file_ids(&baseline, volume);
     let base_open_ms = ms(base_open.elapsed());
     let (mut observations, changed_records, stages) = mft::incremental(
         volume,
@@ -570,8 +692,23 @@ fn try_incremental(
         slots_read: stages.slots_read,
         parent_slots: stages.parent_slots,
         parent_lookup_us: stages.parent_lookup_us,
+        open_slots: stages.open_slots,
+        open_records: stages.open_records,
     };
     Ok((observations, profile))
+}
+
+fn metadata_file_ids(index: &dyn Index, volume: &str) -> Vec<u64> {
+    let mut pending: Vec<_> = index
+        .resolve(&format!("{volume}\\$Extend"))
+        .into_iter()
+        .collect();
+    let mut ids = Vec::new();
+    while let Some(id) = pending.pop() {
+        ids.push(index.stat(id).file_id);
+        pending.extend_from_slice(index.children(id));
+    }
+    ids
 }
 
 fn ms(value: Duration) -> u64 {
@@ -642,7 +779,7 @@ fn build(
         id,
         started_at,
         None,
-        None,
+        PublicationDetails::default(),
     )
 }
 
@@ -654,7 +791,7 @@ fn build_index(
     id: &str,
     started_at: i64,
     raw: Option<&crate::index::raw::Image>,
-    incremental_fallback: Option<String>,
+    details: PublicationDetails,
 ) -> io::Result<MemoryIndex> {
     let (volume_size, volume_free) = win::volume_usage(volume)?;
     let mut builder = IndexBuilder::new(Meta {
@@ -671,7 +808,11 @@ fn build_index(
         accounting: obs.accounting,
         usn: obs.usn,
         incremental: obs.incremental,
-        incremental_fallback,
+        incremental_fallback: details.incremental_fallback,
+        open_tracked: raw
+            .and_then(|raw| raw.open_records.as_ref())
+            .map(|open| open.len() as u64),
+        last_full_check_unmatched_bytes: details.last_full_check_unmatched_bytes,
         gaps: obs.gaps,
     });
     builder.reserve(obs.entries.len(), raw.map_or(0, |image| image.text.len()));
@@ -858,6 +999,8 @@ mod tests {
             usn: None,
             incremental: None,
             incremental_fallback: None,
+            open_tracked: None,
+            last_full_check_unmatched_bytes: None,
             gaps: Vec::new(),
         });
         for (parent, name, kind, size) in [
@@ -923,6 +1066,8 @@ mod tests {
                 }),
                 incremental: None,
                 incremental_fallback: None,
+                open_tracked: None,
+                last_full_check_unmatched_bytes: None,
             });
             builder
                 .push(Entry {
@@ -962,6 +1107,7 @@ mod tests {
             names: Vec::new(),
             extensions: Vec::new(),
             text: String::new(),
+            open_records: Some(vec![5]),
         };
         let prior_id = format!("{:032x}", 1);
         let next_id = format!("{:032x}", 2);
@@ -981,7 +1127,11 @@ mod tests {
         assert_eq!(reopened.meta().snapshot_id, prior_id);
         assert_eq!(reopened.meta().usn.as_ref().unwrap().next_usn, 100);
         assert!(reopened.embedded_raw().unwrap().is_none());
-        assert_eq!(raw_file.unwrap().view().unwrap().records[0].reference, 5);
+        let raw_file = raw_file.unwrap();
+        let view = raw_file.view().unwrap();
+        assert_eq!(view.records[0].reference, 5);
+        assert_eq!(view.open_records, Some([5u64].as_slice()));
+        drop(raw_file);
         assert_eq!(fs::read(&prior_path).unwrap(), prior_bytes);
         assert_eq!(store.snapshots().unwrap(), vec![prior_path.clone()]);
         // Simulate a worker dying after moving the new raw file into place.
@@ -1045,7 +1195,7 @@ mod tests {
                 id,
                 now(),
                 Some(&raw),
-                None,
+                PublicationDetails::default(),
             )
             .unwrap();
             assert!(
@@ -1138,6 +1288,7 @@ mod tests {
             names: Vec::new(),
             extensions: Vec::new(),
             text: "old raw".repeat(1024),
+            open_records: None,
         };
         let publish = |number, observed_at| {
             let id = format!("{number:032x}");

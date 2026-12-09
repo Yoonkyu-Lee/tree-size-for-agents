@@ -51,6 +51,7 @@ pub(crate) struct Image {
     pub names: Vec<Name>,
     pub extensions: Vec<u64>,
     pub text: String,
+    pub open_records: Option<Vec<u64>>,
 }
 
 #[cfg(windows)]
@@ -72,7 +73,7 @@ impl Binding {
             .as_ref()
             .ok_or_else(|| invalid("missing USN checkpoint"))?;
         Ok(Self {
-            magic: *b"TSARAW01",
+            magic: *b"TSARAW02",
             snapshot_id: meta
                 .snapshot_id
                 .as_bytes()
@@ -89,11 +90,19 @@ impl Binding {
 pub(crate) fn write(image: &Image, meta: &Meta, path: &Path) -> io::Result<()> {
     let header = image.header()?;
     let binding = Binding::new(meta)?;
+    let open = image.open_records.as_deref();
+    let open_count = open
+        .map_or(u64::MAX, |refs| refs.len() as u64)
+        .to_le_bytes();
     snapshot::write_sections(
         path,
-        [bytes_of(&binding)]
-            .into_iter()
-            .chain(image.sections(&header)),
+        [
+            bytes_of(&binding),
+            &open_count[..],
+            cast_slice(open.unwrap_or_default()),
+        ]
+        .into_iter()
+        .chain(image.sections(&header)),
     )
 }
 
@@ -115,7 +124,12 @@ impl ImageFile {
         let (binding, _) = payload
             .split_first_chunk::<{ size_of::<Binding>() }>()
             .ok_or_else(|| invalid("truncated raw MFT binding"))?;
-        if pod_read_unaligned::<Binding>(binding) != Binding::new(meta)? {
+        let actual = pod_read_unaligned::<Binding>(binding);
+        let mut expected = Binding::new(meta)?;
+        if actual.magic == *b"TSARAW01" {
+            expected.magic = actual.magic;
+        }
+        if actual != expected {
             return Err(invalid("raw MFT file belongs to another snapshot"));
         }
         if xxhash_rust::xxh3::xxh3_128(payload).to_le_bytes() != checksum {
@@ -127,7 +141,26 @@ impl ImageFile {
     }
 
     pub fn view(&self) -> io::Result<View<'_>> {
-        View::decode(&self.map[size_of::<Binding>()..self.map.len() - snapshot::CHECKSUM_BYTES])
+        let mut payload =
+            &self.map[size_of::<Binding>()..self.map.len() - snapshot::CHECKSUM_BYTES];
+        let mut open_records = None;
+        if self.map.get(..8) == Some(b"TSARAW02") {
+            let (count, rest) = payload
+                .split_first_chunk::<8>()
+                .ok_or_else(|| invalid("missing open record count"))?;
+            payload = rest;
+            let count = u64::from_le_bytes(*count);
+            if count != u64::MAX {
+                let count =
+                    u32::try_from(count).map_err(|_| invalid("invalid open record count"))?;
+                let (records, rest) = array(payload, count)?;
+                open_records = Some(records);
+                payload = rest;
+            }
+        }
+        let mut view = View::decode(payload)?;
+        view.open_records = open_records;
+        Ok(view)
     }
 }
 
@@ -160,6 +193,7 @@ impl Image {
             names: &self.names,
             extensions: &self.extensions,
             text: self.text.as_bytes(),
+            open_records: self.open_records.as_deref(),
         }
     }
 }
@@ -168,6 +202,7 @@ pub(crate) struct View<'a> {
     pub full_started_at: i64,
     pub slots: u32,
     pub records: &'a [Record],
+    pub open_records: Option<&'a [u64]>,
     names: &'a [Name],
     extensions: &'a [u64],
     text: &'a [u8],
@@ -192,6 +227,7 @@ impl<'a> View<'a> {
             names,
             extensions,
             text,
+            open_records: None,
         })
     }
 
@@ -228,6 +264,7 @@ impl<'a> View<'a> {
             names,
             extensions,
             text,
+            open_records: None,
         })
     }
 }

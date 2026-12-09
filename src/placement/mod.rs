@@ -317,20 +317,22 @@ fn number(value: &Value, field: &str) -> u64 {
     value[field].as_u64().unwrap_or(0)
 }
 
+pub(crate) fn is_cleanup(item: &Value) -> bool {
+    matches!(
+        item["recommendation"].as_str(),
+        Some("cleanup_safe" | "cleanup_after_review")
+    )
+}
+
 fn work_priority(item: &Value) -> (u8, Reverse<u64>, Reverse<u64>) {
     let frees = number(item, "frees_on_source");
     let allocated = number(&item["subject"], "allocated");
     match item["recommendation"].as_str() {
-        Some("cleanup") => {
-            let source_age = item["evidence"]["source_age_days"].as_u64();
-            let bucket = if item["likely_recreated"] == true {
-                2
-            } else if source_age.is_some_and(|age| age > RECENT_SOURCE_DAYS) {
-                0
-            } else if source_age.is_none() {
-                1
-            } else {
-                2
+        Some("cleanup_safe" | "cleanup_after_review") => {
+            let bucket = match item["activity"].as_str() {
+                Some("idle") => 0,
+                Some("active") => 2,
+                _ => 1,
             };
             (bucket, Reverse(frees), Reverse(allocated))
         }
@@ -358,7 +360,7 @@ fn summary(
         *count += 1;
         *allocated += number(&item["subject"], "allocated");
         *frees += number(item, "frees_on_source");
-        if item["recommendation"] == "cleanup" {
+        if is_cleanup(item) {
             let category = item["evidence"]["category"].as_str().unwrap_or("unknown");
             let bytes = number(item, "frees_on_source");
             if item["method"]["id"] == "review_generated_subfolders" {
@@ -374,15 +376,15 @@ fn summary(
         .values()
         .map(|(_, allocated, _)| *allocated)
         .sum();
-    let cleanup = |item: &&Value| item["recommendation"] == "cleanup";
+    let cleanup = |item: &&Value| is_cleanup(item);
     let cleanup_review: u64 = work
         .iter()
-        .filter(cleanup)
-        .filter(|item| item["requires_review"] == true)
+        .filter(|item| item["recommendation"] == "cleanup_after_review")
         .map(|item| number(item, "frees_on_source"))
         .sum();
     let largest_cleanup = work.iter().filter(cleanup).max_by_key(|item| number(item, "frees_on_source")).map(|item| json!({
         "id": item["id"], "path": item["subject"]["path"], "title": item["title"], "frees_on_source_h": item["frees_on_source_h"],
+        "recommendation": item["recommendation"], "activity": item["activity"],
         "requires_review": item["requires_review"] == true, "source_age_days": item["evidence"]["source_age_days"],
         "coverage_note": item["coverage_note"],
     }));
@@ -446,12 +448,12 @@ fn summary(
         "highlights": {"largest_cleanup": largest_cleanup, "largest_review": largest_review},
         "breakdown": {
             "recommendations": by_recommendation,
-            "cleanup": {"frees_on_source": cleanup_frees, "frees_on_source_h": human(cleanup_frees),
+            "cleanup": {"frees_on_source_including_review": cleanup_frees, "frees_on_source_including_review_h": human(cleanup_frees),
                 "eligible_insights_categories": category_breakdown,
                 "verified_parts_of_mixed_targets": mixed_target_reclaimable,
                 "basis": "Eligible insights rules at the placement group threshold plus verified subfolders of mixed targets. Placement partitions shared files across work."},
-            "source_free_after_all_cleanup": free.saturating_add(cleanup_frees),
-            "total_frees": total_frees,
+            "source_free_after_cleanup_including_review": free.saturating_add(cleanup_frees),
+            "total_frees_including_review": total_frees,
             "planned_allocated": planned, "planned_allocated_h": human(planned),
             "scope_allocated": scope_allocated, "scope_allocated_h": human(scope_allocated),
             "outside_work_allocated": unassigned,
@@ -779,6 +781,11 @@ impl Context<'_> {
                 "random",
                 "A locally registered runtime can depend on random access to this disk image.",
             ),
+            _ if rule.retain => Profile::keep(
+                "managed_storage",
+                "unknown",
+                "The operating system or tool manages this storage through its own settings and retention.",
+            ),
             "large-media" => Profile::review(
                 "media",
                 "Is this completed media that can be stored offline?",
@@ -869,7 +876,7 @@ impl Context<'_> {
             }),
             _ => None,
         };
-        if policy != Policy::Eligible && !rule.active_disk_image() {
+        if policy != Policy::Eligible && !rule.retain {
             profile.recommendation = Recommendation::Review;
             if profile.kind == "active_build_tree" {
                 profile.kind = "build_tree";

@@ -368,6 +368,8 @@ fn index(entries: Vec<Entry>, optimized: bool) -> impl Index {
         usn: None,
         incremental: None,
         incremental_fallback: None,
+        open_tracked: None,
+        last_full_check_unmatched_bytes: None,
     });
     for entry in entries {
         builder.push(entry).unwrap();

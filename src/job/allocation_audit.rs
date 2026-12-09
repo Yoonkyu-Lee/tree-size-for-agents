@@ -1,4 +1,4 @@
-use super::{open, status, Phase};
+use super::{open, status, storage, Phase};
 use crate::index::{Index, Kind, NodeId, UsnCheckpoint};
 use crate::scan::{usn, windows};
 use serde_json::Value;
@@ -11,6 +11,7 @@ const VOLUME: &str = "C:";
 const RECORD_NUMBER_MASK: u64 = (1 << 48) - 1;
 
 fn scan(executable: &Path, handle: &File, full: bool) -> (Box<dyn Index>, UsnCheckpoint) {
+    let started = std::time::Instant::now();
     let result = Command::new(executable)
         .args(["scan", VOLUME, "--backend", "mft", "--wait"])
         .args(full.then_some("--full"))
@@ -18,7 +19,7 @@ fn scan(executable: &Path, handle: &File, full: bool) -> (Box<dyn Index>, UsnChe
         .output()
         .unwrap();
     // Capture the upper bound as soon as the full publication has finished.
-    let completed = usn::audit_checkpoint(handle).unwrap();
+    let completed = usn::checkpoint(handle).unwrap();
     let answer: Value = serde_json::from_slice(&result.stdout).unwrap();
     assert!(result.status.success() && answer["ok"] == true, "{answer}");
     assert_eq!(answer["data"]["already_running"].as_bool(), Some(false));
@@ -27,8 +28,9 @@ fn scan(executable: &Path, handle: &File, full: bool) -> (Box<dyn Index>, UsnChe
     assert_eq!(job.phase, Phase::Done);
     assert_eq!(job.latest_snapshot_id.as_deref(), Some(id));
     eprintln!(
-        "{} id={id} fallback={:?}",
+        "{} id={id} wall_ms={} fallback={:?}",
         if full { "full" } else { "default" },
+        started.elapsed().as_millis(),
         job.incremental_fallback
     );
     (open(VOLUME, id).unwrap(), completed)
@@ -77,8 +79,15 @@ fn increase(new: u64, old: u64) -> i128 {
     i128::from(new) - i128::from(old)
 }
 
+fn latest_open_records() -> Vec<u64> {
+    let guid = windows::volume_guid(VOLUME).unwrap();
+    let store = storage::Store::open('C', false).unwrap();
+    let (_, raw) = store.incremental_base(&guid).unwrap().unwrap();
+    raw.unwrap().view().unwrap().open_records.unwrap().to_vec()
+}
+
 #[test]
-#[ignore = "runs an actual incremental/full C: pair and reconciles allocations against live USN references"]
+#[ignore = "compares two real incremental/full C: pairs to verify allocation learning"]
 fn audit_c_incremental_full_allocations() {
     let own_executable = std::env::current_exe().unwrap();
     let release = own_executable.parent().unwrap().parent().unwrap();
@@ -91,18 +100,48 @@ fn audit_c_incremental_full_allocations() {
     // Seed a recent full baseline, including on stores from before the new
     // lineage fields. An uncertain incremental attempt may safely fall back.
     drop(scan(&executable, &handle, true));
-    let before = (0..4)
+    for round in 1..=2 {
+        eprintln!("C: learning round {round}");
+        audit_pair(&executable, &handle);
+    }
+}
+
+fn audit_pair(executable: &Path, handle: &File) {
+    let (before, previously_open) = (0..4)
         .find_map(|_| {
-            let (snapshot, _) = scan(&executable, &handle, false);
-            snapshot.meta().incremental.is_some().then_some(snapshot)
+            let open = latest_open_records();
+            let (snapshot, _) = scan(executable, handle, false);
+            snapshot
+                .meta()
+                .incremental
+                .is_some()
+                .then_some((snapshot, open))
         })
         .expect("no incremental snapshot in four attempts");
     let start = before.meta().usn.as_ref().unwrap();
-    let (after, end) = scan(&executable, &handle, true);
+    let (after, end) = scan(executable, handle, true);
+    let now_open = latest_open_records();
+    let state = storage::Store::open('C', false)
+        .unwrap()
+        .state::<Value>()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        state["id"].as_str(),
+        Some(after.meta().snapshot_id.as_str())
+    );
+    eprintln!(
+        "FULL CHECK profile={} warning={} open_tracked={:?} last_unmatched={:?}",
+        state["full_check_profile"],
+        state["full_check_warning"],
+        after.meta().open_tracked,
+        after.meta().last_full_check_unmatched_bytes
+    );
+    assert_eq!(after.meta().open_tracked, Some(now_open.len() as u64));
     let full_start = after.meta().usn.as_ref().unwrap();
     assert_eq!(start.journal_id, full_start.journal_id);
     assert!((start.next_usn..=end.next_usn).contains(&full_start.next_usn));
-    let (files, parents) = usn::audit_references(&handle, start, &end).unwrap();
+    let (files, parents) = usn::references_between(handle, start, &end).unwrap();
     eprintln!(
         "USN journal={:x} start={} full_start={} end={} files={} parents={}",
         start.journal_id,
@@ -151,7 +190,10 @@ fn audit_c_incremental_full_allocations() {
             explained.add(delta);
         } else {
             unexplained.add(delta);
-            eprintln!("NO_USN id={id:016x} delta={delta} path={path}");
+            eprintln!(
+                "NO_USN id={id:016x} delta={delta} rechecked_open={} tracked_after_full={} path={path}",
+                previously_open.binary_search(&id).is_ok(), now_open.binary_search(&id).is_ok()
+            );
         }
     }
     explained.print("USN file or parent ID match");
@@ -180,4 +222,120 @@ fn audit_c_incremental_full_allocations() {
         physical - observed - metadata,
         -free - observed - reserved - metadata
     );
+}
+
+#[test]
+#[ignore = "reproduces NTFS write coalescing using one file under the repository target directory"]
+fn audit_open_file_growth_without_a_second_usn_record() {
+    use std::fs::{self, OpenOptions};
+    use std::io::Write;
+    use std::mem::size_of;
+    use std::os::windows::io::AsRawHandle;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileIdInfo, GetFileInformationByHandleEx, FILE_ID_INFO,
+    };
+
+    struct Probe {
+        path: PathBuf,
+        file: Option<File>,
+    }
+    impl Drop for Probe {
+        fn drop(&mut self) {
+            drop(self.file.take());
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+    let executable = std::env::current_exe()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("tsa.exe");
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/tmp");
+    assert!(directory.starts_with(r"C:\"));
+    let (_checked, _pins) = storage::pin_local_path(&directory).unwrap();
+    let at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let path = directory.join(format!("tsa-open-usn-{at}.bin"));
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .unwrap();
+    let mut probe = Probe {
+        path,
+        file: Some(file),
+    };
+    let file = probe.file.as_mut().unwrap();
+    let volume = windows::volume_handle(VOLUME).unwrap();
+    file.write_all(&vec![b'a'; 4 * 1024 * 1024]).unwrap();
+    file.sync_all().unwrap();
+    let mut id = FILE_ID_INFO::default();
+    assert_ne!(
+        unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                FileIdInfo,
+                (&mut id as *mut FILE_ID_INFO).cast(),
+                size_of::<FILE_ID_INFO>() as u32,
+            )
+        },
+        0
+    );
+    assert_eq!(id.FileId.Identifier[8..], [0; 8]);
+    let id = u64::from_le_bytes(id.FileId.Identifier[..8].try_into().unwrap());
+    let (baseline, _) = scan(&executable, &volume, true);
+    assert!(latest_open_records().contains(&id));
+    let path = probe.path.to_str().unwrap();
+    let baseline_stat = baseline.stat(baseline.resolve(path).unwrap());
+    assert_eq!(baseline_stat.logical, 4 * 1024 * 1024);
+
+    file.write_all(&vec![b'b'; 8 * 1024 * 1024]).unwrap();
+    file.sync_all().unwrap();
+    let (incremental, _) = scan(&executable, &volume, false);
+    assert!(incremental.meta().incremental.is_some());
+    let (records, _) = usn::references_between(
+        &volume,
+        baseline.meta().usn.as_ref().unwrap(),
+        incremental.meta().usn.as_ref().unwrap(),
+    )
+    .unwrap();
+    assert!(
+        !records.contains(&id),
+        "the second write already generated a USN event"
+    );
+    assert!(latest_open_records().contains(&id));
+
+    let (full, _) = scan(&executable, &volume, true);
+    assert!(latest_open_records().contains(&id));
+    let inc_stat = incremental.stat(incremental.resolve(path).unwrap());
+    let full_stat = full.stat(full.resolve(path).unwrap());
+    assert_eq!(full_stat.logical, 12 * 1024 * 1024);
+    assert_eq!(
+        (inc_stat.logical, inc_stat.allocated),
+        (full_stat.logical, full_stat.allocated)
+    );
+    eprintln!(
+        "open file {id:016x}: base={} incremental={} full={} with no new USN",
+        baseline_stat.allocated, inc_stat.allocated, full_stat.allocated
+    );
+    drop(probe.file.take());
+    let (closed, _) = scan(&executable, &volume, false);
+    assert!(closed.meta().incremental.is_some());
+    let (records, _) = usn::references_between(
+        &volume,
+        full.meta().usn.as_ref().unwrap(),
+        closed.meta().usn.as_ref().unwrap(),
+    )
+    .unwrap();
+    assert!(
+        records.contains(&id),
+        "closing the handle did not produce a USN record"
+    );
+    assert!(!latest_open_records().contains(&id));
 }

@@ -22,11 +22,19 @@ fn remove_sizes(value: &mut Value) {
     }
 }
 
-pub(super) fn reduce_rest(rest: &mut Value) {
+pub(super) fn reduce_rest(rest: &mut Value, level: usize) {
     remove_sizes(rest);
     for section in ["work", "observations", "findings", "unexplained"] {
         if let Some(section) = rest.get_mut(section) {
             remove_sizes(section);
+        }
+    }
+    if level >= 2 {
+        if let Some(outside_list) = rest
+            .get_mut("unexplained")
+            .and_then(|section| section.get_mut("outside_list"))
+        {
+            retain(outside_list, &["count", "allocated"]);
         }
     }
 }
@@ -95,9 +103,21 @@ pub(super) fn reduce_frame(frame: &mut Frame<'_>, level: usize) {
     if let Some(summary) = data.get_mut("summary") {
         if is_diff {
             remove_sizes(summary);
-            remove(summary, &["available_baselines", "baseline_selection"]);
+            remove(summary, &["available_baselines"]);
             if level >= 2 {
                 remove(&mut summary["moves"], &["examples"]);
+            }
+            if level == 3 {
+                remove(
+                    summary,
+                    &[
+                        "note",
+                        "new_snapshot_id",
+                        "new_observed_at",
+                        "non_data_metadata_delta",
+                        "other_unexplained_delta",
+                    ],
+                );
             }
             if let Some(fields) = summary.as_object_mut() {
                 fields.retain(|_, value| !value.is_null());
@@ -112,7 +132,7 @@ fn reduce_summary(summary: &mut Value, level: usize) {
     if level == 1 {
         remove(
             &mut summary["breakdown"],
-            &["project_groups", "rule_subtotals", "unexplained_note"],
+            &["project_groups", "rule_subtotals"],
         );
         if let Some(categories) = summary["breakdown"]["categories"].as_array_mut() {
             categories
@@ -221,6 +241,7 @@ pub(super) fn reduce_row(section: &str, row: &mut Value, level: usize) {
                 "frees_on_source",
                 "location_count",
                 "requires_review",
+                "activity",
                 "blocked",
                 "incomplete",
             ],

@@ -185,8 +185,13 @@ impl Page<'_> {
             "allocated_h": human(omitted_allocated),
         });
         self.rows.rest_details(next, &mut rest);
+        if summary_view {
+            let rest = rest.as_object_mut().unwrap();
+            rest.remove("reclaimable_safe");
+            rest.remove("reclaimable_needs_review");
+        }
         if self.budget_level != 0 {
-            budget::reduce_rest(&mut rest);
+            budget::reduce_rest(&mut rest, self.budget_level);
         }
         let mut value = json!({"ok": true});
         if summary_view {

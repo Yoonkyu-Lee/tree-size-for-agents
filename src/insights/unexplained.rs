@@ -13,6 +13,54 @@ pub struct Unexplained {
     classified_reclaimable: u64,
 }
 
+#[derive(Default)]
+struct Omitted {
+    count: u64,
+    allocated: u64,
+}
+
+impl Omitted {
+    fn add(&mut self, bytes: u64) {
+        self.count += 1;
+        self.allocated += bytes;
+    }
+
+    fn json(&self) -> Value {
+        json!({"count": self.count, "allocated": self.allocated})
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct UnexplainedRemainder {
+    below_min_size: Omitted,
+    outside_selected_branches: Omitted,
+    beyond_list_limit: Omitted,
+}
+
+impl UnexplainedRemainder {
+    fn omit_path(&mut self, allocated: u64, min_size: u64) {
+        if allocated < min_size {
+            self.below_min_size.add(allocated);
+        } else {
+            self.outside_selected_branches.add(allocated);
+        }
+    }
+
+    pub(crate) fn json(&self) -> Value {
+        let allocated = self.below_min_size.allocated
+            + self.outside_selected_branches.allocated
+            + self.beyond_list_limit.allocated;
+        json!({
+            "count": self.below_min_size.count + self.outside_selected_branches.count + self.beyond_list_limit.count,
+            "allocated": allocated,
+            "allocated_h": human(allocated),
+            "below_min_size": self.below_min_size.json(),
+            "outside_selected_branches": self.outside_selected_branches.json(),
+            "beyond_list_limit": self.beyond_list_limit.json(),
+        })
+    }
+}
+
 impl Unexplained {
     pub fn json(&self, index: &dyn Index) -> Value {
         let path = index.path(self.stat.id);
@@ -39,12 +87,16 @@ pub(super) fn collect(
     classified: &[Stat],
     min_size: u64,
     limit: usize,
-) -> (Vec<Unexplained>, u64) {
+) -> (Vec<Unexplained>, u64, UnexplainedRemainder) {
+    let mut omitted = UnexplainedRemainder::default();
     if classified.iter().any(|stat| stat.id == scope.id) {
-        return (Vec::new(), 0);
+        return (Vec::new(), 0, omitted);
     }
     if scope.kind != Kind::Dir {
-        return (Vec::new(), scope.allocated);
+        if scope.allocated != 0 {
+            omitted.omit_path(scope.allocated, min_size);
+        }
+        return (Vec::new(), scope.allocated, omitted);
     }
 
     let mut covered = vec![false; index.len() as usize];
@@ -79,24 +131,36 @@ pub(super) fn collect(
 
     let remaining = residual_bytes(index, scope, &covered, &covered_aliases);
     let bytes = |id: NodeId| remaining[id as usize];
-    let mut pending: Vec<_> = children_stats(index, scope.id)
-        .filter(|stat| stat.kind == Kind::Dir && bytes(stat.id) > 0 && bytes(stat.id) >= min_size)
-        .collect();
+    let mut pending: Vec<_> = children_stats(index, scope.id).collect();
     let mut rows = Vec::new();
     while let Some(stat) = pending.pop() {
         let allocated = bytes(stat.id);
-        let large_children: Vec<_> = children_stats(index, stat.id)
-            .filter(|child| {
-                let size = bytes(child.id);
-                child.kind == Kind::Dir
-                    && size >= min_size
-                    && u128::from(size) * 8 >= u128::from(allocated)
-            })
-            .collect();
-        let subtotal: u64 = large_children.iter().map(|child| bytes(child.id)).sum();
+        if allocated == 0 {
+            continue;
+        }
+        if stat.kind != Kind::Dir || allocated < min_size {
+            omitted.omit_path(allocated, min_size);
+            continue;
+        }
+        let is_large = |child: &Stat| {
+            let size = bytes(child.id);
+            child.kind == Kind::Dir
+                && size >= min_size
+                && u128::from(size) * 8 >= u128::from(allocated)
+        };
+        let subtotal: u64 = children_stats(index, stat.id)
+            .filter(is_large)
+            .map(|child| bytes(child.id))
+            .sum();
         // Descend when the large child directories account for at least two thirds of the remainder.
         if u128::from(subtotal) * 3 >= u128::from(allocated) * 2 {
-            pending.extend(large_children);
+            for child in children_stats(index, stat.id) {
+                if is_large(&child) {
+                    pending.push(child);
+                } else if bytes(child.id) != 0 {
+                    omitted.omit_path(bytes(child.id), min_size);
+                }
+            }
         } else {
             rows.push(Unexplained {
                 stat,
@@ -106,8 +170,10 @@ pub(super) fn collect(
         }
     }
     rows.sort_unstable_by_key(|row| (Reverse(row.allocated), row.stat.id));
-    rows.truncate(limit);
-    (rows, bytes(scope.id))
+    for row in rows.drain(rows.len().min(limit)..) {
+        omitted.beyond_list_limit.add(row.allocated);
+    }
+    (rows, bytes(scope.id), omitted)
 }
 
 fn residual_bytes(
@@ -133,6 +199,7 @@ fn residual_bytes(
                 .parent
                 .expect("file in the directory scope has a parent");
             if stat.links == 1 {
+                remaining[id as usize] = stat.allocated;
                 remaining[parent as usize] += stat.allocated;
             } else if !covered_aliases.contains(&stat.file_id) {
                 let entry = aliases
@@ -144,7 +211,8 @@ fn residual_bytes(
             }
         }
     }
-    for (_, parent, allocated) in aliases.into_values() {
+    for (id, parent, allocated) in aliases.into_values() {
+        remaining[id as usize] = allocated;
         remaining[parent as usize] += allocated;
     }
     for &(id, parent) in directories.iter().rev() {

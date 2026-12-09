@@ -9,10 +9,12 @@ use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::ERROR_JOURNAL_NOT_ACTIVE;
 use windows_sys::Win32::System::Ioctl::{
     FSCTL_QUERY_USN_JOURNAL, FSCTL_READ_USN_JOURNAL, READ_USN_JOURNAL_DATA_V1, USN_JOURNAL_DATA_V0,
-    USN_REASON_FILE_CREATE, USN_REASON_FILE_DELETE, USN_REASON_RENAME_NEW_NAME,
+    USN_REASON_CLOSE, USN_REASON_FILE_CREATE, USN_REASON_FILE_DELETE, USN_REASON_RENAME_NEW_NAME,
     USN_REASON_RENAME_OLD_NAME,
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
+
+pub(crate) const MAX_OPEN_RECORD_STATE: usize = 65_536;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Journal {
@@ -77,7 +79,9 @@ pub(super) fn query(volume: &File) -> Result<Journal, String> {
 pub(super) struct Changes {
     pub records: HashSet<Reference>,
     pub parents: HashSet<Reference>,
+    pub open_records: HashSet<Reference>,
     all_parents: bool,
+    seed_only: bool,
 }
 
 pub(super) fn changes(
@@ -85,8 +89,65 @@ pub(super) fn changes(
     base: &UsnCheckpoint,
     high: Journal,
     limit: usize,
+    open_records: &[u64],
 ) -> Result<Changes, String> {
-    read_changes(volume, base, high, limit, Changes::default())
+    read_changes(
+        volume,
+        base,
+        high,
+        limit,
+        Changes {
+            open_records: open_records.iter().copied().map(Reference).collect(),
+            ..Changes::default()
+        },
+    )
+}
+
+pub(crate) fn seed_open_records(
+    volume: &File,
+    end: &UsnCheckpoint,
+    previous: Option<(&UsnCheckpoint, &[u64])>,
+) -> Result<Vec<u64>, String> {
+    const MAX_SEED_BYTES: i64 = 128 * 1024 * 1024;
+    let mut range = query(volume)?;
+    range.validate(end)?;
+    range.next = end.next_usn;
+    let previous = previous.filter(|(checkpoint, records)| {
+        checkpoint.journal_id == range.id
+            && (0..=end.next_usn).contains(&checkpoint.next_usn)
+            && records.len() <= MAX_OPEN_RECORD_STATE
+    });
+    // Carry known open files across full scans, even if their opening records
+    // have been trimmed. With no such baseline, use the retained journal.
+    let start = UsnCheckpoint {
+        journal_id: range.id,
+        next_usn: previous.map_or(range.first, |(checkpoint, _)| {
+            checkpoint.next_usn.max(range.first)
+        }),
+    };
+    if range.next - start.next_usn > MAX_SEED_BYTES {
+        return Err("open_history_too_large".into());
+    }
+    let open = previous.map_or(&[][..], |(_, records)| records);
+    let read = read_changes(
+        volume,
+        &start,
+        range,
+        MAX_OPEN_RECORD_STATE,
+        Changes {
+            open_records: open.iter().copied().map(Reference).collect(),
+            seed_only: true,
+            ..Changes::default()
+        },
+    )?;
+    query(volume)?.validate(end)?;
+    Ok(sorted_open_records(read.open_records))
+}
+
+pub(super) fn sorted_open_records(records: HashSet<Reference>) -> Vec<u64> {
+    let mut records: Vec<_> = records.into_iter().map(|reference| reference.0).collect();
+    records.sort_unstable();
+    records
 }
 
 fn read_changes(
@@ -180,12 +241,25 @@ pub(super) fn read_batch(
             return Err("unsupported_journal_file_id_width".into());
         }
         let file = Reference(u64::from_le_bytes(record[8..16].try_into().unwrap()));
+        let reason =
+            u32::from_le_bytes(record[reason_offset..reason_offset + 4].try_into().unwrap());
+        if reason & USN_REASON_CLOSE != 0 {
+            changes.open_records.remove(&file);
+        } else {
+            changes.open_records.insert(file);
+        }
+        lower = at.checked_add(1).ok_or("invalid_journal_record_cursor")?;
+        records = rest;
+        if changes.seed_only {
+            if changes.open_records.len() > limit {
+                return Err("too_many_open_records".into());
+            }
+            continue;
+        }
         changes.records.insert(file);
         if changes.records.len() > limit {
             return Err("too_many_changed_records".into());
         }
-        let reason =
-            u32::from_le_bytes(record[reason_offset..reason_offset + 4].try_into().unwrap());
         if changes.all_parents
             || reason
                 & (USN_REASON_FILE_CREATE
@@ -207,19 +281,15 @@ pub(super) fn read_batch(
                 }
             }
         }
-        lower = at.checked_add(1).ok_or("invalid_journal_record_cursor")?;
-        records = rest;
     }
     Ok(next.min(high))
 }
 
-#[cfg(test)]
-pub(crate) fn audit_checkpoint(volume: &File) -> Result<UsnCheckpoint, String> {
+pub(crate) fn checkpoint(volume: &File) -> Result<UsnCheckpoint, String> {
     query(volume).map(Journal::checkpoint)
 }
 
-#[cfg(test)]
-pub(crate) fn audit_references(
+pub(crate) fn references_between(
     volume: &File,
     start: &UsnCheckpoint,
     end: &UsnCheckpoint,
@@ -329,6 +399,31 @@ mod tests {
         read_batch(&bytes, 100, 300, &mut changes, 1).unwrap();
         assert_eq!(changes.records, HashSet::from([Reference(42)]));
         assert!(changes.parents.is_empty());
+    }
+
+    #[test]
+    fn open_records_are_carried_until_their_close_is_inside_the_window() {
+        let open = Reference::of(21, 3);
+        let other = Reference::of(42, 4);
+        let mut bytes = 400i64.to_le_bytes().to_vec();
+        let mut record = v2(other.0, 200);
+        record[40..44].copy_from_slice(&2u32.to_le_bytes());
+        bytes.extend_from_slice(&record);
+        let mut close = v2(open.0, 300);
+        close[40..44].copy_from_slice(&(USN_REASON_CLOSE | 2).to_le_bytes());
+        bytes.extend_from_slice(&close);
+        let mut changes = Changes {
+            open_records: [open].into(),
+            ..Changes::default()
+        };
+        read_batch(&bytes, 100, 300, &mut changes, 2).unwrap();
+        assert_eq!(changes.records, [other].into());
+        assert_eq!(changes.open_records, [open, other].into());
+        let mut next = 400i64.to_le_bytes().to_vec();
+        next.extend_from_slice(&close);
+        read_batch(&next, 300, 400, &mut changes, 2).unwrap();
+        assert_eq!(changes.records, [open, other].into());
+        assert_eq!(changes.open_records, [other].into());
     }
 
     #[test]

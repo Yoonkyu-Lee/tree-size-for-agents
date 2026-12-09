@@ -232,13 +232,7 @@ pub(super) fn report_page(
     if cursor.offset == 0 {
         data["summary"] = summary_json(&report);
         if from == "auto" {
-            let interval = data["summary"]["interval_s"].as_i64().unwrap_or_default();
-            data["summary"]["baseline_selection"] =
-                json!(if (43_200..=129_600).contains(&interval) {
-                    "Auto selected the comparable baseline closest to 24 hours."
-                } else {
-                    "Auto selected the oldest available comparable baseline."
-                });
+            add_baseline_choice(&mut data["summary"]);
         }
         data["summary"]["available_baselines"] =
             snapshot_choices(snapshots.iter().filter(|info| {
@@ -286,6 +280,8 @@ mod tests {
             usn: None,
             incremental: None,
             incremental_fallback: None,
+            open_tracked: None,
+            last_full_check_unmatched_bytes: None,
             gaps: Vec::new(),
         });
         let mut push = |parent, name: &str, file_id, kind, allocated| {
@@ -506,6 +502,39 @@ mod tests {
     }
 
     #[test]
+    fn substituted_baseline_and_ntfs_reservation_both_explain_short_diff() {
+        let old = fixture("older", false);
+        let new = fixture("newer", true);
+        let mut report = diff::compare(
+            &old,
+            &new,
+            &diff::Options {
+                scope: None,
+                min_delta: 0,
+                limit: 10,
+            },
+        )
+        .unwrap();
+        report.summary.new_observed_at = report.summary.old_observed_at + 2 * 3600;
+        report.summary.unexplained_delta = -100;
+        report.summary.reserved_free_delta = Some(-85);
+        let mut summary = summary_json(&report);
+        add_baseline_choice(&mut summary);
+        assert_eq!(summary["baseline_choice"]["wanted"], "about 24 h");
+        assert_eq!(summary["baseline_choice"]["used_age_s"], 7200);
+        assert!(summary["baseline_choice"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("Oldest retained"));
+        assert_eq!(summary["unexplained_basis"], "ntfs_reserved_free");
+        let note = summary["note"].as_str().unwrap();
+        assert!(note.contains("NTFS reserved free space") && note.contains("12–36 hour window"));
+
+        report.summary.reserved_free_delta = Some(85);
+        assert!(summary_json(&report).get("unexplained_basis").is_none());
+    }
+
+    #[test]
     fn retained_catalog_reports_actual_age_without_a_time_role() {
         let reference = now();
         let observed = reference - 3_600;
@@ -575,7 +604,15 @@ fn summary_json(report: &Report) -> Value {
         "interval_s": interval,
     });
     if interval.unsigned_abs() < 300 {
-        value["note"] = json!("These snapshots are less than five minutes apart. Choose an older retained baseline for a longer view.");
+        append_summary_note(&mut value, "These snapshots are less than five minutes apart. Choose an older retained baseline for a longer view.");
+    }
+    if let Some(reserved) = summary.reserved_free_delta {
+        let unexplained = i128::from(summary.unexplained_delta);
+        let other = (unexplained - i128::from(reserved)).abs();
+        if unexplained != 0 && other * 2 < unexplained.abs() {
+            value["unexplained_basis"] = json!("ntfs_reserved_free");
+            append_summary_note(&mut value, "Most of the unexplained change comes from NTFS reserved free space. That portion is separate from file allocation changes.");
+        }
     }
     if !report.moved.is_empty() {
         value["moves"] = json!({
@@ -600,6 +637,27 @@ fn summary_json(report: &Report) -> Value {
         size_fields(&mut value, field, bytes);
     }
     value
+}
+
+fn add_baseline_choice(summary: &mut Value) {
+    let interval = summary["interval_s"].as_i64().unwrap_or_default();
+    let in_window = (43_200..=129_600).contains(&interval);
+    summary["baseline_choice"] = json!({
+        "wanted": "about 24 h",
+        "used_age_s": interval.unsigned_abs(),
+        "reason": if in_window { "closest comparable snapshot in the 12–36 h window" }
+            else { "no comparable snapshot in the 12–36 h window. Oldest retained baseline used" },
+    });
+    if !in_window {
+        append_summary_note(summary, "No comparable snapshot was available in the 12–36 hour window. The oldest retained comparable snapshot was used.");
+    }
+}
+
+fn append_summary_note(summary: &mut Value, message: &str) {
+    let note = summary["note"]
+        .as_str()
+        .map_or_else(|| message.to_owned(), |note| format!("{note} {message}"));
+    summary["note"] = json!(note);
 }
 
 struct ChangeRows<'a> {

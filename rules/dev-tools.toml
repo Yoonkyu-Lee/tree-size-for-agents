@@ -1,6 +1,25 @@
 category = "dev-tools"
 
 [[rule]]
+id = "tsa-snapshot-store"
+title = "tsa's own snapshot store"
+min_mib = 1
+regenerable = "unavailable"
+risk = "caution"
+retain = true
+loss = "Removing the store loses retained measurements and evidence."
+
+[rule.match]
+kind = "dir"
+names = ["tsa"]
+paths = ["%LOCALAPPDATA%/tsa","%SYSTEMDRIVE%/Users/*/AppData/Local/tsa"]
+
+[rule.action]
+id = "keep_tsa_snapshot_store"
+note = "tsa manages this store through its retention policy, with up to four published snapshots per volume."
+cwd = "none"
+
+[[rule]]
 id = "vscode-cache"
 title = "Visual Studio Code caches"
 min_mib = 100
@@ -57,6 +76,7 @@ title = "Docker Desktop virtual disk"
 min_mib = 100
 regenerable = "unavailable"
 risk = "caution"
+retain = true
 loss = "Removing the disk can destroy containers, images and local volumes."
 
 [rule.match]
@@ -76,6 +96,7 @@ title = "WSL distribution virtual disk"
 min_mib = 100
 regenerable = "unavailable"
 risk = "caution"
+retain = true
 loss = "Removing the disk destroys the distribution's files and environment."
 
 [rule.match]

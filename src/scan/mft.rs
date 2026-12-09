@@ -1092,6 +1092,7 @@ fn pack(records: &[Option<FileRecord>], full_started_at: i64) -> io::Result<raw:
         names: Vec::with_capacity(records.len()),
         extensions: Vec::new(),
         text: String::new(),
+        open_records: None,
     };
     for record in records.iter().flatten() {
         append_record(&mut image, record)?;
@@ -1386,6 +1387,8 @@ pub(crate) struct IncrementalTiming {
     pub slots_read: usize,
     pub parent_slots: usize,
     pub parent_lookup_us: u64,
+    pub open_slots: usize,
+    pub open_records: usize,
 }
 
 fn changed_slots(changes: &usn::Changes, metadata_refs: &[u64]) -> (BTreeSet<u64>, BTreeSet<u64>) {
@@ -1414,9 +1417,16 @@ pub(crate) fn incremental(
     limit: usize,
 ) -> Result<(Observations, u64, IncrementalTiming), String> {
     let journal_start = Instant::now();
+    let open = image.open_records.ok_or("incremental_open_set_unknown")?;
+    if open.len() > limit {
+        return Err("too_many_open_records".into());
+    }
     let mut disk = Mft::open(volume, 0).map_err(|error| format!("mft_open_failed: {error}"))?;
     let high = *disk.journal.as_ref().map_err(Clone::clone)?;
-    let changes = usn::changes(&disk.volume, base, high, limit)?;
+    let changes = usn::changes(&disk.volume, base, high, limit, open)?;
+    if changes.open_records.len() > limit {
+        return Err("too_many_open_records".into());
+    }
     let journal_time = journal_start.elapsed();
     let unpack_start = Instant::now();
     let slots = raw::count((disk.valid / disk.record_size as u64) as usize)
@@ -1428,9 +1438,17 @@ pub(crate) fn incremental(
         .map_err(|error| format!("invalid_incremental_baseline: {error}"))?;
     let unpack = unpack_start.elapsed();
     let resolve_start = Instant::now();
-    let (pending, parents) = changed_slots(&changes, metadata_refs);
-    let mut response = vec![0; disk.record_size + size_of::<NTFS_FILE_RECORD_OUTPUT_BUFFER>()];
+    let (mut pending, parents) = changed_slots(&changes, metadata_refs);
+    let before_open = pending.len();
+    // Same-reason writes can be absent from this window while the file is open.
+    // Schedule the previous set as well as this window (including CLOSE).
+    pending.extend(open.iter().map(|&id| Reference(id).index()));
+    let open_slots = pending.len() - before_open;
     let budget = limit.saturating_add(12).saturating_add(metadata_refs.len());
+    if pending.len() > budget {
+        return Err("too_many_changed_records".into());
+    }
+    let mut response = vec![0; disk.record_size + size_of::<NTFS_FILE_RECORD_OUTPUT_BUFFER>()];
     let mut parent_lookup = Duration::ZERO;
     let edits = apply_changes(slots, &owners, pending, budget, |slot| {
         let clock = parents.contains(&slot).then(Instant::now);
@@ -1447,8 +1465,10 @@ pub(crate) fn incremental(
     }
     let slots_read = edits.len();
     let merge_start = Instant::now();
-    let image = merge_edits(image, slots, edits)
+    let mut image = merge_edits(image, slots, edits)
         .map_err(|error| format!("incremental_edit_failed: {error}"))?;
+    let open_records = changes.open_records.len();
+    image.open_records = Some(usn::sorted_open_records(changes.open_records));
     let unpack = unpack + merge_start.elapsed();
     let assemble_start = Instant::now();
     let entries = assemble_packed(volume, &image)
@@ -1475,6 +1495,8 @@ pub(crate) fn incremental(
         slots_read,
         parent_slots: parents.len(),
         parent_lookup_us: parent_lookup.as_micros() as u64,
+        open_slots,
+        open_records,
     };
     Ok((observations, changes.records.len() as u64, timings))
 }
@@ -1954,6 +1976,8 @@ mod tests {
             usn: None,
             incremental: None,
             incremental_fallback: None,
+            open_tracked: None,
+            last_full_check_unmatched_bytes: None,
             gaps: obs.gaps,
         });
         for entry in obs.entries {
