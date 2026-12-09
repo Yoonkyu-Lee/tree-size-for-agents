@@ -1,3 +1,4 @@
+use super::device_cache::{self, DeviceInfo};
 use super::{hardware, Drive, Media};
 use std::io;
 use std::ptr::null_mut;
@@ -34,9 +35,10 @@ fn list_with_deadline(excluded: &[String], with_health: bool) -> Result<Vec<Driv
         mask &= !(1 << (letter - b'A'));
     }
     let system = windows_letter();
+    let elevated = device_cache::elevated();
     let probes = (0..26)
         .filter(|&bit| mask & (1 << bit) != 0)
-        .map(|bit| request(bit, system == Some(b'A' + bit as u8)))
+        .map(|bit| request(bit, system == Some(b'A' + bit as u8), elevated))
         .collect::<Result<Vec<_>, _>>()?;
     Ok(probes
         .iter()
@@ -89,7 +91,7 @@ impl Probe {
 // probes so concurrent or repeated calls do not queue more requests for it.
 static PENDING: Mutex<[Weak<Probe>; 26]> = Mutex::new([const { Weak::new() }; 26]);
 
-fn request(bit: usize, system: bool) -> Result<Arc<Probe>, String> {
+fn request(bit: usize, system: bool, elevated: bool) -> Result<Arc<Probe>, String> {
     let mut pending = PENDING.lock().unwrap();
     if let Some(probe) = pending[bit].upgrade() {
         if !probe.state.lock().unwrap().done {
@@ -101,13 +103,23 @@ fn request(bit: usize, system: bool) -> Result<Arc<Probe>, String> {
     std::thread::Builder::new()
         .spawn(move || {
             if let Some(mut drive) = describe(b'A' + bit as u8, system) {
-                worker.publish(&drive);
-                hardware::describe(
+                let cached = DeviceInfo::load(&drive.volume_guid);
+                worker.publish(&DeviceInfo::updated(&drive, false, cached.as_ref()));
+                let identified = hardware::describe(
                     &mut drive,
-                    |drive| worker.basic(drive),
-                    |drive| worker.publish(drive),
+                    |drive| worker.basic(&DeviceInfo::updated(drive, true, None)),
+                    |drive, identified| {
+                        worker.publish(&DeviceInfo::updated(drive, identified, cached.as_ref()));
+                    },
                 );
-                worker.publish(&drive);
+                worker.publish(&DeviceInfo::updated(&drive, identified, cached.as_ref()));
+                if elevated
+                    && (identified || drive.health.is_some())
+                    && crate::scan::windows::volume_guid(&drive.letter)
+                        .is_ok_and(|current| current.eq_ignore_ascii_case(&drive.volume_guid))
+                {
+                    let _ = DeviceInfo::save(&drive, identified);
+                }
             }
             worker.state.lock().unwrap().done = true;
             worker.ready.notify_all();
@@ -180,6 +192,7 @@ fn describe(letter: u8, system: bool) -> Option<Drive> {
         rotation_rpm: None,
         trim: None,
         health: None,
+        device_info_observed_at: None,
     })
 }
 

@@ -14,13 +14,13 @@ const SHARE: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 pub(super) fn describe(
     drive: &mut Drive,
     mut basic: impl FnMut(&Drive),
-    mut progress: impl FnMut(&Drive),
-) {
+    mut progress: impl FnMut(&Drive, bool),
+) -> bool {
     let Ok(volume) = device_handle(&format!(r"\\.\{}", drive.letter), false) else {
-        return;
+        return false;
     };
     let Some(disk) = single_disk(&volume) else {
-        return;
+        return false;
     };
     let path = format!(r"\\.\PhysicalDrive{disk}");
     let physical = device_handle(&path, false).ok();
@@ -83,7 +83,10 @@ pub(super) fn describe(
     if drive.media == Media::Ssd {
         drive.rotation_rpm.get_or_insert(0);
     }
-    progress(drive);
+    // USB storage descriptors can identify the bridge. Prefer ATA IDENTIFY
+    // for the disk model when it is available.
+    let descriptor_identity = bus != BusTypeUsb && !drive.model.is_empty();
+    progress(drive, descriptor_identity);
 
     if bus == BusTypeNvme {
         basic(drive);
@@ -92,13 +95,22 @@ pub(super) fn describe(
         // These pass-through IOCTLs require a read/write handle. smart::ata
         // accepts only IDENTIFY, SMART READ DATA and SMART RETURN STATUS.
         if let Ok(pass) = device_handle(&path, true) {
-            smart::ata(&pass, bus == BusTypeUsb, drive, basic, progress);
+            return smart::ata(
+                &pass,
+                bus == BusTypeUsb,
+                drive,
+                basic,
+                |drive, identified| {
+                    progress(drive, identified || descriptor_identity);
+                },
+            ) || descriptor_identity;
         } else {
             basic(drive);
         }
     } else {
         basic(drive);
     }
+    descriptor_identity
 }
 
 fn single_disk(volume: &File) -> Option<u32> {

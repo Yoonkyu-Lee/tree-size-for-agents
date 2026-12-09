@@ -1,0 +1,477 @@
+use serde_json::{json, Value};
+
+use crate::diff::{self, Change, Report, Summary};
+use crate::index::{flags, Index};
+use crate::job::{self, JobError, SnapshotInfo};
+use crate::query::presentation::{human, now, utc};
+
+use super::args::{Command, Options};
+use super::output::{Frame, Rows};
+use super::{job_error, query_cursor, refreshing, resolve_path, snapshot_json, Error};
+
+pub(super) fn catalog(volume: &str) -> Result<Vec<SnapshotInfo>, Error> {
+    match job::snapshots(volume) {
+        Ok(snapshots) => Ok(snapshots),
+        Err(JobError::NoSnapshot(_)) => Ok(Vec::new()),
+        Err(error) => Err(job_error(error, volume, false)),
+    }
+}
+
+pub(super) fn catalog_json(snapshots: &[SnapshotInfo]) -> Value {
+    let reference = now();
+    json!(snapshots
+        .iter()
+        .map(|info| json!({
+            "id": info.id,
+            "observed_at": utc(info.observed_at),
+            "age_s": snapshot_age(info.observed_at, reference),
+            "roles": info.roles,
+        }))
+        .collect::<Vec<_>>())
+}
+
+fn snapshot_age(observed_at: i64, reference: i64) -> Option<i64> {
+    (observed_at != 0).then(|| reference.saturating_sub(observed_at).max(0))
+}
+
+pub(super) fn execute(
+    options: &Options,
+    volume: &str,
+    evidence_id: Option<&str>,
+) -> Result<Vec<u8>, Error> {
+    let Command::Diff { from, to, .. } = &options.command else {
+        unreachable!("diff dispatch");
+    };
+    let snapshots = catalog(volume)?;
+    let baseline =
+        select(&snapshots, from, true).ok_or_else(|| no_baseline(volume, from, &snapshots))?;
+    let comparison =
+        select(&snapshots, to, false).ok_or_else(|| no_baseline(volume, to, &snapshots))?;
+    let open = |info: &SnapshotInfo| match job::open(volume, &info.id) {
+        Ok(index) => Ok(index),
+        Err(JobError::NoSnapshot(_)) => Err(no_baseline(volume, &info.id, &catalog(volume)?)),
+        Err(error) => Err(job_error(error, volume, false)),
+    };
+    let old = open(baseline)?;
+    let new = open(comparison)?;
+    let status = job::status(volume).map_err(|error| job_error(error, volume, false))?;
+    let is_refreshing =
+        status.latest_snapshot_id.as_deref() == Some(&comparison.id) && refreshing(&status.phase);
+    report_page(
+        old.as_ref(),
+        new.as_ref(),
+        options,
+        is_refreshing,
+        evidence_id,
+    )
+}
+
+fn select<'a>(
+    snapshots: &'a [SnapshotInfo],
+    selector: &str,
+    baseline: bool,
+) -> Option<&'a SnapshotInfo> {
+    match selector {
+        "latest" if !baseline => snapshots
+            .iter()
+            .find(|snapshot| snapshot.roles.iter().any(|role| role == selector)),
+        "previous" | "1d" | "7d" if baseline => snapshots
+            .iter()
+            .find(|snapshot| snapshot.roles.iter().any(|role| role == selector)),
+        _ => snapshots.iter().find(|snapshot| snapshot.id == selector),
+    }
+}
+
+fn no_baseline(volume: &str, selector: &str, snapshots: &[SnapshotInfo]) -> Error {
+    let reference = now();
+    let available = if snapshots.is_empty() {
+        "none".to_owned()
+    } else {
+        snapshots
+            .iter()
+            .map(|info| {
+                let observed = utc(info.observed_at).unwrap_or_else(|| "unknown time".into());
+                let age = snapshot_age(info.observed_at, reference)
+                    .map_or_else(|| "unknown".into(), |seconds| format!("{seconds} s"));
+                let roles = if info.roles.is_empty() {
+                    String::new()
+                } else {
+                    format!(", {}", info.roles.join(", "))
+                };
+                format!("{} ({observed}, age {age}{roles})", info.id)
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+    Error::new(
+        "NO_BASELINE",
+        format!("No retained snapshot matches {selector} on {volume}."),
+        format!("Retained snapshots: {available}. Select a retained pair, or run tsa scan {volume} and wait for the next snapshot."),
+    )
+}
+
+pub(super) fn report_page(
+    old: &dyn Index,
+    new: &dyn Index,
+    options: &Options,
+    is_refreshing: bool,
+    evidence_id: Option<&str>,
+) -> Result<Vec<u8>, Error> {
+    let Command::Diff {
+        min_delta, limit, ..
+    } = options.command
+    else {
+        return Err(Error::bad("A diff query is required."));
+    };
+    if old.meta().volume_guid.is_empty()
+        || !old
+            .meta()
+            .volume_guid
+            .eq_ignore_ascii_case(&new.meta().volume_guid)
+    {
+        return Err(Error::new(
+            "VOLUME_MISMATCH",
+            "The selected snapshots have different or unverified volume GUIDs.",
+            "Select two retained snapshots of the same volume.",
+        ));
+    }
+    let generation = format!("{}:{}", old.meta().snapshot_id, new.meta().snapshot_id);
+    let cursor = query_cursor(options, &generation)?;
+    let (path, incomplete) = match &options.path {
+        Some(path) => {
+            let old_id = resolve_path(old, path).ok();
+            let (canonical, new_id) = match resolve_path(new, path) {
+                Ok(id) => (new.path(id), Some(id)),
+                Err(error) => (old.path(old_id.ok_or(error)?), None),
+            };
+            let incomplete = old_id.is_some_and(|id| old.stat(id).flags & flags::INCOMPLETE != 0)
+                || new_id.is_some_and(|id| new.stat(id).flags & flags::INCOMPLETE != 0);
+            (canonical, incomplete)
+        }
+        None => (
+            new.path(new.root()),
+            old.stat(old.root()).flags & flags::INCOMPLETE != 0
+                || new.stat(new.root()).flags & flags::INCOMPLETE != 0,
+        ),
+    };
+    let report = diff::compare(
+        old,
+        new,
+        &diff::Options {
+            scope: (path != new.path(new.root())).then_some(path.as_str()),
+            min_delta,
+            limit,
+        },
+    )
+    .map_err(|message| {
+        if !old.meta().stable_file_ids || !new.meta().stable_file_ids {
+            Error::new(
+                "UNSTABLE_BASELINE",
+                message,
+                format!(
+                    "To compare two snapshots with stable file IDs, run tsa scan {} --backend mft twice, waiting for each scan to finish.",
+                    new.meta().volume
+                ),
+            )
+        } else {
+            Error::internal(message)
+        }
+    })?;
+    let mut data = json!({
+        "path": path,
+        "grown": [],
+        "shrunk": [],
+        "moved": [],
+    });
+    if cursor.offset == 0 {
+        data["summary"] = summary_json(&report.summary);
+        data["note"] = json!("Only retained snapshots can be compared.");
+    }
+    if incomplete {
+        data["incomplete"] = json!(true);
+    }
+    let rows = ChangeRows::new(&report);
+    Frame {
+        snapshot: snapshot_json(new, is_refreshing),
+        data,
+        max_bytes: options.max_bytes,
+        pretty: options.pretty,
+        evidence_id,
+    }
+    .paginate_with_summary(&rows, rows.len(), cursor, true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::args;
+    use crate::index::{Entry, IndexBuilder, Kind, MemoryIndex, Meta};
+
+    fn fixture(id: &str, change: bool) -> MemoryIndex {
+        fixture_with_ids(id, change, true)
+    }
+
+    fn fixture_with_ids(id: &str, change: bool, stable_file_ids: bool) -> MemoryIndex {
+        let time = 1_796_000_000 + i64::from(change) * 300;
+        let mut builder = IndexBuilder::new(Meta {
+            snapshot_id: id.to_owned(),
+            volume: "C:".to_owned(),
+            volume_guid: r"\\?\Volume{1db795d2-3876-4bd8-9d4f-ea5bde5a0051}\".to_owned(),
+            backend: if stable_file_ids { "mft" } else { "dir" }.to_owned(),
+            stable_file_ids,
+            started_at: time - 30,
+            finished_at: time,
+            nodes: 0,
+            volume_size: 500 << 30,
+            volume_free: (100 << 30) - u64::from(change) * 4096,
+            accounting: None,
+            gaps: Vec::new(),
+        });
+        let mut push = |parent, name: &str, file_id, kind, allocated| {
+            builder
+                .push(Entry {
+                    parent,
+                    name: name.to_owned(),
+                    kind,
+                    flags: 0,
+                    logical: allocated,
+                    allocated,
+                    created: time,
+                    modified: time,
+                    file_id,
+                    links: 1,
+                })
+                .unwrap()
+        };
+        let root = push(None, "C:", 1, Kind::Dir, 0);
+        push(
+            Some(root),
+            if change { "moved.dat" } else { "original.dat" },
+            2,
+            Kind::File,
+            8192,
+        );
+        push(
+            Some(root),
+            "buffer.dat",
+            3,
+            Kind::File,
+            if change { 12288 } else { 4096 },
+        );
+        push(
+            Some(root),
+            "shrunk.dat",
+            4,
+            Kind::File,
+            if change { 4096 } else { 8192 },
+        );
+        builder.build().unwrap()
+    }
+
+    fn options(args: &[&str]) -> Options {
+        let args: Vec<_> = args.iter().map(|arg| (*arg).to_owned()).collect();
+        args::parse(&args).unwrap()
+    }
+
+    #[test]
+    fn diff_cursors_bind_both_snapshots_and_keep_signed_totals() {
+        let older = fixture("000000000000000018f5f6198d6b1640", false);
+        let newer = fixture("000000000000000018f5f62627aadda0", true);
+        let args = ["diff", "C:/", "--min-delta", "0", "--max-bytes", "1024"];
+        let mut request = options(&args);
+        let mut seen = Vec::new();
+        loop {
+            let bytes =
+                report_page(&older, &newer, &request, false, Some("ev-0123456789")).unwrap();
+            assert!(bytes.len() <= 1024);
+            let page: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(page["evidence_id"], "ev-0123456789");
+            if request.cursor.is_none() {
+                assert_eq!(page["data"]["summary"]["interval_s"], 300);
+                let old_age = page["data"]["summary"]["old_age_s"].as_i64().unwrap();
+                let new_age = page["data"]["summary"]["new_age_s"].as_i64().unwrap();
+                assert_eq!(old_age - new_age, 300);
+                assert_eq!(page["data"]["summary"]["free_delta"], -4096);
+                assert_eq!(page["data"]["summary"]["observed_allocated_delta"], 4096);
+                assert_eq!(page["data"]["summary"]["moved_bytes"], 8192);
+            }
+            for section in ["grown", "shrunk", "moved"] {
+                for item in page["data"][section].as_array().unwrap() {
+                    seen.push((section, item.clone()));
+                }
+            }
+            if let Some(cursor) = page["next_cursor"].as_str() {
+                assert_ne!(request.cursor.as_deref(), Some(cursor));
+                request.cursor = Some(cursor.to_owned());
+                let wrong_baseline =
+                    report_page(&newer, &newer, &request, false, None).unwrap_err();
+                assert_eq!(wrong_baseline.code, "CURSOR_STALE");
+            } else {
+                assert_eq!(page["rest"]["allocated_delta"], 0);
+                assert_eq!(page["rest"]["count"], 0);
+                break;
+            }
+        }
+        assert_eq!(seen.len(), 3);
+        assert_eq!(seen[0].0, "grown");
+        assert_eq!(seen[0].1["allocated_delta"], 8192);
+        assert_eq!(seen[1].0, "shrunk");
+        assert_eq!(seen[1].1["allocated_delta"], -4096);
+        assert_eq!(seen[2].0, "moved");
+        assert_eq!(seen[2].1["moved_from"], "C:\\original.dat");
+        assert_eq!(seen[2].1["moved_to"], "C:\\moved.dat");
+    }
+
+    #[test]
+    fn selected_path_can_exist_only_in_the_baseline() {
+        let old = fixture("older", false);
+        let new = fixture("newer", true);
+        let request = options(&["diff", "C:/original.dat", "--min-delta", "0"]);
+        let bytes = report_page(&old, &new, &request, false, None).unwrap();
+        let page: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(page["data"]["path"], "C:\\original.dat");
+        assert_eq!(page["data"]["summary"]["scope_allocated_delta"], -8192);
+    }
+
+    #[test]
+    fn either_unstable_snapshot_has_a_distinct_mft_hint() {
+        let stable = fixture("stable", false);
+        let unstable = fixture_with_ids("unstable", true, false);
+        let request = options(&["diff", "C:/"]);
+        for (old, new) in [(&stable, &unstable), (&unstable, &stable)] {
+            let error = report_page(old, new, &request, false, None).unwrap_err();
+            assert_eq!(error.code, "UNSTABLE_BASELINE");
+            assert!(error.hint.contains("two snapshots"));
+            assert!(error.hint.contains("tsa scan C: --backend mft"));
+        }
+    }
+}
+
+fn signed_human(bytes: i64) -> String {
+    let prefix = if bytes < 0 {
+        "-"
+    } else if bytes > 0 {
+        "+"
+    } else {
+        ""
+    };
+    format!("{prefix}{}", human(bytes.unsigned_abs()))
+}
+
+fn size_fields(value: &mut Value, field: &str, bytes: Option<i64>) {
+    value[field] = json!(bytes);
+    value[format!("{field}_h")] = json!(bytes.map(signed_human));
+}
+
+fn summary_json(summary: &Summary) -> Value {
+    let reference = now();
+    let mut value = json!({
+        "old_snapshot_id": summary.old_snapshot_id,
+        "new_snapshot_id": summary.new_snapshot_id,
+        "old_observed_at": utc(summary.old_observed_at),
+        "new_observed_at": utc(summary.new_observed_at),
+        "old_age_s": snapshot_age(summary.old_observed_at, reference),
+        "new_age_s": snapshot_age(summary.new_observed_at, reference),
+        "interval_s": summary.new_observed_at.saturating_sub(summary.old_observed_at),
+        "moved_bytes": summary.moved_bytes,
+        "moved_bytes_h": human(summary.moved_bytes),
+    });
+    for (field, bytes) in [
+        ("free_delta", Some(summary.free_delta)),
+        (
+            "observed_allocated_delta",
+            Some(summary.observed_allocated_delta),
+        ),
+        ("unexplained_delta", Some(summary.unexplained_delta)),
+        ("reserved_free_delta", summary.reserved_free_delta),
+        ("non_data_metadata_delta", summary.non_data_metadata_delta),
+        ("other_unexplained_delta", summary.other_unexplained_delta),
+        ("scope_allocated_delta", summary.scope_allocated_delta),
+    ] {
+        size_fields(&mut value, field, bytes);
+    }
+    value
+}
+
+struct ChangeRows<'a> {
+    entries: Vec<(&'static str, &'a Change)>,
+    rest_count: u64,
+    rest_delta: i64,
+}
+
+impl<'a> ChangeRows<'a> {
+    fn new(report: &'a Report) -> Self {
+        let sections = [
+            ("grown", &report.grown),
+            ("shrunk", &report.shrunk),
+            ("moved", &report.moved),
+        ];
+        let mut entries = Vec::new();
+        let longest = sections
+            .iter()
+            .map(|(_, rows)| rows.len())
+            .max()
+            .unwrap_or(0);
+        for position in 0..longest {
+            for (section, rows) in sections {
+                if let Some(change) = rows.get(position) {
+                    entries.push((section, change));
+                }
+            }
+        }
+        Self {
+            entries,
+            rest_count: report.rest_count,
+            rest_delta: report.rest_delta,
+        }
+    }
+}
+
+impl Rows for ChangeRows<'_> {
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn allocated(&self, _: usize) -> u64 {
+        0
+    }
+
+    fn rest_details(&self, next: usize, rest: &mut Value) {
+        let delta = self.entries[next..]
+            .iter()
+            .filter(|(section, _)| *section != "moved")
+            .fold(i128::from(self.rest_delta), |total, (_, change)| {
+                total + i128::from(change.allocated_delta)
+            });
+        let delta = delta.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
+        *rest = json!({
+            "count": self.rest_count + (self.entries.len() - next) as u64,
+            "allocated_delta": delta,
+            "allocated_delta_h": signed_human(delta),
+        });
+    }
+
+    fn row(&self, position: usize, _location_limit: usize) -> (&'static str, Value) {
+        let (section, change) = self.entries[position];
+        let mut item = json!({
+            "path": change.path,
+            "kind": if change.is_dir { "dir" } else { "file" },
+            "files_delta": change.files_delta,
+            "old_allocated": change.old_allocated,
+            "old_allocated_h": human(change.old_allocated),
+            "new_allocated": change.new_allocated,
+            "new_allocated_h": human(change.new_allocated),
+            "existed_before": change.existed_before,
+            "exists_now": change.exists_now,
+            "incomplete": change.incomplete,
+        });
+        size_fields(&mut item, "allocated_delta", Some(change.allocated_delta));
+        if let Some(from) = &change.moved_from {
+            item["moved_from"] = json!(from);
+        }
+        if let Some(to) = &change.moved_to {
+            item["moved_to"] = json!(to);
+        }
+        (section, item)
+    }
+}

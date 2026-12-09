@@ -22,6 +22,7 @@ fn help_aliases_provide_the_same_small_plain_text_guide() {
             "tsa explain",
             "tsa top",
             "tsa find",
+            "tsa diff",
             "--max-bytes",
             "next_cursor",
             "incomplete",
@@ -47,6 +48,7 @@ fn help_aliases_provide_the_same_small_plain_text_guide() {
         "explain",
         "insights",
         "placement",
+        "diff",
     ] {
         let output = Command::new(binary).args(["help", topic]).output().unwrap();
         assert!(output.status.success(), "{topic}");

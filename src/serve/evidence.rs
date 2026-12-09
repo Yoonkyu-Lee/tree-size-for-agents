@@ -10,6 +10,11 @@ pub(super) fn summary(entry: &Entry) -> Value {
 }
 
 pub(super) fn excluded(entry: &Entry, response: &Value, exclude: &[String]) -> bool {
+    // Rejection envelopes report what the CLI refused. Their arguments do
+    // not constitute an observation of the excluded volume.
+    if entry.exit_code != 0 && response["ok"].as_bool() == Some(false) {
+        return false;
+    }
     let excluded = |letter: char| {
         let volume = format!("{letter}:");
         exclude.contains(&volume)
@@ -38,9 +43,13 @@ pub(super) fn excluded(entry: &Entry, response: &Value, exclude: &[String]) -> b
 }
 
 pub(super) fn details(entry: &Entry, response: Value, exclude: &[String]) -> Value {
-    let current = current(entry, &response, |volume, guid| {
-        connected(volume, guid, exclude)
-    });
+    let current = if response["ok"].as_bool() == Some(false) {
+        Current::default()
+    } else {
+        current(entry, &response, |volume, guid| {
+            connected(volume, guid, exclude)
+        })
+    };
     let mut item = summary(entry);
     item["response"] = response;
     item["now"] = json!({
@@ -96,10 +105,10 @@ fn current(
         .as_ref()
         .and_then(|mounted| job::open_latest(&mounted.letter).ok())
         .filter(|index| same_volume(index.as_ref()));
-    let previous_available = || {
+    let retained_available = || {
         source
             .as_ref()
-            .and_then(|mounted| job::open_previous(&mounted.letter).ok().flatten())
+            .and_then(|mounted| job::open(&mounted.letter, &entry.snapshot_id).ok())
             .is_some_and(|index| {
                 same_volume(index.as_ref()) && index.meta().snapshot_id == entry.snapshot_id
             })
@@ -109,7 +118,7 @@ fn current(
             latest
                 .as_ref()
                 .is_some_and(|index| index.meta().snapshot_id == entry.snapshot_id)
-                || previous_available()
+                || retained_available()
         }),
         latest_snapshot_id: latest.map(|index| index.meta().snapshot_id.clone()),
         volume_connected: connection,
@@ -204,5 +213,29 @@ mod tests {
         assert_eq!(response["data"]["work"][0]["target"]["free"], 129);
         assert!(excluded(&entry, &response, &["D:".into()]));
         assert!(!excluded(&entry, &response, &["E:".into()]));
+    }
+
+    #[test]
+    fn exclusion_rejection_remains_available_as_evidence() {
+        let entry = Entry {
+            id: "ev-fixture".into(),
+            at: 1,
+            args: vec!["scan".into(), "D:".into()],
+            exit_code: 1,
+            snapshot_id: String::new(),
+            volume_guid: String::new(),
+            response: String::new(),
+        };
+        let response = json!({"ok": false, "error": {"code": "VOLUME_EXCLUDED", "message": "Volume D: is excluded."}});
+        let exclude = vec!["D:".into(), "E:".into()];
+        assert!(!excluded(&entry, &response, &exclude));
+        let evidence = details(&entry, response.clone(), &exclude);
+        assert_eq!(evidence["response"], response);
+        assert!(evidence["now"]["volume_connected"].is_null());
+        assert!(excluded(
+            &entry,
+            &json!({"ok": true, "data": {"volume": "D:"}}),
+            &exclude
+        ));
     }
 }

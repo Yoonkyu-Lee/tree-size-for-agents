@@ -89,8 +89,8 @@ pub(super) fn ata(
     usb: bool,
     drive: &mut Drive,
     mut basic: impl FnMut(&Drive),
-    mut progress: impl FnMut(&Drive),
-) {
+    mut progress: impl FnMut(&Drive, bool),
+) -> bool {
     let request = |command| {
         if usb {
             sat(device, command)
@@ -99,12 +99,14 @@ pub(super) fn ata(
         }
     };
     let identify = request(AtaRead::Identify).and_then(|reply| reply.data);
+    let mut identified = false;
     if let Some(identify) = identify.as_ref() {
         let word = |n: usize| u16::from_le_bytes([identify[n * 2], identify[n * 2 + 1]]);
         let model = identify_string(identify, 27, 20);
         let firmware = identify_string(identify, 23, 4);
         if !model.is_empty() {
             drive.model = model;
+            identified = true;
         }
         if !firmware.is_empty() {
             drive.firmware = firmware;
@@ -127,16 +129,16 @@ pub(super) fn ata(
         }
     }
     basic(drive);
-    progress(drive);
+    progress(drive, identified);
     if usb && identify.is_none() {
-        return;
+        return identified;
     }
     let data = request(AtaRead::SmartData).and_then(|reply| reply.data);
     if let Some(data) = &data {
         let health = ata_health(data, &drive.model, drive.media);
         if ata_reported(&health) {
             drive.health = Some(health);
-            progress(drive);
+            progress(drive, identified);
         }
     }
     let status = || request(AtaRead::SmartStatus).and_then(|reply| reply.status);
@@ -144,6 +146,7 @@ pub(super) fn ata(
     if let Some(ok) = ok {
         drive.health.get_or_insert_with(Health::default).ok = Some(ok);
     }
+    identified
 }
 
 fn ata_reported(health: &Health) -> bool {

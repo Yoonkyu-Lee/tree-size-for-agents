@@ -5,6 +5,8 @@ use crate::index::Index;
 #[cfg(windows)]
 mod lifecycle;
 #[cfg(windows)]
+mod retention;
+#[cfg(windows)]
 pub(crate) mod storage;
 #[cfg(windows)]
 mod worker_process;
@@ -90,6 +92,31 @@ pub fn open_previous(volume: &str) -> Result<Option<Box<dyn Index>>, JobError> {
         let _ = volume;
         Err(unsupported())
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SnapshotInfo {
+    pub id: String,
+    /// 완료 시각(유닉스 초 UTC). 표시 나이는 이 시각과 현재 시각으로 계산한다.
+    pub observed_at: i64,
+    /// latest, previous, 1d, 7d 역할. 시간 역할은 최신 완료본과의 실제 간격으로 정한다.
+    pub roles: Vec<String>,
+}
+
+/// 현재 연결된 볼륨의 보존된 완료본을 게시 순서 최신순으로 반환한다.
+pub fn snapshots(_volume: &str) -> Result<Vec<SnapshotInfo>, JobError> {
+    #[cfg(windows)]
+    return lifecycle::snapshots(_volume);
+    #[cfg(not(windows))]
+    Err(unsupported())
+}
+
+/// 현재 연결된 볼륨에서 지정한 완료본을 연다. 보존본이 없으면 NoSnapshot이다.
+pub fn open(_volume: &str, _snapshot_id: &str) -> Result<Box<dyn Index>, JobError> {
+    #[cfg(windows)]
+    return lifecycle::open(_volume, _snapshot_id);
+    #[cfg(not(windows))]
+    Err(unsupported())
 }
 
 /// 숨은 하위 명령 `tsa __scan ...`의 본체. cli가 인자를 그대로 넘긴다. 종료 코드를 반환한다.

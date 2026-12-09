@@ -659,7 +659,7 @@ impl Mft {
             })
         });
         if let Ok(count) = count {
-            details.metadata_clusters += count;
+            details.metadata_clusters = details.metadata_clusters.saturating_add(count);
         }
     }
 
@@ -1069,6 +1069,7 @@ fn assemble(
         entries,
         gaps,
         accounting: None,
+        stable_file_ids: true,
     })
 }
 
@@ -1307,6 +1308,7 @@ mod tests {
             volume: "C:".into(),
             volume_guid: String::new(),
             backend: "mft".into(),
+            stable_file_ids: true,
             started_at: 0,
             finished_at: 0,
             nodes: 0,

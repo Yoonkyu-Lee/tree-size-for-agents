@@ -113,19 +113,35 @@ impl Journal {
         )
     }
 
-    pub(super) fn list(&self, after: Option<&str>, limit: usize) -> io::Result<Vec<Entry>> {
+    pub(super) fn list_matching(
+        &self,
+        after: Option<&str>,
+        limit: usize,
+        mut include: impl FnMut(&Entry) -> bool,
+    ) -> io::Result<Vec<Entry>> {
         let items = self.items()?;
-        let start = after
-            .and_then(|id| items.iter().position(|item| item.id == id))
-            .map_or_else(
-                || items.len().saturating_sub(limit),
-                |position| position + 1,
-            );
-        Ok(items[start..]
+        if let Some(position) = after.and_then(|id| items.iter().position(|item| item.id == id)) {
+            return Ok(items[position + 1..]
+                .iter()
+                .filter_map(Item::read)
+                .filter(include)
+                .take(limit)
+                .collect());
+        }
+        let mut entries: Vec<_> = items
             .iter()
+            .rev()
             .filter_map(Item::read)
+            .filter(&mut include)
             .take(limit)
-            .collect())
+            .collect();
+        entries.reverse();
+        Ok(entries)
+    }
+
+    #[cfg(test)]
+    fn list(&self, after: Option<&str>, limit: usize) -> io::Result<Vec<Entry>> {
+        self.list_matching(after, limit, |_| true)
     }
 
     pub(super) fn get(&self, id: &str) -> Option<Entry> {
@@ -229,6 +245,31 @@ mod tests {
             entry(5, 2 * 1024 * 1024).response
         );
         assert_eq!(journal.list(Some("ev-0"), 1).unwrap()[0].id, "ev-5");
+        done(journal);
+    }
+
+    #[test]
+    fn journal_limit_counts_visible_entries_before_and_after_cursor() {
+        let journal = temporary();
+        for index in 0..7 {
+            journal.record(&entry(index, 10)).unwrap();
+        }
+        let visible =
+            |entry: &Entry| matches!(entry.id.as_str(), "ev-0" | "ev-2" | "ev-4" | "ev-6");
+        let ids = |entries: Vec<Entry>| {
+            entries
+                .into_iter()
+                .map(|entry| entry.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            ids(journal.list_matching(None, 3, visible).unwrap()),
+            ["ev-2", "ev-4", "ev-6"]
+        );
+        assert_eq!(
+            ids(journal.list_matching(Some("ev-0"), 2, visible).unwrap()),
+            ["ev-2", "ev-4"]
+        );
         done(journal);
     }
 

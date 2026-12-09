@@ -17,6 +17,7 @@ fn index_fixture(snapshot: &str, delta: u64, mixed: bool) -> MemoryIndex {
         volume: "C:".to_owned(),
         volume_guid: "c-guid".to_owned(),
         backend: "mft".to_owned(),
+        stable_file_ids: true,
         started_at: TIME - 1,
         finished_at: TIME,
         nodes: 0,
@@ -103,6 +104,7 @@ fn drive(letter: &str, guid: &str, system: bool) -> Drive {
         firmware: "1.0".to_owned(),
         rotation_rpm: Some(if system { 0 } else { 7200 }),
         trim: Some(system),
+        device_info_observed_at: None,
         health: Some(Health {
             ok: Some(true),
             ..Health::default()
@@ -223,6 +225,51 @@ fn failing_device_or_bad_sectors_blocks_transfer() {
 }
 
 #[test]
+fn stale_target_health_is_reported_and_requires_an_elevated_recheck() {
+    let current = index("current", 0);
+    let now = tsa::query::presentation::now();
+    let warning = Value::String(
+        "Re-read device health with an elevated tsa drives before writing.".to_owned(),
+    );
+    for (observed, ok, stale) in [
+        (now - 86_401, true, true),
+        (now - 86_401, false, true),
+        (now - 10, false, false),
+    ] {
+        let mut target = drive("D:", "d-guid", false);
+        target.device_info_observed_at = Some(observed);
+        target.health.as_mut().unwrap().ok = Some(ok);
+        let drives = [drive("C:", "c-guid", true), target];
+        let args = ["placement", "--target", "D:", "--max-bytes", "35000"].map(str::to_owned);
+        let (code, bytes) = placement_snapshot(&current, &drives, None, &host(), &args);
+        let page: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(code, 0, "{page}");
+        let item = page["data"]["work"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["subject"]["path"] == "C:\\WindowsImageBackup")
+            .unwrap();
+        assert_eq!(item["blocked"] == true, !ok);
+        let timestamp = tsa::query::presentation::utc(observed).unwrap();
+        for target in [&item["target"], &page["data"]["target_candidates"][0]] {
+            assert_eq!(target["device_info_observed_at"], timestamp);
+            assert_eq!(
+                target["device_info_age_s"].as_i64().unwrap() >= 86_400,
+                stale
+            );
+        }
+        assert_eq!(
+            item["method"]["preconditions"]
+                .as_array()
+                .unwrap()
+                .contains(&warning),
+            stale
+        );
+    }
+}
+
+#[test]
 fn old_media_remains_a_question_and_churn_uses_the_previous_snapshot() {
     let before = index("previous", 0);
     let current = index("current", GIB);
@@ -313,6 +360,62 @@ fn active_project_cleanup_uses_the_group_threshold_and_counts_each_byte_once() {
     assert_eq!(download["alternatives"][0]["recommendation"], "move");
     let preconditions = download["alternatives"][0]["method"]["preconditions"].to_string();
     assert!(!preconditions.contains("already holds"));
+}
+
+#[test]
+fn minimum_placement_pages_keep_exact_work_and_observation_totals() {
+    let current = index("minimum", 0);
+    let mut target = drive("D:", "d-guid", false);
+    let observed = tsa::query::presentation::now() - 180;
+    target.device_info_observed_at = Some(observed);
+    let target_info = placement::drive_json(&target);
+    assert_eq!(
+        target_info["device_info_observed_at"],
+        tsa::query::presentation::utc(observed).unwrap()
+    );
+    assert!((180..185).contains(&target_info["device_info_age_s"].as_i64().unwrap()));
+    let drives = [drive("C:", "c-guid", true), target];
+    let host = host();
+    let args = [
+        "placement",
+        "C:/",
+        "--target",
+        "D:",
+        "--exclude",
+        "E:",
+        "--max-bytes",
+        "1024",
+    ]
+    .map(str::to_owned);
+    let run = |args: &[String]| {
+        let (code, bytes) = placement_snapshot(&current, &drives, None, &host, args);
+        let page: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(code, 0, "{page}");
+        assert!(bytes.len() <= 1024);
+        page
+    };
+    let mut page = run(&args[..]);
+    assert_eq!(page["data"]["summary_only"], true);
+    assert!(page["data"]["summary"]["source_free_after_cleanup"].is_number());
+    let sections = ["work", "kept", "observations"];
+    let count = page["rest"]["count"].as_u64().unwrap();
+    let mut remaining = count;
+    while let Some(cursor) = page["next_cursor"].as_str() {
+        let request = [&args[..], &["--cursor".to_owned(), cursor.to_owned()]].concat();
+        let next = run(&request);
+        assert_ne!(next["next_cursor"], page["next_cursor"]);
+        let rows: usize = sections
+            .iter()
+            .map(|section| next["data"][section].as_array().unwrap().len())
+            .sum();
+        assert!(rows > 0);
+        remaining -= rows as u64;
+        assert_eq!(next["rest"]["count"], remaining);
+        assert!(next["rest"]["work"].is_object());
+        assert!(next["rest"]["observations"].is_object());
+        page = next;
+    }
+    assert_eq!(remaining, 0);
 }
 
 #[test]

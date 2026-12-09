@@ -305,6 +305,8 @@ fn summary(
     let targets: Vec<_> = candidates.iter().map(|target| json!({
         "letter": target["letter"], "free_h": target["free_h"], "media": target["media"],
         "bus": target["bus"], "detachable": target["detachable"], "blocked": target["blocked_reason"].is_string(),
+        "device_info_observed_at": target["device_info_observed_at"],
+        "device_info_age_s": target["device_info_age_s"],
     })).collect();
     let target_capacity = candidates
         .iter()

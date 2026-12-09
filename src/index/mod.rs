@@ -88,12 +88,15 @@ pub struct Meta {
     pub volume_guid: String,
     /// "mft" 또는 "dir"
     pub backend: String,
+    /// Stat.file_id를 같은 볼륨의 다른 스냅샷과 비교할 수 있는지 나타낸다.
+    pub stable_file_ids: bool,
     pub started_at: i64,
     pub finished_at: i64,
     pub nodes: u64,
     pub volume_size: u64,
     pub volume_free: u64,
     /// dir 및 이전 스냅샷은 미측정(None). 측정한 항목이 없을 때만 그 바이트 값이 0이다.
+    /// 스캔 중 볼륨이 변할 수 있으므로 음수인 미관측 잔차는 0으로 표시한다.
     pub accounting: Option<Accounting>,
     pub gaps: Vec<Gap>,
 }

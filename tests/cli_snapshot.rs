@@ -25,6 +25,7 @@ fn with_accounting(
         volume: "C:".to_owned(),
         volume_guid: "c-guid".to_owned(),
         backend: "mft".to_owned(),
+        stable_file_ids: true,
         started_at: observed - 10,
         finished_at: observed,
         nodes: 0,
@@ -67,6 +68,85 @@ fn accounting_residual_does_not_subtract_reserved_free_twice() {
     let (_, value, _) = query(&hardlinks(), &["top"]);
     assert!(value["snapshot"].get("reserved_free").is_none());
     assert!(value["snapshot"].get("filesystem_metadata").is_none());
+}
+
+#[test]
+fn snapshot_clamps_negative_unobserved_with_or_without_accounting() {
+    for accounting in [
+        None,
+        Some(tsa::index::Accounting {
+            physical_used_bytes: 95_000_000_000,
+            reserved_free_bytes: 5_000_000_000,
+            non_data_metadata_bytes: 1024,
+            observed_at: OBSERVED,
+        }),
+    ] {
+        let mut index = with_accounting("negative-residual", OBSERVED, accounting);
+        let root = push(&mut index, None, "C:", Kind::Dir, 0, 1, 1);
+        push(
+            &mut index,
+            Some(root),
+            "data.bin",
+            Kind::File,
+            100_000_000_001,
+            2,
+            1,
+        );
+        let (code, page, _) = query(&index.build().unwrap(), &["top"]);
+        assert_eq!(code, 0);
+        assert_eq!(page["snapshot"]["unobserved"], 0);
+        assert_eq!(page["snapshot"]["unobserved_h"], "0 B");
+    }
+}
+
+#[test]
+fn insights_minimum_budget_consumes_summary_then_an_oversized_detail() {
+    let mut index = fixture("long-insights");
+    let root = push(&mut index, None, "C:", Kind::Dir, 0, 1, 1);
+    let dir = push(
+        &mut index,
+        Some(root),
+        &"길".repeat(900),
+        Kind::Dir,
+        0,
+        2,
+        1,
+    );
+    push(
+        &mut index,
+        Some(dir),
+        "recording.mp4",
+        Kind::File,
+        4 << 30,
+        3,
+        1,
+    );
+    let index = index.build().unwrap();
+    let args = ["insights", "C:/", "--max-bytes", "1024"];
+    let (code, mut page, bytes) = query(&index, &args);
+    assert_eq!(code, 0, "{page}");
+    assert!(bytes <= 1024);
+    assert_eq!(page["data"]["summary_only"], true);
+    let expected = page["rest"]["count"].as_u64().unwrap();
+    let mut consumed = 0;
+    while let Some(cursor) = page["next_cursor"].as_str() {
+        let request = [&args[..], &["--cursor", cursor]].concat();
+        let (code, next, bytes) = query(&index, &request);
+        assert_eq!(code, 0, "{next}");
+        assert!(bytes <= 1024);
+        assert_ne!(next["next_cursor"], page["next_cursor"]);
+        let details = ["findings", "unexplained"]
+            .into_iter()
+            .flat_map(|key| next["data"][key].as_array().unwrap());
+        for row in details {
+            assert_eq!(row["details_truncated"], true, "{row}");
+            consumed += 1;
+        }
+        assert_eq!(next["rest"]["count"], expected - consumed);
+        page = next;
+    }
+    assert_eq!(consumed, expected);
+    assert!(consumed > 0);
 }
 
 fn push(

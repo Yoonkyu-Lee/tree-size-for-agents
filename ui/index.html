@@ -24,6 +24,7 @@
       <button type="button" data-view="evidence" aria-current="page">근거 기록</button>
       <button type="button" data-view="explore">탐색</button>
       <button type="button" data-view="recommend">권고</button>
+      <button type="button" data-view="changes">변화</button>
     </nav>
     <div id="refresh-note" class="refresh-note" hidden>
       <span id="refresh-message"></span>
@@ -73,6 +74,18 @@
       </form>
       <p id="recommend-note" class="local-status" role="status"></p>
       <div id="recommend-content" class="content"></div>
+    </section>
+    <section id="changes" class="panel recommendations" aria-labelledby="changes-title" hidden>
+      <div class="panel-heading"><h2 id="changes-title">스냅샷 간 변화</h2></div>
+      <form id="changes-form" class="controls">
+        <div class="field field-grow"><label for="changes-path">범위</label><input id="changes-path" autocomplete="off"></div>
+        <div class="field"><label for="changes-from">기준 시점</label><select id="changes-from">
+          <option value="previous">직전 스냅샷</option>
+        </select></div>
+        <button class="primary" type="submit">최신과 비교</button>
+      </form>
+      <p id="changes-note" class="local-status" role="status"></p>
+      <div id="changes-content" class="content"></div>
     </section>
   </main>
 </body>

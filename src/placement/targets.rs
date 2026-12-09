@@ -3,7 +3,13 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use serde_json::{json, Value};
 
 use crate::drives::{Drive, Media};
-use crate::query::presentation::human;
+use crate::query::presentation::{human, now, utc};
+
+fn device_info_age_s(drive: &Drive) -> Option<i64> {
+    drive
+        .device_info_observed_at
+        .map(|observed| now().saturating_sub(observed).max(0))
+}
 
 pub fn drive_json(drive: &Drive) -> Value {
     json!({
@@ -12,6 +18,8 @@ pub fn drive_json(drive: &Drive) -> Value {
         "model": drive.model, "firmware": drive.firmware, "rotation_rpm": drive.rotation_rpm,
         "trim": drive.trim, "system": drive.system, "detachable": drive.detachable,
         "size": drive.size, "size_h": human(drive.size), "free": drive.free, "free_h": human(drive.free),
+        "device_info_observed_at": drive.device_info_observed_at.and_then(utc),
+        "device_info_age_s": device_info_age_s(drive),
         "health": drive.health.as_ref().map(|health| json!({
             "ok": health.ok, "temperature_c": health.temperature_c,
             "power_on_hours": health.power_on_hours, "wear_percent": health.wear_percent,
@@ -88,6 +96,18 @@ pub(super) struct Destination<'a> {
 }
 
 impl Destination<'_> {
+    pub fn has_stale_health(self) -> bool {
+        let Some(drive) = self.drive else {
+            return false;
+        };
+        device_info_age_s(drive).is_some_and(|age| age >= 86_400)
+            && drive.health.as_ref().is_some_and(|health| {
+                health.ok.is_some()
+                    || health.pending_sectors.is_some()
+                    || health.reallocated_sectors.is_some()
+            })
+    }
+
     pub fn json(self) -> Value {
         match self.drive {
             Some(drive) => {
@@ -97,11 +117,14 @@ impl Destination<'_> {
                     "free": drive.free, "free_h": human(drive.free),
                     "filesystem": drive.filesystem, "detachable": drive.detachable,
                     "model": drive.model, "media": detail["media"], "bus": drive.bus, "health": detail["health"],
+                    "device_info_observed_at": detail["device_info_observed_at"],
+                    "device_info_age_s": detail["device_info_age_s"],
                 })
             }
             None => json!({
                 "letter": self.letter, "volume_guid": null, "free": null, "detachable": null,
                 "model": null, "media": null, "bus": null, "health": null,
+                "device_info_observed_at": null, "device_info_age_s": null,
             }),
         }
     }

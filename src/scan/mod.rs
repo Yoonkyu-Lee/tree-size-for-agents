@@ -17,4 +17,5 @@ pub(crate) struct Observations {
     pub entries: Vec<Entry>,
     pub gaps: Vec<Gap>,
     pub accounting: Option<Accounting>,
+    pub stable_file_ids: bool,
 }

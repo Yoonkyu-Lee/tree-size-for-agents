@@ -1,6 +1,6 @@
 use super::storage::{valid_id, volume_key, Store};
 use super::worker_process;
-use super::{Backend, JobError, Phase, Status, Ticket};
+use super::{retention, Backend, JobError, Phase, SnapshotInfo, Status, Ticket};
 use crate::index::{snapshot, Index, IndexBuilder, MemoryIndex, Meta};
 use crate::scan::{dir, mft, windows as win, Observations};
 use serde::{Deserialize, Serialize};
@@ -171,6 +171,57 @@ fn status_for(volume: String, key: char, volume_guid: &str) -> Result<Status, Jo
 
 pub(super) fn open_latest(volume: &str) -> Result<Box<dyn Index>, JobError> {
     open_snapshot(volume, 0)?.ok_or_else(|| JobError::NoSnapshot(volume.into()))
+}
+
+pub(super) fn snapshots(volume: &str) -> Result<Vec<SnapshotInfo>, JobError> {
+    let key = volume_key(volume)?;
+    let volume = format!("{key}:");
+    let guid = win::volume_guid(&volume).map_err(|error| volume_error(&volume, error))?;
+    let store = match Store::open(key, false) {
+        Ok(store) => store,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(job_io(error)),
+    };
+    let mut entries: Vec<_> = store
+        .catalog(&guid)
+        .map_err(job_io)?
+        .into_iter()
+        .map(|(_, info)| info)
+        .collect();
+    retention::assign_roles(&mut entries);
+    Ok(entries)
+}
+
+pub(super) fn open(volume: &str, id: &str) -> Result<Box<dyn Index>, JobError> {
+    let key = volume_key(volume)?;
+    let volume = format!("{key}:");
+    let guid = win::volume_guid(&volume).map_err(|error| volume_error(&volume, error))?;
+    let store = match Store::open(key, false) {
+        Ok(store) => store,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err(JobError::NoSnapshot(volume))
+        }
+        Err(error) => return Err(job_io(error)),
+    };
+    open_id(&store, &volume, &guid, id)
+}
+
+fn open_id(store: &Store, volume: &str, guid: &str, id: &str) -> Result<Box<dyn Index>, JobError> {
+    if !valid_id(id) {
+        return Err(JobError::NoSnapshot(volume.into()));
+    }
+    let (path, _) = store
+        .catalog(guid)
+        .map_err(job_io)?
+        .into_iter()
+        .find(|(_, info)| info.id == id)
+        .ok_or_else(|| JobError::NoSnapshot(volume.into()))?;
+    let marker = store.marker(&path);
+    let opened = snapshot::Snapshot::open_verified(&path, true, marker.as_ref()).map_err(job_io)?;
+    if opened.meta().snapshot_id != id || !same_guid(&opened.meta().volume_guid, guid) {
+        return Err(JobError::NoSnapshot(volume.into()));
+    }
+    Ok(Box::new(opened))
 }
 
 pub(super) fn open_snapshot(volume: &str, skip: usize) -> Result<Option<Box<dyn Index>>, JobError> {
@@ -381,6 +432,7 @@ fn build(
         volume: volume.into(),
         volume_guid: volume_guid.into(),
         backend: backend_name(backend).into(),
+        stable_file_ids: obs.stable_file_ids,
         started_at,
         finished_at: now(),
         nodes: 0,
@@ -494,6 +546,7 @@ mod tests {
             volume: "D:".into(),
             volume_guid: guid.into(),
             backend: "mft".into(),
+            stable_file_ids: true,
             started_at: clock,
             finished_at: clock,
             nodes: 0,
@@ -633,6 +686,47 @@ mod tests {
     }
 
     #[test]
+    fn named_selection_opens_a_weekly_baseline_outside_latest_two() {
+        let store = Store::test_store().unwrap();
+        let _lock = store.lock().unwrap();
+        let ids: Vec<_> = [0, 1, 2, 8]
+            .into_iter()
+            .map(|day| {
+                let id = format!("{:032x}", day + 1);
+                store
+                    .publish(&fixture_index(&id, VOLUME_A, day * 86400), &id)
+                    .unwrap();
+                id
+            })
+            .collect();
+        let mut entries: Vec<_> = store
+            .catalog(VOLUME_A)
+            .unwrap()
+            .into_iter()
+            .map(|(_, info)| info)
+            .collect();
+        retention::assign_roles(&mut entries);
+        assert_eq!(entries[0].id, ids[3]);
+        assert_eq!(entries[1].id, ids[2]);
+        assert!(entries[2].roles.iter().any(|role| role == "7d"));
+        assert_eq!(
+            open_id(&store, "D:", VOLUME_A, &ids[1])
+                .unwrap()
+                .meta()
+                .snapshot_id,
+            ids[1]
+        );
+        assert!(matches!(
+            open_id(&store, "D:", VOLUME_B, &ids[1]),
+            Err(JobError::NoSnapshot(_))
+        ));
+        assert!(matches!(
+            open_id(&store, "D:", VOLUME_A, "..\\untrusted"),
+            Err(JobError::NoSnapshot(_))
+        ));
+    }
+
+    #[test]
     #[ignore = "performs one read-only scan of C: and publishes a snapshot"]
     fn scan_mft_c() {
         benchmark_volume(Backend::Mft);
@@ -642,6 +736,41 @@ mod tests {
     #[ignore = "performs one read-only scan of C: and publishes a snapshot"]
     fn scan_dir_c() {
         benchmark_volume(Backend::Dir);
+    }
+
+    #[test]
+    #[ignore = "compares native directory and MFT file IDs with two read-only D: scans"]
+    fn directory_and_mft_read_the_same_d_file_ids() {
+        let volume = "D:";
+        assert!(!scan_excluded(volume).unwrap());
+        let guid = win::volume_guid(volume).unwrap();
+        let scan = |backend| {
+            let (observations, actual, _) = collect(volume, backend, |_, _, _| {}).unwrap();
+            build(observations, volume, &guid, actual, "id-check", now()).unwrap()
+        };
+        let directory = scan(Backend::Dir);
+        let raw = scan(Backend::Mft);
+        assert!(directory.meta().stable_file_ids && raw.meta().stable_file_ids);
+        assert_eq!(
+            directory.stat(directory.root()).file_id,
+            raw.stat(raw.root()).file_id
+        );
+        let mut checked = 0;
+        for id in 0..directory.len() {
+            let observed = directory.stat(id);
+            if observed.kind != Kind::File || observed.flags & flags::INCOMPLETE != 0 {
+                continue;
+            }
+            if let Some(raw_id) = raw.resolve(&directory.path(id)) {
+                let expected = raw.stat(raw_id);
+                if expected.kind == Kind::File && expected.created == observed.created {
+                    assert_eq!(observed.file_id, expected.file_id);
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 0, "no comparable files on the D: fixtures");
+        eprintln!("D: root and {checked} files agree on native directory and MFT IDs");
     }
 
     #[test]

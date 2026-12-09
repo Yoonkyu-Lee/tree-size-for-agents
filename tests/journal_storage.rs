@@ -6,7 +6,8 @@ use std::fs;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use tsa::journal::{self, Entry};
 
 struct Fixture(PathBuf);
 
@@ -95,4 +96,55 @@ fn journal_records_concurrent_cli_errors_and_honors_opt_out() {
         .map(|item| item["id"].as_str().unwrap().to_owned())
         .collect();
     assert_eq!(stored, ids);
+}
+
+#[test]
+#[ignore = "measures public journal API latency with 500 persisted records"]
+fn measure_full_journal_public_api() {
+    const ISOLATED: &str = "TSA_TEST_JOURNAL_PERF_ISOLATED";
+    if std::env::var_os(ISOLATED).is_some() {
+        let mut times = Vec::new();
+        let response = serde_json::json!({"ok": true, "data": "x".repeat(4096)}).to_string();
+        for ordinal in 0..550 {
+            let start = Instant::now();
+            journal::record(&Entry {
+                id: journal::next_id(),
+                at: ordinal,
+                args: vec!["top".into(), "C:/Example".into()],
+                exit_code: 0,
+                snapshot_id: "fixture".into(),
+                volume_guid: "fixture-volume".into(),
+                response: response.clone(),
+            });
+            if ordinal >= 500 {
+                times.push(start.elapsed().as_secs_f64() * 1000.0);
+            }
+        }
+        assert_eq!(journal::list(None, 501).len(), 500);
+        times.sort_unstable_by(f64::total_cmp);
+        println!(
+            "public journal (50 runs, ms) p50={:.3}, p95={:.3}, max={:.3}",
+            times[25], times[47], times[49]
+        );
+        return;
+    }
+    let fixture = Fixture::new();
+    let result = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "measure_full_journal_public_api",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env(ISOLATED, "1")
+        .env("LOCALAPPDATA", &fixture.0)
+        .env_remove("TSA_NO_JOURNAL")
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    print!("{}", String::from_utf8_lossy(&result.stdout));
 }

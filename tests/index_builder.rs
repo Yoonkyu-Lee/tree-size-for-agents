@@ -28,6 +28,7 @@ fn builder() -> IndexBuilder {
         volume: "R:".into(),
         volume_guid: String::new(),
         backend: "dir".into(),
+        stable_file_ids: false,
         started_at: 0,
         finished_at: 1,
         nodes: 0,

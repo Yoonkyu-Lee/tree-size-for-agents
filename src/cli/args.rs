@@ -44,6 +44,12 @@ pub enum Command {
         min_size: u64,
         target: Option<String>,
     },
+    Diff {
+        from: String,
+        to: String,
+        min_delta: u64,
+        limit: usize,
+    },
 }
 
 pub struct Options {
@@ -76,7 +82,7 @@ pub fn parse(args: &[String]) -> Result<Options, Error> {
     use std::hash::{DefaultHasher, Hash, Hasher};
 
     let lexical_error = || {
-        Error::bad("Expected scan, status, top, tree, find, types, explain, insights, drives, or placement.")
+        Error::bad("Expected scan, status, top, tree, find, types, explain, insights, drives, placement, or diff.")
     };
     let mut named = BTreeMap::new();
     let mut switches = HashSet::new();
@@ -99,7 +105,8 @@ pub fn parse(args: &[String]) -> Result<Options, Error> {
                 }
                 "--volume" | "--max-bytes" | "--cursor" | "--backend" | "-n" | "--by"
                 | "--kind" | "--depth" | "--min-size" | "--older-than" | "--newer-than"
-                | "--ext" | "--name" | "--category" | "--exclude" | "--target" => {
+                | "--ext" | "--name" | "--category" | "--exclude" | "--target" | "--from"
+                | "--to" | "--min-delta" => {
                     let value = inline
                         .or_else(|| {
                             args.next()
@@ -184,7 +191,7 @@ pub fn parse(args: &[String]) -> Result<Options, Error> {
         },
         "status" => Command::Status,
         "top" => Command::Top {
-            limit: limit(named.remove("-n"))?,
+            limit: limit(named.remove("-n"), 20)?,
             order: match named.remove("--by").unwrap_or("allocated") {
                 "allocated" => Order::Allocated,
                 "reclaimable" => Order::Reclaimable,
@@ -210,7 +217,7 @@ pub fn parse(args: &[String]) -> Result<Options, Error> {
             kind: kind(named.remove("--kind"))?,
         },
         "types" => Command::Types {
-            limit: limit(named.remove("-n"))?,
+            limit: limit(named.remove("-n"), 20)?,
         },
         "explain" => {
             if path.is_none() {
@@ -246,6 +253,12 @@ pub fn parse(args: &[String]) -> Result<Options, Error> {
                 target: target.map(|target| format!("{target}:")),
             }
         }
+        "diff" => Command::Diff {
+            from: named.remove("--from").unwrap_or("previous").to_owned(),
+            to: named.remove("--to").unwrap_or("latest").to_owned(),
+            min_delta: size(named.remove("--min-delta").unwrap_or("100MB"))?,
+            limit: limit(named.remove("-n"), 15)?,
+        },
         _ => return Err(lexical_error()),
     };
     if let Some(option) = named
@@ -319,8 +332,8 @@ fn number(input: Option<&str>, default: usize, option: &str) -> Result<usize, Er
     })
 }
 
-fn limit(input: Option<&str>) -> Result<usize, Error> {
-    let limit = number(input, 20, "-n")?;
+fn limit(input: Option<&str>, default: usize) -> Result<usize, Error> {
+    let limit = number(input, default, "-n")?;
     if limit == 0 {
         return Err(Error::bad("-n expects a positive integer."));
     }

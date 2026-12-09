@@ -4,6 +4,8 @@
 #[cfg(windows)]
 mod config;
 #[cfg(windows)]
+mod device_cache;
+#[cfg(windows)]
 mod hardware;
 #[cfg(windows)]
 mod smart;
@@ -45,11 +47,15 @@ pub struct Drive {
     pub trim: Option<bool>,
     /// 장치가 보고한 상태. USB 브리지 등으로 읽지 못하면 None.
     pub health: Option<Health>,
+    /// 장치 정보를 직접 읽은 시각, 캐시를 썼다면 캐시의 관측 시각(유닉스 초 UTC).
+    /// 장치 정보를 전혀 확인하지 못한 경우는 None이다. size/free는 현재 값이다.
+    pub device_info_observed_at: Option<i64>,
 }
 
 /// 장치가 스스로 보고한 값만 담는다. 해석(예: 기록 방식, 쓰기 내구성 등급)은 넣지 않는다.
 /// 그런 특성은 model 문자열로 LLM이 판단한다. 각 필드는 읽지 못하면 None.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Health {
     /// 장치의 종합 판정. false면 고장 예고.
     pub ok: Option<bool>,

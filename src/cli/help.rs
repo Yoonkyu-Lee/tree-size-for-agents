@@ -4,30 +4,29 @@ const OVERVIEW: &str = "tsa inspects Windows disk snapshots and plans storage ch
 
 Start: tsa drives -> tsa scan VOLUME -> tsa status VOLUME ->
 tsa insights PATH -> tsa placement PATH ->
-tsa explain PATH, tsa top PATH or tsa find PATH.
+tsa explain PATH, tsa top PATH or tsa find PATH. For lost free space: tsa diff PATH.
 
 drives: volumes, free space and health.
 scan <volume>: start a background scan.
-status [volume]: poll for a published snapshot.
+status [volume]: scan state and retained snapshots.
 insights [path]: explain usage and suggest cleanup.
-placement [path]: plan cleanup, moves and SSD retention.
+placement [path]: what to clean, move or keep.
 explain <path>: size, hardlinks and matching rules.
 top [path]: rank immediate children.
 find [path]: filter descendants.
 tree [path]: show large branches.
 types [path]: group by extension.
 journal [--limit N]: list evidence.
-serve [--exclude VOLUME]: open the evidence viewer.
+serve: open the evidence viewer.
 exclude [add|remove VOLUME]: manage skipped volumes.
 
-Options: --volume VOLUME, --max-bytes 6000 (compact JSON), --cursor TOKEN,
---pretty. Paths infer volume. Relative paths use the working directory.
---exclude VOLUME skips a volume for this command.
+Options: --volume, --exclude, --max-bytes 6000, --cursor, --pretty.
+Paths infer volume. Relative paths use the working directory.
 
 JSON: ok selects snapshot/data or error/hint. rest is omitted rows.
 Pass next_cursor to --cursor with the same query. incomplete or gaps signal
-partial coverage. unobserved is unexplained usage after reserved_free and
-filesystem_metadata when known. snapshot.stale means old data.
+partial coverage. unobserved excludes known reserved_free and filesystem_metadata.
+snapshot.stale means old data.
 Ask the user each question. Resolve requires_review.
 Cite evidence_id so users can check it in tsa serve.
 tsa deletes nothing. Get user approval before running suggested commands.
@@ -59,6 +58,8 @@ fn detail(command: &str) -> Result<String, Error> {
 Repeat --exclude to skip probing those volumes.
 data.items lists letter, volume_guid, filesystem, size, free, media, bus,
 system, detachable and device health. Unknown health values are null.
+device_info_observed_at and device_info_age_s describe when the device
+information was observed, including for cached observations.
 Use the GUID to identify a volume after reconnecting it.
 ", false),
         "scan" => ("Usage: tsa scan <volume> [--backend auto|mft|dir] [--wait]
@@ -72,6 +73,8 @@ tsa status <volume> and query when a snapshot is available.
 data.phase is idle, scanning, building, done or failed. progress is a fraction
 or null, and entries_seen counts observed entries. latest_snapshot_id identifies
 the usable snapshot. Queries keep using it while refreshing is true.
+data.snapshots lists retained IDs, observed_at, age_s, backend, stable_file_ids
+and roles (latest, previous, 1d, 7d). Diff needs stable file IDs on both sides.
 snapshot.stale and snapshot.hint tell you how to refresh or check progress.
 ", false),
         "top" => ("Usage: tsa top [path] [-n 20] [--by allocated|reclaimable|files] [--kind dir|file|any].
@@ -105,14 +108,36 @@ outside_hardlinks explain sharing. rules lists patterns and review conditions.
 Categories: rust, node, python, jvm-dotnet-go, dev-tools, windows, browsers,
 apps, user-files. Read data.summary for totals and unexplained_top paths.
 data.findings show risk, evidence, locations, action and loss.
+At small budgets, summary_only indicates that details start at next_cursor.
+details_truncated marks shortened data. Repeat the page with a larger budget
+before relying on omitted evidence or actions.
 Use explain or top on an unexplained path before proposing an action.
 Get user approval before running a suggested cleanup command.
+", true),
+        "diff" => ("Usage: tsa diff [path] [--from ID|previous|1d|7d] [--to ID|latest]
+               [--min-delta 100MB] [-n 15].
+Defaults to previous through latest. Find IDs and roles in tsa status. Use the
+actual observed times and ages in data.summary. 1d and 7d select only
+retained snapshots with the corresponding role.
+free_delta measures volume free space. observed_allocated_delta measures
+unique allocation. unexplained_delta includes reserved space and filesystem
+metadata when known; other_unexplained_delta is the remainder. The optional
+scope_allocated_delta is specific to the queried path.
+data.grown and data.shrunk list the biggest signed changes (-n per list).
+data.moved reports same-volume moves separately. incomplete marks uncertain
+rows. rest counts unshown rows and sums their signed allocation deltas.
+Use next_cursor for more rows. details_truncated means a larger byte budget
+can show more fields. Earlier changes cannot be reconstructed from retained
+snapshots. NO_BASELINE lists retained IDs, times and ages. UNSTABLE_BASELINE
+means a selected snapshot lacks stable file IDs. Scan twice with --backend mft.
 ", true),
         "placement" => ("Usage: tsa placement [path] [--min-size 1GB] [--target VOLUME] [--exclude VOLUME ...].
 Read data.summary for cleanup savings, SSD retention and the conditional move
 upper bound. work contains plans. kept lists SSD paths. observations group
 related locations. A target is identified by volume_guid. blocked means the
-operation is unavailable. Ask the user each question, resolve requires_review
+operation is unavailable. At small budgets, summary_only pages continue with
+next_cursor. Repeat a page marked details_truncated with a larger budget before
+relying on omitted steps. Ask the user each question, resolve requires_review
 and get approval before running any suggested command.
 ", true),
         "serve" => ("Usage: tsa serve [--port 0] [--no-open] [--exclude VOLUME ...].

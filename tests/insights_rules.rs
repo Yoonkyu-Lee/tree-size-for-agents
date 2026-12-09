@@ -19,6 +19,7 @@ impl Fixture {
                 volume: "C:".to_owned(),
                 volume_guid: "c-guid".to_owned(),
                 backend: "mft".to_owned(),
+                stable_file_ids: true,
                 started_at: OBSERVED,
                 finished_at: OBSERVED,
                 nodes: 0,

@@ -9,6 +9,7 @@ const state = {
   drives: [], statuses: new Map(), online: false, evidenceRequest: 0,
   tree: null, treeRequest: 0, expanded: new Map(), inspect: null, inspectRequest: 0,
   recommendation: null, recommendationRequest: 0,
+  change: null, changeRequest: 0,
   defaultPathSet: false,
   summaries: [], summarizing: false,
 };
@@ -106,7 +107,10 @@ async function api(path, query = []) {
   const body = await response.json();
   if (!response.ok || body.ok === false) {
     const error = body.error ?? {};
-    throw new Error([error.code, error.message, error.hint].filter(Boolean).join(" · ") || `요청 실패 (${response.status})`);
+    const problem = new Error([error.code, error.message, error.hint].filter(Boolean).join(" · ") || `요청 실패 (${response.status})`);
+    problem.code = error.code;
+    problem.hint = error.hint;
+    throw problem;
   }
   return body;
 }
@@ -115,12 +119,24 @@ const run = (args) => api("/api/run", args.map((arg) => ["arg", arg]));
 function snapshotLine(snapshot) {
   if (!snapshot) return "게시된 스냅샷 없음";
   const parts = [time(snapshot.observed_at), age(snapshot.age_s)];
+  const term = (label, detail) => {
+    const node = element("span", "", label);
+    node.title = detail;
+    return node;
+  };
   if (snapshot.stale) parts.push("오래된 스냅샷");
-  if (snapshot.unobserved !== undefined) parts.push(`미관측 ${amount(snapshot, "unobserved")}`);
-  if (snapshot.reserved_free !== undefined) parts.push(`예약 여유 ${amount(snapshot, "reserved_free")}`);
+  if (snapshot.unobserved !== undefined) {
+    const unexplained = snapshot.unobserved < 0 ? size(0) : amount(snapshot, "unobserved");
+    parts.push(term(`미관측 ${unexplained}`, "설명되지 않은 사용량"));
+  }
+  if (snapshot.reserved_free !== undefined) {
+    parts.push(term(`예약 여유 ${amount(snapshot, "reserved_free")}`, "NTFS가 비워 둔 공간"));
+  }
   if (snapshot.filesystem_metadata !== undefined) parts.push(`파일시스템 메타데이터 ${amount(snapshot, "filesystem_metadata")}`);
-  if (snapshot.gaps?.count !== undefined) parts.push(`누락 ${numbers.format(snapshot.gaps.count)}건`);
-  return parts.join(" · ");
+  if (snapshot.gaps?.count !== undefined) {
+    parts.push(term(`누락 ${numbers.format(snapshot.gaps.count)}건`, "읽지 못한 경로 수"));
+  }
+  return element("span", "", ...parts.flatMap((part, index) => index ? [" · ", part] : [part]));
 }
 
 function renderDevices() {
@@ -131,12 +147,15 @@ function renderDevices() {
     const health = badHealth ? tag("장치 상태 확인", "warn") :
       drive.health?.ok === true ? tag("장치 정상", "good") : tag("장치 상태 미확인");
     const caption = [drive.model, drive.bus, drive.filesystem, `여유 ${amount(drive, "free")}`].filter(Boolean).join(" · ");
+    const observed = drive.device_info_observed_at && drive.device_info_age_s >= 10
+      ? element("span", "", `장치 정보: ${age(drive.device_info_age_s)} 관측`) : null;
+    if (observed) observed.title = time(drive.device_info_observed_at);
     return element("article", "device",
       element("div", "device-title", element("strong", "", drive.letter),
         tag({ssd: "SSD", hdd: "HDD"}[drive.media] ?? "매체 미확인"),
         drive.detachable ? tag("탈착 가능") : null, health,
         element("span", "secondary phase", phaseNames[phase] ?? "상태 확인 중")),
-      element("p", "", caption),
+      element("p", "", caption, observed ? " · " : null, observed),
       element("p", "snapshot-line", snapshotLine(status?.snapshot)),
       status?.data?.failure ? element("p", "notice", status.data.failure) : null);
   });
@@ -156,13 +175,18 @@ function showView(view) {
 
 function renderRefresh() {
   const current = state.view === "evidence" ? state.selected?.answer :
-    state.view === "explore" ? state.inspect?.answer ?? state.tree?.answer : state.recommendation?.answer;
+    state.view === "explore" ? state.inspect?.answer ?? state.tree?.answer :
+    state.view === "changes" ? state.change?.answer : state.recommendation?.answer;
   const snapshot = current?.snapshot;
   const live = snapshot ? state.statuses.get(snapshot.volume)?.snapshot?.id : null;
   const newer = state.view === "evidence" ? state.selected?.now?.latest_snapshot_id ?? live : live;
   const changed = !!(newer && snapshot?.id && snapshot.id !== newer);
   $("refresh-note").hidden = !changed;
-  if (changed) $("refresh-message").textContent = "새 스냅샷이 게시되었습니다. 지금 보고 있는 결과는 이전 스냅샷의 값입니다.";
+  if (changed) {
+    const isDiff = state.view === "changes" || Array.isArray(current?.data?.grown);
+    $("refresh-message").textContent = isDiff ? "비교 시점보다 최신 스냅샷이 있습니다."
+      : "새 스냅샷이 게시되었습니다. 지금 보고 있는 결과는 이전 스냅샷의 값입니다.";
+  }
 }
 
 function evidenceAnswer(entry) {
@@ -180,9 +204,10 @@ function brief(answer, fallback) {
   if (answer?.error?.code) return answer.error.code;
   const data = answer?.data;
   if (!data) return fallback ?? "응답 확인 중";
+  if (data.summary?.free_delta !== undefined) return `여유 공간 변화 ${signedAmount(data.summary, "free_delta")}`;
   if (data.total_frees !== undefined) return `회수 가능 ${amount(data, "total_frees")} · 작업 ${data.work_count ?? items(data.work).length}건`;
   if (data.summary?.total_reclaimable !== undefined) {
-    const count = data.summary.categories?.reduce((n, group) => n + (group.count ?? 0), 0) ?? items(data.findings).length;
+    const count = items(data.findings).length + (answer.rest?.findings?.count ?? 0);
     return `회수 가능 ${amount(data.summary, "total_reclaimable")} · 규칙 ${count}건`;
   }
   if (data.stat) return `할당 ${amount(data.stat, "allocated")} · 회수 가능 ${amount(data.stat, "reclaimable")}`;
@@ -361,6 +386,7 @@ async function updateDevices() {
       const path = selected.letter + "/";
       if (!$("explore-path").value) $("explore-path").value = path;
       if (!$("recommend-path").value) $("recommend-path").value = path;
+      if (!$("changes-path").value) $("changes-path").value = path;
       state.defaultPathSet = true;
     }
   }
@@ -369,6 +395,8 @@ async function updateDevices() {
     .map(async (drive) => [drive.letter, await run(["status", drive.letter])]));
   state.statuses = new Map(results.filter((result) => result.status === "fulfilled").map((result) => result.value));
   renderDevices();
+  renderBaselineChoices();
+  if (state.view === "changes" && state.changeRequest === 0 && $("changes-path").value) readChanges();
 }
 
 let polling = false;
@@ -414,6 +442,7 @@ function targetDetails(target) {
     ["대상", target.letter], ["볼륨 GUID", target.volume_guid],
     ["여유 공간", amount(target, "free")], ["매체", target.media],
     ["연결 방식", target.bus], ["탈착 가능", target.detachable], ["장치", target.model],
+    ["장치 정보 관측 시각", target.device_info_observed_at ? time(target.device_info_observed_at) : undefined],
   ]);
 }
 
@@ -451,6 +480,7 @@ function renderFinding(item) {
     fields([["할당량", amount(item, "total_allocated")], ["회수 가능량", amount(item, "total_reclaimable")],
       ["위치", item.count === undefined ? undefined : `${item.count}곳`]]));
   if (item.incomplete) card.append(element("p", "notice", "누락된 범위가 있습니다. 관측된 값입니다."));
+  if (item.details_truncated) card.append(element("p", "notice", "응답 예산에 맞춰 일부 상세를 생략했습니다."));
   if (items(item.locations).length) card.append(locationTable(item.locations));
   if (item.action) card.append(actionDetails(item.action));
   if (item.loss) card.append(fields([["정리 영향", item.loss]]));
@@ -473,6 +503,7 @@ function renderWork(item) {
   if (item.question) card.append(element("p", "notice", "사용자에게 확인 · ", item.question));
   if (item.blocked_reason) card.append(element("p", "notice", item.blocked_reason));
   if (subject.incomplete || item.incomplete) card.append(element("p", "notice", "누락된 범위가 있습니다."));
+  if (item.details_truncated) card.append(element("p", "notice", "응답 예산에 맞춰 일부 상세를 생략했습니다."));
   if (item.target) card.append(targetDetails(item.target));
   if (item.method) card.append(actionDetails(item.method));
   if (items(item.locations).length) {
@@ -519,17 +550,20 @@ function viewResponse(answer) {
       element("p", "", answer.error?.message ?? ""), element("p", "", answer.error?.hint ?? ""));
   }
   const data = answer.data ?? {};
+  if (Array.isArray(data.grown)) return viewChanges(answer);
   const summary = data.summary;
   if (data.path) content.append(element("p", "context path", data.path));
   if (summary) {
     content.append(fields([
-      ["분류된 할당량", summary.total_allocated_h],
-      ["규칙의 회수 가능량", summary.total_reclaimable_h],
-      ["정리 후 예상 여유 공간", summary.source_free_after_cleanup_h],
-      ["관측 시 여유 공간", summary.source_free_before_h],
-      ["예상 회수량", data.total_frees_h],
-      ["검토 후 이동 가능 상한", summary.review_max_possible_move_h],
-      ["미설명 할당량", summary.unexplained_total_allocated_h],
+      ...[
+        ["분류된 할당량", summary, "total_allocated"],
+        ["규칙의 회수 가능량", summary, "total_reclaimable"],
+        ["정리 후 예상 여유 공간", summary, "source_free_after_cleanup"],
+        ["관측 시 여유 공간", summary, "source_free_before"],
+        ["예상 회수량", data, "total_frees"],
+        ["검토 후 이동 가능 상한", summary, "review_max_possible_move"],
+        ["미설명 할당량", summary, "unexplained_total_allocated"],
+      ].map(([label, row, key]) => [label, row[key] === undefined ? undefined : amount(row, key)]),
     ]));
     if (items(summary.unexplained_top).length) {
       content.append(element("h3", "section-title", "미설명 위치"), locationTable(summary.unexplained_top));
@@ -688,7 +722,7 @@ function renderTree() {
   add(items(answer.data.items), 0);
   breadcrumbs(tree.path);
   const status = snapshotLine(answer.snapshot);
-  $("explore-note").textContent = shared ? `${status} · 하드링크로 자식 합계가 부모보다 클 수 있습니다.` : status;
+  $("explore-note").replaceChildren(status, shared ? " · 하드링크로 자식 합계가 부모보다 클 수 있습니다." : "");
   const result = rows.length ? table(["이름", "할당량", "회수 가능량", "파일 수", "최근 수정", "누락", ""], rows) :
     element("p", "secondary", "표시할 자식 항목이 없습니다.");
   $("explore-content").replaceChildren(result);
@@ -716,8 +750,11 @@ async function inspectCurrent(path) {
 }
 
 async function readRecommendation(path, command) {
-  if (!path) { $("recommend-note").textContent = "조회할 범위를 입력하세요."; return; }
   const request = ++state.recommendationRequest;
+  state.recommendation = null;
+  $("recommend-content").replaceChildren();
+  renderRefresh();
+  if (!path) { $("recommend-note").textContent = "조회할 범위를 입력하세요."; return; }
   $("recommend-note").textContent = "권고를 읽는 중";
   const args = [command, path, "--max-bytes", "32768"];
   try {
@@ -733,7 +770,7 @@ async function readRecommendation(path, command) {
 function renderRecommendation() {
   const item = state.recommendation;
   if (!item) return;
-  $("recommend-note").textContent = snapshotLine(item.answer.snapshot);
+  $("recommend-note").replaceChildren(snapshotLine(item.answer.snapshot));
   $("recommend-content").replaceChildren(viewResponse(item.answer));
   if (item.answer.next_cursor) {
     $("recommend-content").append(button("더 보기", async (event) => {
@@ -749,10 +786,182 @@ function renderRecommendation() {
           }
         }
         item.answer.next_cursor = next.next_cursor;
+        item.answer.truncated = next.truncated;
         item.answer.rest = next.rest;
         renderRecommendation();
       } catch (error) {
         if (state.recommendation === item) $("recommend-note").textContent = error.message;
+      } finally {
+        trigger.disabled = false;
+      }
+    }, "load-more"));
+  }
+  renderRefresh();
+}
+
+const snapshotRoles = { latest: "최신", previous: "직전", "1d": "1일 기준", "7d": "7일 기준" };
+
+function snapshotAgeLabel(observedAt, ageSeconds, reference = Date.now()) {
+  const observed = Date.parse(observedAt);
+  const seconds = Number.isFinite(ageSeconds) ? ageSeconds : Math.floor((reference - observed) / 1000);
+  return Number.isFinite(seconds) ? `${changeInterval(Math.max(0, seconds))} 전` : "경과 시간 미확인";
+}
+
+function renderBaselineChoices() {
+  const select = $("changes-from");
+  const volume = getVolume($("changes-path").value);
+  const snapshots = items(state.statuses.get(volume)?.data?.snapshots);
+  const choices = snapshots.filter((snapshot) => !items(snapshot.roles).includes("latest"));
+  const signature = JSON.stringify([volume, choices.map((snapshot) => snapshot.id)]);
+  if (select.dataset.catalog !== signature) {
+    const selection = select.value;
+    const keepSelection = select.dataset.volume === volume;
+    select.dataset.catalog = signature;
+    select.dataset.volume = volume ?? "";
+    const options = choices.map((snapshot) => new Option("", snapshot.id));
+    select.replaceChildren(...(options.length ? options : [new Option("직전 스냅샷", "previous")]));
+    if (keepSelection && choices.some((snapshot) => snapshot.id === selection)) select.value = selection;
+  }
+  choices.forEach((snapshot, index) => {
+    const roles = items(snapshot.roles).map((role) => snapshotRoles[role] ?? role).join(" / ");
+    const backend = snapshot.backend?.toUpperCase() || "백엔드 미확인";
+    const eligible = snapshot.stable_file_ids === true ? "비교 가능"
+      : snapshot.stable_file_ids === false ? "비교 불가" : "비교 가능 여부 미확인";
+    const label = [time(snapshot.observed_at), snapshotAgeLabel(snapshot.observed_at, snapshot.age_s),
+      roles, backend, eligible, snapshot.id.slice(-8)].filter(Boolean).join(" · ");
+    if (select.options[index].textContent !== label) select.options[index].textContent = label;
+  });
+}
+
+function signedAmount(row, key) {
+  if (!Number.isFinite(row?.[key])) return "—";
+  return row[key + "_h"] ?? ((row[key] > 0 ? "+" : "") + size(row[key]));
+}
+
+function changeInterval(seconds) {
+  if (!Number.isFinite(seconds)) return "—";
+  let remaining = Math.abs(seconds);
+  const parts = [];
+  for (const [unit, scale] of [["일", 86400], ["시간", 3600], ["분", 60], ["초", 1]]) {
+    const count = Math.floor(remaining / scale);
+    if (count) parts.push(`${numbers.format(count)}${unit}`);
+    remaining %= scale;
+  }
+  const clockTime = parts.join(" ") || "0초";
+  return seconds < 0 ? `${clockTime} · 역순` : clockTime;
+}
+
+function changeRows(rows, moved) {
+  const headers = moved
+    ? ["이전 경로", "이후 경로", "이후 할당량", "누락", ""]
+    : ["경로", "할당 변화", "이전 할당량", "이후 할당량", "파일 수 변화", "누락", ""];
+  return table(headers, rows.map((row) => {
+    const path = moved ? row.moved_to : row.path;
+    const open = row.exists_now && getVolume(path)
+      ? button("현재 값으로 열기", () => openCurrent(path), "row-action") : "";
+    const coverage = row.incomplete ? tag("누락 · 증감 불확실", "warn")
+      : row.details_truncated ? tag("상세 생략") : "—";
+    if (moved) return [element("code", "path", row.moved_from ?? "—"), element("code", "path", path ?? "—"),
+      amount(row, "new_allocated"), coverage, open];
+    const count = row.files_delta;
+    return [element("code", "path", path ?? "—"), signedAmount(row, "allocated_delta"),
+      amount(row, "old_allocated"), amount(row, "new_allocated"),
+      Number.isFinite(count) ? `${count > 0 ? "+" : ""}${numbers.format(count)}` : "—", coverage, open];
+  }));
+}
+
+function viewChanges(answer) {
+  const data = answer.data;
+  const summary = data.summary;
+  const content = element("div", "");
+  if (data.path) content.append(element("p", "context path", data.path));
+  if (summary) {
+    const observedAt = Date.parse(answer.snapshot?.observed_at);
+    const reference = Number.isFinite(observedAt) && Number.isFinite(answer.snapshot?.age_s)
+      ? observedAt + answer.snapshot.age_s * 1000 : Date.now();
+    const snapshot = (at, id, ageSeconds) => {
+      const timestamp = `${time(at)} · ${snapshotAgeLabel(at, ageSeconds, reference)}`;
+      if (!id) return timestamp;
+      const identifier = element("code", "secondary", id.slice(-8));
+      identifier.title = id;
+      return element("span", "", timestamp, " · ", identifier);
+    };
+    content.append(fields([
+      ["기준 시점", snapshot(summary.old_observed_at, summary.old_snapshot_id, summary.old_age_s)],
+      ["비교 시점", snapshot(summary.new_observed_at, summary.new_snapshot_id, summary.new_age_s)],
+      ["간격", changeInterval(summary.interval_s)],
+      ...[
+        ["볼륨 여유 공간 변화", "free_delta"],
+        ["볼륨 관측 할당 변화", "observed_allocated_delta"],
+        ["조회 범위 할당 변화", "scope_allocated_delta"],
+        ["관측 파일로 설명되지 않은 변화", "unexplained_delta"],
+        ["NTFS 예약 여유 변화", "reserved_free_delta"],
+        ["파일시스템 메타데이터 변화", "non_data_metadata_delta"],
+        ["나머지 미설명 변화", "other_unexplained_delta"],
+      ].filter(([, key]) => summary[key] != null).map(([label, key]) => [label, signedAmount(summary, key)]),
+      ["같은 볼륨에서 이동한 양", amount(summary, "moved_bytes")],
+    ]));
+  }
+  if (data.incomplete) content.append(element("p", "notice", "일부 경로를 읽지 못해 증감이 불확실할 수 있습니다."));
+  if (data.note) content.append(element("p", "secondary", "보존된 두 시점 사이의 변화만 설명할 수 있습니다."));
+  for (const [key, label] of [["grown", "늘어난 항목"], ["shrunk", "줄어든 항목"], ["moved", "이동한 항목"]]) {
+    const rows = items(data[key]);
+    content.append(element("h3", "section-title", label),
+      rows.length ? changeRows(rows, key === "moved") : element("p", "secondary", "표시된 항목 없음"));
+  }
+  if (answer.rest?.count) content.append(element("p", "secondary",
+    `생략 ${numbers.format(answer.rest.count)}건 · 할당 변화 합계 ${signedAmount(answer.rest, "allocated_delta")}`));
+  return content;
+}
+
+async function readChanges() {
+  const path = $("changes-path").value.trim();
+  if (!path) {
+    $("changes-note").textContent = "조회할 경로를 입력하세요.";
+    return;
+  }
+  const request = ++state.changeRequest;
+  state.change = null;
+  $("changes-content").replaceChildren();
+  $("changes-note").textContent = "두 스냅샷을 비교하는 중";
+  renderRefresh();
+  renderBaselineChoices();
+  const args = ["diff", path, "--from", $("changes-from").value, "--max-bytes", "32768"];
+  try {
+    const answer = await run(args);
+    if (request !== state.changeRequest) return;
+    state.change = { args, answer };
+    renderChanges();
+  } catch (error) {
+    if (request !== state.changeRequest) return;
+    const message = {
+      NO_BASELINE: "비교할 기준 스냅샷이 없습니다. 보존된 시점을 선택하거나 다음 스캔을 완료한 뒤 다시 비교하세요.",
+      UNSTABLE_BASELINE: "선택한 스냅샷의 파일 ID를 비교할 수 없습니다. MFT로 스캔한 스냅샷 두 개로 다시 비교하세요.",
+    }[error.code];
+    $("changes-note").textContent = message ?? error.message;
+    if (message && error.hint) $("changes-content").append(element("p", "secondary", error.hint));
+  }
+}
+
+function renderChanges() {
+  const change = state.change;
+  $("changes-note").replaceChildren(snapshotLine(change.answer.snapshot));
+  $("changes-content").replaceChildren(viewChanges(change.answer));
+  if (change.answer.next_cursor) {
+    $("changes-content").append(button("더 보기", async (event) => {
+      const trigger = event.currentTarget;
+      trigger.disabled = true;
+      try {
+        const page = await run([...change.args, "--cursor", change.answer.next_cursor]);
+        if (state.change !== change) return;
+        for (const section of ["grown", "shrunk", "moved"]) {
+          change.answer.data[section].push(...items(page.data[section]));
+        }
+        change.answer.next_cursor = page.next_cursor;
+        change.answer.rest = page.rest;
+        renderChanges();
+      } catch (error) {
+        if (state.change === change) $("changes-note").textContent = error.message;
       } finally {
         trigger.disabled = false;
       }
@@ -766,6 +975,7 @@ document.querySelectorAll("[data-view]").forEach((tab) => tab.addEventListener("
   showView(view);
   if (view === "explore" && !state.tree) loadTree($("explore-path").value);
   if (view === "recommend" && !state.recommendation) readRecommendation($("recommend-path").value, $("recommend-kind").value);
+  if (view === "changes" && !state.change) readChanges();
 }));
 $("evidence-search").addEventListener("submit", (event) => {
   event.preventDefault();
@@ -784,17 +994,36 @@ $("recommend-form").addEventListener("submit", (event) => {
   event.preventDefault();
   readRecommendation($("recommend-path").value.trim(), $("recommend-kind").value);
 });
+$("recommend-kind").addEventListener("change", () => {
+  readRecommendation($("recommend-path").value.trim(), $("recommend-kind").value);
+});
+$("changes-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  readChanges();
+});
+$("changes-path").addEventListener("input", renderBaselineChoices);
+$("changes-from").addEventListener("change", readChanges);
 $("refresh-view").addEventListener("click", () => {
   if (state.view === "explore") {
     if (state.inspect) inspectCurrent(state.inspect.path);
     else loadTree(state.tree?.path ?? $("explore-path").value);
   } else if (state.view === "recommend") {
     readRecommendation($("recommend-path").value, $("recommend-kind").value);
+  } else if (state.view === "changes") {
+    readChanges();
   } else if (state.selected) {
     const { answer, entry } = state.selected;
     const path = answer?.data?.path ?? (answer?.snapshot?.volume ? `${answer.snapshot.volume}/` : $("explore-path").value);
     const command = items(entry.args).find((arg) => arg === "insights" || arg === "placement");
-    if (command) {
+    if (entry.args?.[0] === "diff") {
+      showView("changes");
+      $("changes-path").value = path;
+      renderBaselineChoices();
+      const old = answer?.data?.summary?.old_snapshot_id;
+      const baseline = $("changes-from");
+      if ([...baseline.options].some((option) => option.value === old)) baseline.value = old;
+      readChanges();
+    } else if (command) {
       showView("recommend");
       $("recommend-path").value = path;
       $("recommend-kind").value = command;

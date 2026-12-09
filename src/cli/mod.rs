@@ -1,6 +1,8 @@
 //! 명령줄 해석과 JSON 출력 봉투. 계약은 work/contract.md. (W2)
 
 mod args;
+mod budget;
+mod changes;
 mod evidence;
 mod exclusion;
 mod help;
@@ -184,7 +186,9 @@ fn execute(
                 );
                 snapshot
             });
-            return frame(snapshot.unwrap_or(Value::Null), status_json(&status)).encode();
+            let mut data = status_json(&status);
+            data["snapshots"] = changes::catalog_json(&changes::catalog(&volume)?);
+            return frame(snapshot.unwrap_or(Value::Null), data).encode();
         }
         Command::Drives => {
             return drive_page(
@@ -193,6 +197,7 @@ fn execute(
                 evidence_id,
             );
         }
+        Command::Diff { .. } => return changes::execute(&options, &volume, evidence_id),
         _ => {}
     }
     let index = job::open_latest(&volume).map_err(|error| job_error(error, &volume, false))?;
@@ -234,7 +239,7 @@ impl Rows for DriveRows {
     fn allocated(&self, position: usize) -> u64 {
         self.0[position].size.saturating_sub(self.0[position].free)
     }
-    fn row(&self, position: usize, _compact: bool) -> (&'static str, Value) {
+    fn row(&self, position: usize, _location_limit: usize) -> (&'static str, Value) {
         ("items", placement::drive_json(&self.0[position]))
     }
 }
@@ -359,14 +364,9 @@ fn snapshot_json(index: &dyn Index, is_refreshing: bool) -> Value {
         }
         snapshot["accounting_observed_at"] = json!(utc(accounting.observed_at));
     }
-    let unobserved = unobserved.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
+    let unobserved = unobserved.max(0) as u64;
     snapshot["unobserved"] = json!(unobserved);
-    let size = human(unobserved.unsigned_abs());
-    snapshot["unobserved_h"] = json!(if unobserved < 0 {
-        format!("-{size}")
-    } else {
-        size
-    });
+    snapshot["unobserved_h"] = json!(human(unobserved));
     set_freshness(
         &mut snapshot,
         Some(meta.finished_at),
@@ -480,11 +480,21 @@ fn execute_query(
             ));
         }
     }
+    let summary_paging = matches!(
+        options.command,
+        Command::Insights { .. } | Command::Placement { .. }
+    );
     let generation = placement.as_ref().map_or_else(
-        || snapshot_id.clone(),
+        || {
+            if summary_paging {
+                format!("{snapshot_id}:summary")
+            } else {
+                snapshot_id.clone()
+            }
+        },
         |input| {
             format!(
-                "{snapshot_id}:{:016x}:{}",
+                "{snapshot_id}:summary:{:016x}:{}",
                 placement::target_identity(input.drives),
                 input
                     .previous
@@ -609,10 +619,15 @@ fn execute_query(
                 "detachable": candidate["detachable"], "model": candidate["model"],
                 "media": candidate["media"], "bus": candidate["bus"], "health": candidate["health"],
                 "blocked_reason": candidate["blocked_reason"],
+                "device_info_observed_at": candidate["device_info_observed_at"],
+                "device_info_age_s": candidate["device_info_age_s"],
             })).collect();
             if candidates.is_empty() {
                 if let Some(target) = target {
-                    candidates.push(json!({"letter": target, "volume_guid": null, "free": null}));
+                    candidates.push(json!({
+                        "letter": target, "volume_guid": null, "free": null,
+                        "device_info_observed_at": null, "device_info_age_s": null,
+                    }));
                 }
             }
             data["target_candidate_count"] = json!(candidates.len());
@@ -646,7 +661,7 @@ fn execute_query(
             data["observation_counts"] = json!(observation_counts);
             (ResultRows::Placement(report), usize::MAX)
         }
-        Command::Scan { .. } | Command::Status | Command::Drives => {
+        Command::Scan { .. } | Command::Status | Command::Drives | Command::Diff { .. } => {
             return Err(Error::bad("A snapshot query is required."))
         }
     };
@@ -662,7 +677,7 @@ fn execute_query(
         pretty: options.pretty,
         evidence_id,
     }
-    .paginate(&rows, rows.len().min(limit), cursor)
+    .paginate_with_summary(&rows, rows.len().min(limit), cursor, summary_paging)
 }
 
 enum ResultRows {
@@ -753,7 +768,7 @@ impl Rows for QueryRows<'_> {
         }
     }
 
-    fn row(&self, position: usize, compact: bool) -> (&'static str, Value) {
+    fn row(&self, position: usize, location_limit: usize) -> (&'static str, Value) {
         match &self.rows {
             ResultRows::Nodes(rows) => ("items", rows[position].json(self.index, self.reference)),
             ResultRows::Types(rows) => ("items", rows[position].json()),
@@ -772,8 +787,10 @@ impl Rows for QueryRows<'_> {
             }
             ResultRows::Insights(rows) => {
                 if let Some(finding) = rows.findings.get(position) {
-                    let limit = if compact { 1 } else { 3 };
-                    return ("findings", finding.json(self.index, self.reference, limit));
+                    return (
+                        "findings",
+                        finding.json(self.index, self.reference, location_limit),
+                    );
                 }
                 (
                     "unexplained",
@@ -783,9 +800,13 @@ impl Rows for QueryRows<'_> {
             ResultRows::Placement(report) => {
                 if let Some(item) = report.work.get(position) {
                     let mut item = item.clone();
-                    if compact {
+                    if location_limit < 3 {
                         if let Some(locations) = item["locations"].as_array_mut() {
-                            locations.truncate(1);
+                            let truncated = locations.len() > location_limit;
+                            locations.truncate(location_limit);
+                            if truncated {
+                                item["details_truncated"] = json!(true);
+                            }
                         }
                     }
                     return ("work", item);

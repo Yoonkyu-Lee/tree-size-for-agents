@@ -88,6 +88,8 @@ struct DiskMeta {
     #[serde(default)]
     volume_guid: String,
     backend: String,
+    #[serde(skip)]
+    stable_file_ids: bool,
     started_at: i64,
     finished_at: i64,
     nodes: u64,
@@ -119,13 +121,21 @@ mod gap_vec {
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
-struct MetaValue(#[serde(with = "DiskMeta")] Meta);
+struct MetaValue {
+    #[serde(flatten, with = "DiskMeta")]
+    meta: Meta,
+    #[serde(default)]
+    stable_file_ids: Option<bool>,
+}
 
 pub(crate) fn write(index: &MemoryIndex, path: &Path) -> io::Result<()> {
     if !cfg!(target_endian = "little") {
         return Err(invalid("snapshot format requires little-endian byte order"));
     }
-    let meta = serde_json::to_vec(&MetaValue(index.meta.clone()))?;
+    let meta = serde_json::to_vec(&MetaValue {
+        meta: index.meta.clone(),
+        stable_file_ids: Some(index.meta.stable_file_ids),
+    })?;
     let header = Header {
         magic: MAGIC,
         version: VERSION,
@@ -180,7 +190,11 @@ pub(crate) fn read_meta(path: &Path) -> io::Result<Meta> {
 }
 
 fn decode_meta(metadata: &[u8], nodes: u32) -> io::Result<Meta> {
-    let MetaValue(meta) = serde_json::from_slice(metadata)?;
+    let MetaValue {
+        mut meta,
+        stable_file_ids,
+    } = serde_json::from_slice(metadata)?;
+    meta.stable_file_ids = stable_file_ids.unwrap_or_else(|| meta.backend == "mft");
     if meta.nodes != nodes as u64 {
         return Err(invalid("snapshot node count differs from metadata"));
     }
@@ -193,7 +207,29 @@ fn older_snapshot_metadata_has_no_accounting() {
     let data = br#"{"snapshot_id":"before-accounting","volume":"C:","volume_guid":"sample",
         "backend":"dir","started_at":1,"finished_at":2,"nodes":1,"volume_size":9,"volume_free":8,
         "gaps":[]}"#;
-    assert!(decode_meta(data, 1).unwrap().accounting.is_none());
+    let decoded = decode_meta(data, 1).unwrap();
+    assert!(decoded.accounting.is_none());
+    assert!(!decoded.stable_file_ids);
+    let mut data: serde_json::Value = serde_json::from_slice(data).unwrap();
+    data["backend"] = "mft".into();
+    assert!(
+        decode_meta(&serde_json::to_vec(&data).unwrap(), 1)
+            .unwrap()
+            .stable_file_ids
+    );
+    data["stable_file_ids"] = false.into();
+    assert!(
+        !decode_meta(&serde_json::to_vec(&data).unwrap(), 1)
+            .unwrap()
+            .stable_file_ids
+    );
+    data["backend"] = "dir".into();
+    data["stable_file_ids"] = true.into();
+    assert!(
+        decode_meta(&serde_json::to_vec(&data).unwrap(), 1)
+            .unwrap()
+            .stable_file_ids
+    );
 }
 
 pub(crate) struct Snapshot {

@@ -1,5 +1,5 @@
-use super::JobError;
-use crate::index::{snapshot, MemoryIndex, Meta};
+use super::{retention::Retention, JobError, SnapshotInfo};
+use crate::index::{snapshot, Index, MemoryIndex, Meta};
 use serde::{de::DeserializeOwned, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -148,7 +148,49 @@ impl Store {
         if let Ok(marker) = staged.checked.verification() {
             let _ = self.write_marker(&output, id, &marker);
         }
-        for old in self.snapshots()?.into_iter().skip(2) {
+        self.prune(&staged.checked.meta().volume_guid, id)?;
+        Ok(output)
+    }
+
+    fn prune(&self, volume_guid: &str, id: &str) -> io::Result<()> {
+        let retained = self.catalog(volume_guid)?;
+        if retained.is_empty() {
+            return Ok(());
+        }
+        let snapshots: Vec<_> = retained.iter().map(|(_, info)| info.clone()).collect();
+        let hash = xxhash_rust::xxh3::xxh3_128(volume_guid.to_ascii_lowercase().as_bytes());
+        let manifest = self.path.join(format!("retention-{hash:032x}.json"));
+        let mut policy = self
+            .read_retention(&manifest)
+            .filter(|policy| policy.volume_guid.eq_ignore_ascii_case(volume_guid))
+            .unwrap_or_else(|| Retention {
+                volume_guid: volume_guid.to_owned(),
+                origin: snapshots
+                    .iter()
+                    .map(|snapshot| snapshot.observed_at)
+                    .min()
+                    .unwrap_or_default(),
+                archive: None,
+            });
+        let keep = policy.retain(&snapshots);
+        let temp = self.output(id, ".retention.tmp")?;
+        self.remove(&temp)?;
+        let result = (|| {
+            let file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp)?;
+            serde_json::to_writer(file, &policy)?;
+            self.replace(&temp, &manifest)
+        })();
+        if result.is_err() {
+            let _ = self.remove(&temp);
+        }
+        result?;
+        for (index, (old, _)) in retained.into_iter().enumerate() {
+            if keep.contains(&index) {
+                continue;
+            }
             if let Err(error) = self.remove(&old) {
                 // A reader may still hold an older mapped snapshot.
                 if !matches!(error.raw_os_error(), Some(32 | 1224)) {
@@ -158,7 +200,21 @@ impl Store {
                 let _ = self.remove(&old.with_extension("verified"));
             }
         }
-        Ok(output)
+        Ok(())
+    }
+
+    fn read_retention(&self, path: &Path) -> Option<Retention> {
+        self.verify_child(path).ok()?;
+        regular(path).ok()?;
+        let mut bytes = Vec::new();
+        File::open(path)
+            .ok()?
+            .take(4097)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        (bytes.len() <= 4096)
+            .then(|| serde_json::from_slice(&bytes).ok())
+            .flatten()
     }
 
     #[cfg(test)]
@@ -236,6 +292,31 @@ impl Store {
             sequence(b).cmp(&sequence(a)).then_with(|| b.cmp(a))
         });
         Ok(snapshots)
+    }
+
+    pub(super) fn catalog(&self, volume_guid: &str) -> io::Result<Vec<(PathBuf, SnapshotInfo)>> {
+        let mut entries = Vec::new();
+        for path in self.snapshots()? {
+            let Ok(meta) = snapshot::read_meta(&path) else {
+                continue;
+            };
+            if !volume_guid.is_empty()
+                && meta.volume_guid.eq_ignore_ascii_case(volume_guid)
+                && path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .and_then(snapshot_id)
+                    == Some(meta.snapshot_id.as_str())
+            {
+                let info = SnapshotInfo {
+                    id: meta.snapshot_id,
+                    observed_at: meta.finished_at,
+                    roles: Vec::new(),
+                };
+                entries.push((path, info));
+            }
+        }
+        Ok(entries)
     }
 
     pub(super) fn latest_meta(&self, volume_guid: &str) -> io::Result<Option<Meta>> {
@@ -325,6 +406,12 @@ fn publication_sequence(name: &str) -> Option<u64> {
         return None;
     }
     sequence.parse().ok()
+}
+
+fn snapshot_id(name: &str) -> Option<&str> {
+    publication_sequence(name)?;
+    let stem = name.strip_suffix(".tsa")?;
+    Some(stem.split_once('-').map_or(stem, |(_, id)| id))
 }
 
 pub(crate) fn directory(parent: &Path, name: &str, create: bool) -> io::Result<(PathBuf, File)> {

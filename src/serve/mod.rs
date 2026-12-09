@@ -26,6 +26,7 @@ const COMMANDS: &[&str] = &[
     "explain",
     "insights",
     "placement",
+    "diff",
 ];
 
 /// 서버를 띄우고 끝날 때까지 돈다. 종료 코드를 반환한다.
@@ -225,8 +226,12 @@ impl Server {
         } else {
             let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
             match value["error"]["code"].as_str() {
-                Some("BAD_ARGS" | "CURSOR_EXPIRED" | "STALE_CURSOR") => 400,
-                Some("PATH_NOT_FOUND" | "VOLUME_NOT_FOUND" | "NO_SNAPSHOT") => 404,
+                Some(
+                    "BAD_ARGS" | "CURSOR_EXPIRED" | "STALE_CURSOR" | "CURSOR_STALE"
+                    | "VOLUME_MISMATCH",
+                ) => 400,
+                Some("PATH_NOT_FOUND" | "VOLUME_NOT_FOUND" | "NO_SNAPSHOT" | "NO_BASELINE") => 404,
+                Some("UNSTABLE_BASELINE") => 409,
                 Some("NOT_ELEVATED" | "VOLUME_EXCLUDED") => 403,
                 _ => 500,
             }
@@ -254,15 +259,11 @@ impl Server {
             }
         }
         let limit = limit.unwrap_or(100);
-        let entries = journal::list(after.as_deref(), if after.is_some() { 500 } else { limit });
-        let entries: Vec<_> = entries
-            .into_iter()
-            .filter_map(|entry| {
-                let response = serde_json::from_str(&entry.response).ok()?;
-                (!evidence::excluded(&entry, &response, exclude)).then(|| evidence::summary(&entry))
-            })
-            .take(limit)
-            .collect();
+        let entries = journal::list_matching(after.as_deref(), limit, |entry| {
+            serde_json::from_str(&entry.response)
+                .is_ok_and(|response| !evidence::excluded(entry, &response, exclude))
+        });
+        let entries: Vec<_> = entries.iter().map(evidence::summary).collect();
         Reply::ok(json!({"entries": entries}))
     }
 

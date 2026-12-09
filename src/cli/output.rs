@@ -2,7 +2,7 @@ use serde_json::{json, Value};
 
 use crate::query::presentation::human;
 
-use super::Error;
+use super::{budget, Error};
 
 pub struct Cursor {
     pub snapshot: String,
@@ -51,7 +51,7 @@ pub struct Frame<'a> {
 pub trait Rows {
     fn len(&self) -> usize;
     fn allocated(&self, position: usize) -> u64;
-    fn row(&self, position: usize, compact: bool) -> (&'static str, Value);
+    fn row(&self, position: usize, location_limit: usize) -> (&'static str, Value);
     fn rest_details(&self, _next: usize, _rest: &mut Value) {}
 }
 
@@ -64,6 +64,8 @@ struct Page<'a> {
     remaining_allocated: u64,
     cursor: Cursor,
     compact: bool,
+    budget_level: usize,
+    summary_paging: bool,
 }
 
 impl Frame<'_> {
@@ -86,8 +88,19 @@ impl Frame<'_> {
     }
 
     pub fn paginate(self, rows: &dyn Rows, end: usize, cursor: Cursor) -> Result<Vec<u8>, Error> {
-        let start = cursor.offset;
-        if start > end || (start == end && start != 0) {
+        self.paginate_with_summary(rows, end, cursor, false)
+    }
+
+    pub fn paginate_with_summary(
+        self,
+        rows: &dyn Rows,
+        end: usize,
+        cursor: Cursor,
+        summary_paging: bool,
+    ) -> Result<Vec<u8>, Error> {
+        // A report cursor counts the summary as one slot, followed by the detail rows.
+        let start = cursor.offset.saturating_sub(usize::from(summary_paging));
+        if start > end || (start == end && cursor.offset != 0) {
             return Err(Error::bad("Cursor is outside the available result rows."));
         }
         let remaining_allocated = (start..rows.len())
@@ -102,6 +115,8 @@ impl Frame<'_> {
             remaining_allocated,
             cursor,
             compact: false,
+            budget_level: 0,
+            summary_paging,
         }
         .best()
     }
@@ -111,7 +126,15 @@ impl Page<'_> {
     fn render(&mut self, count: usize) -> Value {
         for ordinal in self.cached.len()..count {
             let position = self.start + ordinal;
-            let (section, row) = self.rows.row(position, self.compact);
+            let location_limit = if self.budget_level >= 2 {
+                0
+            } else if self.compact {
+                1
+            } else {
+                3
+            };
+            let (section, mut row) = self.rows.row(position, location_limit);
+            budget::reduce_row(section, &mut row, self.budget_level);
             let allocated =
                 self.cached.last().map_or(0, |row| row.2) + self.rows.allocated(position);
             self.cached.push((section, row, allocated));
@@ -132,6 +155,9 @@ impl Page<'_> {
             "allocated_h": human(omitted_allocated),
         });
         self.rows.rest_details(next, &mut rest);
+        if self.budget_level != 0 {
+            budget::reduce_rest(&mut rest);
+        }
         let mut value = json!({
             "ok": true,
             "snapshot": self.frame.snapshot,
@@ -141,7 +167,7 @@ impl Page<'_> {
             "evidence_id": self.frame.evidence_id,
         });
         if next < self.end {
-            self.cursor.offset = next;
+            self.cursor.offset = next + usize::from(self.summary_paging);
             value["next_cursor"] = json!(self.cursor.encode());
         }
         value
@@ -169,6 +195,9 @@ impl Page<'_> {
             best = serialize(&self.render(min_rows), false)?;
         }
         if best.len() > limit {
+            if self.summary_paging {
+                return self.best_small(min_rows);
+            }
             return Err(minimum(best.len()));
         }
         let available = self.end - self.start;
@@ -194,6 +223,40 @@ impl Page<'_> {
         } else {
             Ok(best)
         }
+    }
+
+    fn best_small(mut self, min_rows: usize) -> Result<Vec<u8>, Error> {
+        let has_summary = self.frame.data.get("summary").is_some();
+        let count = if has_summary { 0 } else { min_rows };
+        if has_summary && min_rows != 0 {
+            self.frame.data["summary_only"] = json!(true);
+        }
+        for level in 0..=3 {
+            self.budget_level = level;
+            if level != 0 {
+                budget::reduce_frame(&mut self.frame, level);
+                self.cached.clear();
+            }
+            loop {
+                let page = self.render(count);
+                let bytes = serialize(&page, false)?;
+                if bytes.len() <= self.frame.max_bytes {
+                    return if self.frame.pretty {
+                        serialize(&page, true)
+                    } else {
+                        Ok(bytes)
+                    };
+                }
+                if !has_summary
+                    || level < 2
+                    || !budget::trim_category(&mut self.frame.data["summary"], level == 2)
+                {
+                    break;
+                }
+            }
+        }
+        // The final representation consists of bounded snapshot identifiers and scalar totals.
+        Err(Error::internal("Could not encode the minimum report page."))
     }
 }
 

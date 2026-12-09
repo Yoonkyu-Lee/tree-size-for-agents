@@ -13,6 +13,7 @@ tree-size-for-agents/
 │  ├─ index/        스냅샷 포맷과 읽기 API. mod.rs가 scan과 질의 쪽 사이의 계약
 │  ├─ job/          백그라운드 스캔 수명주기: 시작, 상태, 스냅샷 게시와 열기
 │  ├─ query/        top, tree, find, types, explain
+│  ├─ diff/         두 스냅샷 비교: 무엇이 늘고 줄었나 (이동과 하드링크는 순증이 아님)
 │  ├─ drives/       저장 장치 목록: SSD/HDD, 연결 방식, 탈착 여부, 여유 공간
 │  ├─ placement/    저장 구조조정: 무엇을 SSD에 두고 무엇을 옮길지의 작업 단위
 │  ├─ journal/      근거 기록: CLI 호출과 당시 응답, evidence_id

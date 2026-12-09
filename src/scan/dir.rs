@@ -46,6 +46,10 @@ pub(crate) fn scan(
     let root = win::root_handle(volume)?;
     let allocation_unit = win::allocation_unit(volume)?;
     let root_info = win::info::<FILE_BASIC_INFO>(&root, FileBasicInfo)?;
+    let mut native_ids = win::info::<FILE_ID_INFO>(&root, FileIdInfo)
+        .ok()
+        .and_then(|info| native_file_id(info.FileId.Identifier))
+        .map(|id| vec![id]);
     let mut entries = vec![Entry {
         parent: None,
         name: volume.into(),
@@ -128,8 +132,21 @@ pub(crate) fn scan(
             for mut child in listing.children.drain(..) {
                 let id = entries.len();
                 let mut issue = child.issue;
+                if let Some(observed) = native_ids.as_mut() {
+                    if let Some(file_id) = native_file_id(child.id) {
+                        observed.push(file_id);
+                    } else {
+                        // An unrepresentable identifier switches the whole
+                        // snapshot to scan-local IDs so the two spaces cannot collide.
+                        native_ids = None;
+                    }
+                }
                 if child.entry.kind == Kind::File {
-                    let existing = *ids.entry(child.id).or_insert(id);
+                    let existing = if child.id == [0; 16] {
+                        id
+                    } else {
+                        *ids.entry(child.id).or_insert(id)
+                    };
                     child.entry.file_id = existing as u64;
                     if existing != id {
                         let original: &mut Entry = &mut entries[existing];
@@ -203,14 +220,28 @@ pub(crate) fn scan(
             entry.flags |= flags & flags::INCOMPLETE;
         }
     }
+    let stable_file_ids = native_ids.is_some();
+    if let Some(native_ids) = native_ids {
+        for (entry, file_id) in entries.iter_mut().zip(native_ids) {
+            entry.file_id = file_id;
+        }
+    }
     Ok((
         Observations {
             entries,
             gaps,
             accounting: None,
+            stable_file_ids,
         },
         cost,
     ))
+}
+
+fn native_file_id(bytes: [u8; 16]) -> Option<u64> {
+    // NTFS places the MFT record and sequence in the low 64 bits. A zero
+    // identifier is unavailable, and a nonzero high word cannot fit.
+    let packed = u128::from_le_bytes(bytes);
+    u64::try_from(packed).ok().filter(|&id| id != 0)
 }
 
 fn append(directory: &str, name: &str) -> String {

@@ -58,6 +58,11 @@ impl Method {
         })];
         steps.extend(self.steps.iter().map(|step| json!(step)));
         let mut preconditions = self.preconditions.clone();
+        if destination.has_stale_health() {
+            preconditions.push(
+                "Re-read device health with an elevated tsa drives before writing.".to_owned(),
+            );
+        }
         if let Some(used) = destination
             .drive
             .map(|drive| drive.size.saturating_sub(drive.free))

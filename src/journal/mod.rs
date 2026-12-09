@@ -85,10 +85,22 @@ pub fn record(_entry: &Entry) {
 /// after 다음의 기록을 오래된 순으로. after가 None이면 최근 limit건.
 /// after가 보존 한도에서 밀려났으면 최근 limit건으로 다시 동기화한다.
 pub fn list(_after: Option<&str>, _limit: usize) -> Vec<Entry> {
+    list_matching(_after, _limit, |_| true)
+}
+
+pub(crate) fn list_matching(
+    after: Option<&str>,
+    limit: usize,
+    include: impl FnMut(&Entry) -> bool,
+) -> Vec<Entry> {
     #[cfg(windows)]
     if let Ok(journal) = storage::Journal::open(false) {
-        return journal.list(_after, _limit).unwrap_or_default();
+        return journal
+            .list_matching(after, limit, include)
+            .unwrap_or_default();
     }
+    #[cfg(not(windows))]
+    let _ = (after, limit, include);
     Vec::new()
 }
 
